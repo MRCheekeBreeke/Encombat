@@ -7,10 +7,12 @@
 #if defined(_WIN32)
   #include <windows.h>
   #include <GL/gl.h>
-  #include <GL/wglext.h>
-  #pragma comment(lib, "opengl32.lib")
-  #pragma comment(lib, "gdi32.lib")
-  #pragma comment(lib, "user32.lib")
+  // wglCreateContext / wglMakeCurrent are declared in wingdi.h -> no wglext.h needed here.
+  #if defined(_MSC_VER)
+    #pragma comment(lib, "opengl32.lib")
+    #pragma comment(lib, "gdi32.lib")
+    #pragma comment(lib, "user32.lib")
+  #endif
 #elif defined(ENCOMBAT_X11)
   #include <X11/Xlib.h>
   #include <X11/Xutil.h>
@@ -73,16 +75,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEMOVE: {
             int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
-            w->input().setMouse((float)x, (float)y);
+            w->onMouseMove(x, y);
             return 0;
         }
+        case WM_SETCURSOR: {
+            if (w->mouseCaptured() && LOWORD(lp) == HTCLIENT) { SetCursor(nullptr); return TRUE; }
+            break;
+        }
+        case WM_ERASEBKGND:
+            return 1;   // we redraw the whole client area with GDI in software mode
         case WM_LBUTTONDOWN: w->input().pressMouse(MouseBtn::Left); return 0;
         case WM_LBUTTONUP: w->input().releaseMouse(MouseBtn::Left); return 0;
         case WM_RBUTTONDOWN: w->input().pressMouse(MouseBtn::Right); return 0;
         case WM_RBUTTONUP: w->input().releaseMouse(MouseBtn::Right); return 0;
         case WM_SIZE: {
             int nw = LOWORD(lp), nh = HIWORD(lp);
-            if (nw > 0 && nh > 0) { w->width_ = nw; w->height_ = nh; }
+            if (nw > 0 && nh > 0) { w->w_ = nw; w->h_ = nh; }
             return 0;
         }
     }
@@ -90,8 +98,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 #endif
 
-bool Window::create(int width, int height, const std::string& title, DisplayMode mode) {
-    w_ = width; h_ = height; mode_ = mode;
+bool Window::create(int width, int height, const std::string& title, DisplayMode mode, bool software) {
+    w_ = width; h_ = height; mode_ = mode; software_ = software;
 #if !defined(_WIN32) && !defined(ENCOMBAT_X11)
     LOGI("headless window backend (no display server)");
     return true;
@@ -111,6 +119,14 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     SetWindowLongPtr(h, GWLP_USERDATA, (LONG_PTR)this);
     handle_ = h;
     HDC dc = GetDC(h);
+    if (software_) {
+        // Software framebuffer path: GDI blits, no WGL pixel format / GL context needed.
+        ReleaseDC(h, dc);
+        ShowWindow(h, SW_SHOW);
+        UpdateWindow(h);
+        LOGI("Window created (software presentation via GDI) " + std::to_string(width) + "x" + std::to_string(height));
+        return true;
+    }
     PIXELFORMATDESCRIPTOR pfd = {};
     pfd.nSize = sizeof(pfd); pfd.nVersion = 1;
     pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
@@ -151,7 +167,10 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
 
 void Window::destroy() {
 #if defined(_WIN32)
-    if (handle_) { DestroyWindow((HWND)handle_); handle_ = nullptr; }
+    if (handle_) {
+        if (cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; }
+        DestroyWindow((HWND)handle_); handle_ = nullptr;
+    }
 #elif defined(ENCOMBAT_X11)
     if (handle_ && ctx_) { XCloseDisplay((Display*)ctx_); handle_ = nullptr; ctx_ = nullptr; }
 #endif
@@ -239,15 +258,90 @@ void Window::setTitle(const std::string& t) {
 #endif
 }
 
+void Window::setDisplayMode(DisplayMode m) { mode_ = m; }
+
+void Window::presentSoftware(int w, int h, const void* rgba) {
+#if defined(_WIN32)
+    if (!handle_ || !rgba || w <= 0 || h <= 0) return;
+    const uint8_t* src = (const uint8_t*)rgba;
+    static HDC memdc = nullptr;
+    static HBITMAP bmp = nullptr;
+    static uint8_t* bits = nullptr;
+    static int bw = 0, bh = 0;
+    HDC dc = GetDC((HWND)handle_);
+    if (!dc) return;
+    if (!memdc) memdc = CreateCompatibleDC(dc);
+    if (bw != w || bh != h || !bmp) {
+        if (bmp) { DeleteObject(bmp); bmp = nullptr; bits = nullptr; }
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;             // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        bmp = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+        bw = w; bh = h;
+    }
+    if (bmp && bits) {
+        // RGBA (source) -> BGRA (DIB). Alpha is unused by GDI blits.
+        const size_t n = size_t(w) * h;
+        for (size_t i = 0; i < n; ++i) {
+            bits[i*4+0] = src[i*4+2];
+            bits[i*4+1] = src[i*4+1];
+            bits[i*4+2] = src[i*4+0];
+            bits[i*4+3] = 255;
+        }
+        HGDIOBJ old = SelectObject(memdc, bmp);
+        BitBlt(dc, 0, 0, w, h, memdc, 0, 0, SRCCOPY);
+        SelectObject(memdc, old);
+    }
+    ReleaseDC((HWND)handle_, dc);
+#else
+    (void)w; (void)h; (void)rgba;
+#endif
+}
+
+void Window::onMouseMove(int x, int y) {
+    if (captured_) {
+        // Relative mouse look: report the delta from the window centre, then re-centre.
+#if defined(_WIN32)
+        if (handle_) {
+            RECT rc; GetClientRect((HWND)handle_, &rc);
+            int cx = (rc.right - rc.left) / 2, cy = (rc.bottom - rc.top) / 2;
+            int dx = x - cx, dy = y - cy;
+            if (dx != 0 || dy != 0) {
+                input_.addMouseDelta((float)dx, (float)dy);
+                POINT p = { cx, cy };
+                ClientToScreen((HWND)handle_, &p);
+                SetCursorPos(p.x, p.y);
+            }
+        }
+#else
+        input_.setMouse((float)x, (float)y);
+#endif
+    } else {
+        input_.setMouse((float)x, (float)y);
+    }
+}
+
 void Window::setMouseCaptured(bool captured) {
     captured_ = captured;
 #if defined(_WIN32)
-    if (handle_) ShowCursor(!captured);
+    if (handle_) {
+        if (captured && !cursorHidden_) { ShowCursor(FALSE); cursorHidden_ = true; }
+        else if (!captured && cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; }
+        if (captured) {
+            RECT rc; GetClientRect((HWND)handle_, &rc);
+            int cx = (rc.right - rc.left) / 2, cy = (rc.bottom - rc.top) / 2;
+            POINT p = { cx, cy };
+            ClientToScreen((HWND)handle_, &p);
+            SetCursorPos(p.x, p.y);
+        }
+    }
 #else
     (void)captured;
 #endif
 }
-
-void Window::setDisplayMode(DisplayMode m) { mode_ = m; }
 
 } // namespace enc

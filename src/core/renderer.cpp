@@ -479,26 +479,42 @@ void Renderer::cpuClear(const Color& c) {
 void Renderer::cpuRect(float x, float y, float w, float h, const Color& c) {
     int x0 = std::max(0, int(x)), y0 = std::max(0, int(y));
     int x1 = std::min(w_, int(x+w)), y1 = std::min(h_, int(y+h));
-    for (int py = y0; py < y1; ++py) for (int px = x0; px < x1; ++px) {
-        size_t i = (size_t(py)*w_ + px)*4;
-        float a = c.a;
-        fb_[i]   = uint8_t(fb_[i]*(1-a) + c.r*255*a);
-        fb_[i+1] = uint8_t(fb_[i+1]*(1-a) + c.g*255*a);
-        fb_[i+2] = uint8_t(fb_[i+2]*(1-a) + c.b*255*a);
-        fb_[i+3] = 255;
+    if (x1 <= x0 || y1 <= y0) return;
+    const float a = c.a;
+    if (a >= 0.999f) {
+        const uint8_t r = uint8_t(clampf(c.r, 0.0f, 1.0f) * 255.0f);
+        const uint8_t g = uint8_t(clampf(c.g, 0.0f, 1.0f) * 255.0f);
+        const uint8_t b = uint8_t(clampf(c.b, 0.0f, 1.0f) * 255.0f);
+        for (int py = y0; py < y1; ++py) {
+            uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
+            for (int px = x0; px < x1; ++px, p += 4) { p[0] = r; p[1] = g; p[2] = b; p[3] = 255; }
+        }
+        return;
+    }
+    const float ia = 1.0f - a, r = c.r * 255.0f * a, g = c.g * 255.0f * a, b = c.b * 255.0f * a;
+    for (int py = y0; py < y1; ++py) {
+        uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
+        for (int px = x0; px < x1; ++px, p += 4) {
+            p[0] = uint8_t(p[0] * ia + r);
+            p[1] = uint8_t(p[1] * ia + g);
+            p[2] = uint8_t(p[2] * ia + b);
+            p[3] = 255;
+        }
     }
 }
 
 void Renderer::cpuGradient(float x, float y, float w, float h, const Color& top, const Color& bot) {
     int x0 = std::max(0, int(x)), y0 = std::max(0, int(y));
     int x1 = std::min(w_, int(x+w)), y1 = std::min(h_, int(y+h));
+    if (x1 <= x0 || y1 <= y0) return;
+    const float invH = 1.0f / std::max(1.0f, h);
     for (int py = y0; py < y1; ++py) {
-        float t = (py - y) / std::max(1.0f, h);
-        Color c(lerpf(top.r, bot.r, t), lerpf(top.g, bot.g, t), lerpf(top.b, bot.b, t), 1);
-        for (int px = x0; px < x1; ++px) {
-            size_t i = (size_t(py)*w_ + px)*4;
-            fb_[i]=uint8_t(c.r*255); fb_[i+1]=uint8_t(c.g*255); fb_[i+2]=uint8_t(c.b*255); fb_[i+3]=255;
-        }
+        float t = (py - y) * invH;
+        uint8_t r = uint8_t(clampf(lerpf(top.r, bot.r, t), 0.0f, 1.0f) * 255.0f);
+        uint8_t g = uint8_t(clampf(lerpf(top.g, bot.g, t), 0.0f, 1.0f) * 255.0f);
+        uint8_t b = uint8_t(clampf(lerpf(top.b, bot.b, t), 0.0f, 1.0f) * 255.0f);
+        uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
+        for (int px = x0; px < x1; ++px, p += 4) { p[0] = r; p[1] = g; p[2] = b; p[3] = 255; }
     }
 }
 
@@ -528,24 +544,42 @@ void Renderer::cpuImage(float x, float y, float w, float h, unsigned texId,
     }
     if (!pix) { cpuRect(x, y, w, h, tint); return; }
 
+    const float invW = 1.0f / std::max(1.0f, w), invH = 1.0f / std::max(1.0f, h);
+    const float du = (u1 - u0) * invW, dv = (v1 - v0) * invH;
+    const float tR = tint.r, tG = tint.g, tB = tint.b, tA = tint.a;
+    const bool opaque = (tA >= 0.999f) && !mask;
     for (int py = y0; py < y1; ++py) {
-        float fv = v0 + (v1-v0) * ((py - y) / std::max(1.0f, h));
-        int ty = clampf(int(fv * th), 0, th-1);
-        for (int px = x0; px < x1; ++px) {
-            float fu = u0 + (u1-u0) * ((px - x) / std::max(1.0f, w));
-            int tx = clampf(int(fu * tw), 0, tw-1);
-            size_t si = (size_t(ty)*tw + tx)*4;
-            size_t di = (size_t(py)*w_ + px)*4;
-            float sr = pix[si], sg = pix[si+1], sb = pix[si+2];
-            float sa = pix[si+3] / 255.0f;
-            // A8 glyph masks: colour comes purely from the tint, coverage from the pixel.
-            if (mask) { sr = sg = sb = 255.0f; }
-            float a = sa * tint.a;
-            auto cl = [](float v) { return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v)); };
-            fb_[di]   = cl(fb_[di]  *(1-a) + sr*tint.r*a);
-            fb_[di+1] = cl(fb_[di+1]*(1-a) + sg*tint.g*a);
-            fb_[di+2] = cl(fb_[di+2]*(1-a) + sb*tint.b*a);
-            fb_[di+3] = 255;
+        float fv = v0 + dv * (py - y);
+        int ty = int(fv * th); if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
+        const uint8_t* trow = pix + size_t(ty) * tw * 4;
+        float fu = u0 + du * (x0 - x);
+        uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
+        if (opaque) {
+            for (int px = x0; px < x1; ++px, p += 4, fu += du) {
+                int tx = int(fu * tw); if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
+                const uint8_t* s = trow + tx * 4;
+                p[0] = uint8_t(s[0] * tR);
+                p[1] = uint8_t(s[1] * tG);
+                p[2] = uint8_t(s[2] * tB);
+                p[3] = 255;
+            }
+        } else {
+            for (int px = x0; px < x1; ++px, p += 4, fu += du) {
+                int tx = int(fu * tw); if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
+                const uint8_t* s = trow + tx * 4;
+                float sa = s[3] * (1.0f / 255.0f);
+                float sr = s[0], sg = s[1], sb = s[2];
+                if (mask) { sr = sg = sb = 255.0f; }
+                float a = sa * tA;
+                float ia = 1.0f - a;
+                float r = p[0] * ia + sr * tR * a;
+                float g = p[1] * ia + sg * tG * a;
+                float b = p[2] * ia + sb * tB * a;
+                p[0] = uint8_t(r < 0 ? 0 : (r > 255 ? 255 : r));
+                p[1] = uint8_t(g < 0 ? 0 : (g > 255 ? 255 : g));
+                p[2] = uint8_t(b < 0 ? 0 : (b > 255 ? 255 : b));
+                p[3] = 255;
+            }
         }
     }
 }
@@ -571,48 +605,119 @@ void Renderer::cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVer
     }
     if (zbuf_.size() != size_t(w_) * h_) zbuf_.assign(size_t(w_) * h_, 1.0f);
 
+    // Incremental edge functions: w0/w1 advance by constant steps along x and y,
+    // which removes ~6 multiplies per pixel from the inner loop.
+    const float invDenom = 1.0f / denom;
+    const float A0 = (b.screen.y - c.screen.y) * invDenom, B0 = (c.screen.x - b.screen.x) * invDenom;
+    const float A1 = (c.screen.y - a.screen.y) * invDenom, B1 = (a.screen.x - c.screen.x) * invDenom;
+    const float dW0dx = A0, dW0dy = B0;
+    const float dW1dx = A1, dW1dy = B1;
+    // edge coeffs relative to vertex c: w0 = A0*(x - cx) + B0*(y - cy)
+    const float cx = c.screen.x, cy = c.screen.y;
+    float w0row = A0 * (float(int(minx)) + 0.5f - cx) + B0 * (float(int(miny)) + 0.5f - cy);
+    float w1row = A1 * (float(int(minx)) + 0.5f - cx) + B1 * (float(int(miny)) + 0.5f - cy);
+    const float zA = a.screen.z, zB = b.screen.z, zC = c.screen.z;
+    const float dZdx = zA * dW0dx + zB * dW1dx - zC * (dW0dx + dW1dx);   // dz/dx = (zA - zC)*dW0dx + (zB - zC)*dW1dx
+    const float dZdy = zA * dW0dy + zB * dW1dy - zC * (dW0dy + dW1dy);
+    const float iwA = a.iw, iwB = b.iw, iwC = c.iw;
+    const float dIwdx = (iwA - iwC) * dW0dx + (iwB - iwC) * dW1dx;
+    const float dIwdy = (iwA - iwC) * dW0dy + (iwB - iwC) * dW1dy;
+    const float lA = a.light, lB = b.light, lC = c.light;
+    const float dLdx = (lA - lC) * dW0dx + (lB - lC) * dW1dx;
+    const float dLdy = (lA - lC) * dW0dy + (lB - lC) * dW1dy;
+    const float uA = a.uv.x * a.iw, uB = b.uv.x * b.iw, uC = c.uv.x * c.iw;
+    const float vA = a.uv.y * a.iw, vB = b.uv.y * b.iw, vC = c.uv.y * c.iw;
+    const float dUdx = (uA - uC) * dW0dx + (uB - uC) * dW1dx;
+    const float dUdy = (uA - uC) * dW0dy + (uB - uC) * dW1dy;
+    const float dVdx = (vA - vC) * dW0dx + (vB - vC) * dW1dx;
+    const float dVdy = (vA - vC) * dW0dy + (vB - vC) * dW1dy;
+
+    float zrow = zA * w0row + zB * w1row + zC * (1.0f - w0row - w1row);
+    float iwrow = iwA * w0row + iwB * w1row + iwC * (1.0f - w0row - w1row);
+    float lrow = lA * w0row + lB * w1row + lC * (1.0f - w0row - w1row);
+    float urow = uA * w0row + uB * w1row + uC * (1.0f - w0row - w1row);
+    float vrow = vA * w0row + vB * w1row + vC * (1.0f - w0row - w1row);
+
+    const float invFogSpan = 1.0f / (fogEnd_ - fogStart_);
+    const float fogR = fogColor_.r * 255.0f, fogG = fogColor_.g * 255.0f, fogB = fogColor_.b * 255.0f;
+    const float tR = tint.r, tG = tint.g, tB = tint.b, tA = tint.a;
+    const float oneMinusAlphaF = 1.0f - tA; // not used for opaque; kept for clarity
+    (void)oneMinusAlphaF;
+
     for (int y = int(miny); y <= int(maxy); ++y) {
-        for (int x = int(minx); x <= int(maxx); ++x) {
-            float px = x + 0.5f, py = y + 0.5f;
-            float w0 = ((b.screen.y - c.screen.y) * (px - c.screen.x) + (c.screen.x - b.screen.x) * (py - c.screen.y)) / denom;
-            float w1 = ((c.screen.y - a.screen.y) * (px - c.screen.x) + (a.screen.x - c.screen.x) * (py - c.screen.y)) / denom;
-            float w2 = 1.0f - w0 - w1;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-            float z = w0 * a.screen.z + w1 * b.screen.z + w2 * c.screen.z;
-            if (z < 0.0f || z > 1.0f) continue;
-            size_t zi = size_t(y) * w_ + x;
-            if (z >= zbuf_[zi]) continue;
-            zbuf_[zi] = z;
-            float iw = w0 * a.iw + w1 * b.iw + w2 * c.iw;
-            float light = w0 * a.light + w1 * b.light + w2 * c.light;
-            float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
-            if (pix) {
-                float u = (w0 * a.uv.x * a.iw + w1 * b.uv.x * b.iw + w2 * c.uv.x * c.iw) / iw;
-                float v = (w0 * a.uv.y * a.iw + w1 * b.uv.y * b.iw + w2 * c.uv.y * c.iw) / iw;
-                u -= std::floor(u); v -= std::floor(v);
-                int tx = clampf(int(u * tw), 0, tw - 1), ty = clampf(int(v * th), 0, th - 1);
-                size_t si = (size_t(ty) * tw + tx) * 4;
-                sr = pix[si]; sg = pix[si + 1]; sb = pix[si + 2]; sa = pix[si + 3] / 255.0f;
-                if (mask) { sr = sg = sb = 255.0f; }
-            }
-            float al = sa * tint.a;
-            if (al <= 0.004f) { zbuf_[zi] = 1.0f; continue; }
-            size_t di = zi * 4;
-            // Distance fog (same fog colour as the level sky) for depth separation.
-            float viewDist = 1.0f / std::max(1e-5f, iw);
-            float fogT = clampf((viewDist - fogStart_) / (fogEnd_ - fogStart_), 0.0f, 1.0f);
-            float fr = sr * tint.r * light, fg = sg * tint.g * light, fb = sb * tint.b * light;
-            if (fogT > 0.001f) {
-                fr = lerpf(fr, fogColor_.r * 255.0f, fogT);
-                fg = lerpf(fg, fogColor_.g * 255.0f, fogT);
-                fb = lerpf(fb, fogColor_.b * 255.0f, fogT);
-            }
-            auto cl = [](float v) { return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v)); };
-            fb_[di]   = cl(fb_[di]  *(1-al) + fr * al);
-            fb_[di+1] = cl(fb_[di+1]*(1-al) + fg * al);
-            fb_[di+2] = cl(fb_[di+2]*(1-al) + fb * al);
-            fb_[di+3] = 255;
+        // Analytic x-span for this scanline from the three edge functions: only the covered
+        // part of the bounding box is walked (big wins on large floor/wall triangles).
+        const int bxl = int(minx), bxr = int(maxx);
+        int xl = bxl, xr = bxr;
+        {
+            // Double precision: after near-plane clipping projected vertices can reach 1e5+,
+            // where float edge slopes lose too much accuracy for a reliable x-span.
+            const double px0 = double(bxl) + 0.5;
+            const double w0r = w0row, w1r = w1row;
+            const double dx0 = double(dW0dx), dx1 = double(dW1dx);
+            auto clip = [&](double v, double d) {
+                if (std::abs(d) < 1e-14) { if (v < 0.0) { xl = bxr + 1; } return; }
+                double x = px0 - v / d;
+                if (d > 0) { double c = std::ceil(x); if (c > xl) xl = (c > double(bxr)) ? bxr + 1 : int(c); }
+                else       { double f = std::floor(x); if (f < xr) xr = (f < double(bxl)) ? bxl - 1 : int(f); }
+            };
+            clip(w1r, dx1);
+            clip(w0r, dx0);
+            clip(1.0 - w0r - w1r, -(dx0 + dx1));
+            if (std::isnan(w0r) || std::isnan(w1r) || std::isnan(dx0) || std::isnan(dx1)) { xl = bxl; xr = bxr; }
         }
+        if (xl <= xr) {
+        const int span = xl - int(minx);
+        float w0 = w0row + dW0dx * span, w1 = w1row + dW1dx * span;
+        float z = zrow + dZdx * span, iw = iwrow + dIwdx * span, light = lrow + dLdx * span;
+        float uu = urow + dUdx * span, vv = vrow + dVdx * span;
+        size_t zi = size_t(y) * w_ + xl;
+        uint8_t* dst = fb_.data() + zi * 4;
+        for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
+            float w2 = 1.0f - w0 - w1;
+            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                zbuf_[zi] = z;
+                float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
+                if (pix) {
+                    float invIw = 1.0f / iw;
+                    // Fractional UV without libm floor(): truncate, then wrap negatives into [0,1).
+                    float u = uu * invIw, v = vv * invIw;
+                    float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
+                    float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
+                    int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
+                    int ty = int(fv * th); if (ty >= th) ty = th - 1;
+                    size_t si = (size_t(ty) * tw + tx) * 4;
+                    sr = pix[si]; sg = pix[si + 1]; sb = pix[si + 2]; sa = pix[si + 3] * (1.0f / 255.0f);
+                    if (mask) { sr = sg = sb = 255.0f; }
+                }
+                float al = sa * tA;
+                if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
+                else {
+                    float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
+                    float fogT = (viewDist - fogStart_) * invFogSpan;
+                    if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
+                    float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
+                    if (fogT > 0.001f) {
+                        fr += (fogR - fr) * fogT;
+                        fg += (fogG - fg) * fogT;
+                        fb += (fogB - fb) * fogT;
+                    }
+                    float inv = 1.0f - al;
+                    float r = dst[0] * inv + fr * al;
+                    float g = dst[1] * inv + fg * al;
+                    float b = dst[2] * inv + fb * al;
+                    dst[0] = uint8_t(r < 0 ? 0 : (r > 255 ? 255 : r));
+                    dst[1] = uint8_t(g < 0 ? 0 : (g > 255 ? 255 : g));
+                    dst[2] = uint8_t(b < 0 ? 0 : (b > 255 ? 255 : b));
+                    dst[3] = 255;
+                }
+            }
+            w0 += dW0dx; w1 += dW1dx;
+            z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+        }
+        }
+        w0row += dW0dy; w1row += dW1dy;
+        zrow += dZdy; iwrow += dIwdy; lrow += dLdy; urow += dUdy; vrow += dVdy;
     }
 }
 

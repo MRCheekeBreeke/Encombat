@@ -20,23 +20,29 @@ LaunchArgs parseArgs(int argc, char** argv) {
         else if (s == "--exec" && i + 1 < argc) a.execCmd = argv[++i];
         else if (s == "--port" && i + 1 < argc) a.port = uint16_t(std::stoi(argv[++i]));
         else if (s == "--headless") a.headless = true;
+        else if (s == "--software") { a.useSoftware = true; a.useGL = false; }
+        else if (s == "--gl") { a.useGL = true; a.useSoftware = false; }
     }
     return a;
 }
 
 int runClientApp(const LaunchArgs& a) {
-    Game game;
-    if (!game.init(a.dataDir, false)) { LOGE("game init failed"); return 1; }
     Config cfg; cfg.load(a.dataDir + "/config.ini");
+    bool software = a.useGL ? false : (a.useSoftware || cfg.getBool("video", "software", true));
+    if (a.useGL) software = false;
+
+    Game game;
+    if (!game.init(a.dataDir, false, software)) { LOGE("game init failed"); return 1; }
     std::string title = "ENCOMBAT // 2082";
     DisplayMode mode = DisplayMode::Windowed;
     std::string m = lower(cfg.get("video", "mode", "windowed"));
     if (m == "borderless") mode = DisplayMode::Borderless;
     else if (m == "fullscreen") mode = DisplayMode::Fullscreen;
     Window win;
-    win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode);
+    win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode, software);
     g_window = &win;
     if (g_renderer) g_renderer->resize(win.width(), win.height());
+    game.showMenu(MenuScreen::Splash);
     if (!a.execCmd.empty()) game.console().execute(a.execCmd);
 
     auto last = std::chrono::steady_clock::now();
@@ -45,9 +51,14 @@ int runClientApp(const LaunchArgs& a) {
         float dt = std::min(0.05f, std::chrono::duration<float>(now - last).count());
         last = now;
         game.tick(dt);
-        game.render();
         game.handleInput(win.input());
-        win.swapBuffers();
+        game.render();
+        if (software && g_renderer) {
+            const uint8_t* fb = g_renderer->framebufferRGBA();
+            if (fb) win.presentSoftware(g_renderer->width(), g_renderer->height(), fb);
+        } else {
+            win.swapBuffers();
+        }
         win.input().endFrame();
     }
     game.shutdown();

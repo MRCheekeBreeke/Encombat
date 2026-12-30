@@ -8,7 +8,12 @@ enum class DisplayMode { Windowed, Borderless, Fullscreen };
 
 class Window {
 public:
-    bool create(int width, int height, const std::string& title, DisplayMode mode);
+    bool create(int width, int height, const std::string& title, DisplayMode mode, bool software = false);
+    // Blit a top-down RGBA8 framebuffer produced by the software renderer into the window.
+    void presentSoftware(int w, int h, const void* rgba);
+    bool softwareMode() const { return software_; }
+    // Mouse move in client coordinates: relative look while the cursor is captured.
+    void onMouseMove(int x, int y);
     void destroy();
     bool pollEvents();
     void swapBuffers();
@@ -29,6 +34,9 @@ public:
 public:
     int w_ = 1280, h_ = 720;
 private:
+    bool software_ = false;
+    bool cursorHidden_ = false;
+    std::vector<uint8_t> scratch_;   // BGRA staging buffer for GDI blits
     bool close_ = false;
     bool captured_ = false;
     DisplayMode mode_ = DisplayMode::Windowed;

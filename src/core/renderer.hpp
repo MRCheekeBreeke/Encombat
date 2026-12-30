@@ -50,6 +50,8 @@ public:
     int width() const { return w_; }
     int height() const { return h_; }
     bool screenshot(const std::string& path) const;
+    // Software-mode framebuffer, top-down RGBA8 (nullptr when the GL path is active).
+    const uint8_t* framebufferRGBA() const { return fb_.empty() ? nullptr : fb_.data(); }
 
 private:
     int w_ = 1280, h_ = 720;
