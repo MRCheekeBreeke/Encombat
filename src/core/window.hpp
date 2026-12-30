@@ -31,6 +31,9 @@ public:
     void setDisplayMode(DisplayMode m);
     DisplayMode displayMode() const { return mode_; }
 
+    // Win32 raw-input callback (called from the window procedure).
+    void onRawMouse(int dx, int dy);
+
 public:
     int w_ = 1280, h_ = 720;
 private:
@@ -43,6 +46,8 @@ private:
     Input input_;
     void* handle_ = nullptr;
     void* ctx_ = nullptr;
+    bool rawMouse_ = false;        // WM_INPUT mouse deltas active (Win32)
+    void updateCursorClip();
 };
 
 } // namespace enc

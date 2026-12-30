@@ -1,16 +1,14 @@
 #include "texture.hpp"
 #include "log.hpp"
+#include "globals.hpp"
+#include "renderer.hpp"
 #include "miniz.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include <fstream>
 #include <cstring>
 #undef crc32
-#if defined(_WIN32)
-  #include <GL/gl.h>
-#else
-  #include <GL/gl.h>
-#endif
+#include "GL/gl_api.h"
 
 namespace enc {
 
@@ -85,6 +83,9 @@ std::vector<std::string> Archive::names() const {
 }
 
 unsigned TextureManager::createGL(const Texture& t) {
+    // Software presentation never reads GL ids, and with no current context GL calls are
+    // meaningless (and on some drivers noisy), so skip the upload entirely.
+    if (!g_renderer || g_renderer->softwareMode()) return 0;
     unsigned id = 0;
     glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_2D, id);
@@ -144,6 +145,10 @@ unsigned TextureManager::load(const std::string& name) {
         t.pixels.swap(rgba);
         t.channels = 4;
     }
+    if (t.channels == 4) {
+        for (size_t i = 3; i < t.pixels.size(); i += 4)
+            if (t.pixels[i] != 255) { t.hasAlpha = true; break; }
+    }
     t.glId = createGL(t);
     unsigned id = unsigned(textures_.size());
     cache_[name] = id;
@@ -161,6 +166,8 @@ unsigned TextureManager::loadPNG(const std::string& path) {
     t.width = w; t.height = h; t.channels = 4;
     t.pixels.assign(p, p + size_t(t.width) * t.height * 4);
     stbi_image_free(p);
+    for (size_t i = 3; i < t.pixels.size(); i += 4)
+        if (t.pixels[i] != 255) { t.hasAlpha = true; break; }
     t.glId = createGL(t);
     unsigned id = unsigned(textures_.size());
     cache_[path] = id;

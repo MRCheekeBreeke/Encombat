@@ -71,7 +71,7 @@ private:
     std::map<unsigned, SoftSurface> softSurfaces_;
     unsigned cpuTexId_ = 0;
     unsigned nextSoftId_ = 0x80000000u;
-    void setupShaders();
+    bool setupShaders();
     void drawArrays2D(const float* verts, int count, const Color& color, unsigned texId, bool textured);
     void cpuClear(const Color& c);
     void cpuRect(float x, float y, float w, float h, const Color& c);
@@ -81,8 +81,21 @@ private:
     void cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Color& col);
     // Perspective-correct, depth-tested, textured shaded triangle for the software path.
     struct SoftVert { Vec3 screen; float iw = 1; Vec2 uv; float light = 1; };
-    void cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
-                        unsigned texId, const Color& tint);
+    struct SoftTri {
+        SoftVert v[3];
+        const uint8_t* pix = nullptr;
+        int tw = 0, th = 0;
+        bool mask = false;
+        bool hasAlpha = false;
+        bool opaque = false;
+        Color tint;
+    };
+    // 3D triangles are queued during a frame and rasterised band-parallel in endFrame().
+    void queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
+                         unsigned texId, const Color& tint);
+    void rasterizeTri(const SoftTri& t, int yFrom, int yTo);
+    void flushTriangles();
+    std::vector<SoftTri> tris_;
     std::vector<float> zbuf_;
 };
 

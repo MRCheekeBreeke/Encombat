@@ -31,16 +31,37 @@ int runClientApp(const LaunchArgs& a) {
     bool software = a.useGL ? false : (a.useSoftware || cfg.getBool("video", "software", true));
     if (a.useGL) software = false;
 
-    Game game;
-    if (!game.init(a.dataDir, false, software)) { LOGE("game init failed"); return 1; }
     std::string title = "ENCOMBAT // 2082";
     DisplayMode mode = DisplayMode::Windowed;
     std::string m = lower(cfg.get("video", "mode", "windowed"));
     if (m == "borderless") mode = DisplayMode::Borderless;
     else if (m == "fullscreen") mode = DisplayMode::Fullscreen;
+
+    // The GL context has to exist before Game::init(): textures, fonts and the renderer's
+    // shaders all make GL calls during init (previously the context was created afterwards,
+    // so with --gl every GL call hit no-ops and the window stayed black).
     Window win;
-    win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode, software);
+    if (!software) {
+        if (!win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode, false)) {
+            LOGE("OpenGL window/context creation failed - falling back to the software renderer");
+            software = true;
+            win.destroy();
+            win = Window();
+            if (!win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode, true)) {
+                LOGE("software window creation failed");
+                return 1;
+            }
+        }
+    }
     g_window = &win;
+    Game game;
+    if (!game.init(a.dataDir, false, software)) { LOGE("game init failed"); return 1; }
+    if (software) {
+        if (!win.nativeHandle()) {
+            win.create(cfg.getInt("video","width",1280), cfg.getInt("video","height",720), title, mode, true);
+            g_window = &win;
+        }
+    }
     if (g_renderer) g_renderer->resize(win.width(), win.height());
     game.showMenu(MenuScreen::Splash);
     if (!a.execCmd.empty()) game.console().execute(a.execCmd);

@@ -23,6 +23,7 @@ struct Player {
     Vec3 pos{0, 1.7f, 0};
     Vec3 vel{0};
     float yaw = 0, pitch = 0;
+    float sensScale = 1.0f;                      // [input] sensitivity multiplier (raw mouse counts)
     float health = 100.0f, maxHealth = 100.0f;   // never shown on HUD
     float lastDamageTime = -100.0f;
     bool onGround = false;

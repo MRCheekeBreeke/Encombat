@@ -18,8 +18,8 @@ for f in miniz.c miniz_tdef.c miniz_tinfl.c; do
 done
 echo "== Lua =="
 "$ZIG" c++ -target $TARGET $CXXFLAGS -DLUA_LIB -c "$ROOT/third_party/lua/onelua.cpp" -o "$OUT/onelua.o"
-echo "== GL stub =="
-"$ZIG" c++ -target $TARGET $CXXFLAGS -c "$ROOT/third_party/gl_stub.cpp" -o "$OUT/gl_stub.o"
+echo "== GL loader (wglGetProcAddress) =="
+"$ZIG" c++ -target $TARGET $CXXFLAGS -c "$ROOT/third_party/gl_api.cpp" -o "$OUT/gl_api.o"
 echo "== Core =="
 for f in "$ROOT"/src/core/*.cpp; do
   b=$(basename "$f" .cpp)
@@ -29,7 +29,7 @@ for f in main.cpp app_main.cpp server_main.cpp; do
   "$ZIG" c++ -target $TARGET $CXXFLAGS -c "$ROOT/src/$f" -o "$OUT/${f%.cpp}.o"
 done
 echo "== Link =="
-"$ZIG" c++ -target $TARGET -O2 -mwindows $(ls "$OUT"/*.o | grep -v server_main) \
+"$ZIG" c++ -target $TARGET -O2 -mwindows -Wl,--subsystem,windows $(ls "$OUT"/*.o | grep -v server_main) \
   -o "$OUT/encombat.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32
 "$ZIG" c++ -target $TARGET -O2 $(ls "$OUT"/*.o | grep -v app_main) \
   -o "$OUT/encombat_server.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32

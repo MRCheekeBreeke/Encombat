@@ -24,10 +24,14 @@ add_library(third_party STATIC
   "${CMAKE_SOURCE_DIR}/third_party/miniz.c"
   "${CMAKE_SOURCE_DIR}/third_party/miniz_tdef.c"
   "${CMAKE_SOURCE_DIR}/third_party/miniz_tinfl.c"
-  "${CMAKE_SOURCE_DIR}/third_party/gl_stub.cpp")
+  "${CMAKE_SOURCE_DIR}/third_party/gl_stub.cpp"
+  "${CMAKE_SOURCE_DIR}/third_party/gl_api.cpp")
 target_include_directories(third_party PUBLIC
   "${CMAKE_SOURCE_DIR}/third_party"
   "${CMAKE_SOURCE_DIR}/third_party/lua")
+if(NOT WIN32)
+  target_include_directories(third_party PUBLIC "${CMAKE_SOURCE_DIR}/third_party/gl_headless")
+endif()
 target_compile_definitions(third_party PUBLIC LUA_USE_POSIX PRIVATE LUA_LIB)
 find_package(Threads REQUIRED)
 target_link_libraries(third_party PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

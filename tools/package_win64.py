@@ -29,7 +29,8 @@ encombat_server.exe - dedicated server (UDP 27015, console on stdin)
 Usage:
   encombat.exe                     start in menu
   encombat.exe --software          force CPU renderer (default)
-  encombat.exe --gl                try OpenGL path
+  encombat.exe --gl                hardware OpenGL 3.3 path (needs a GL 3.3 driver;
+                                   falls back to software automatically if unavailable)
   encombat.exe --data <dir>        data directory (default "data")
   encombat.exe --exec "map city_block"  run console command at start
 
@@ -39,9 +40,16 @@ Keys:
   G frag   Q flashbang   F pickup / scavenge   N night vision (night maps)
   1 / 2 switch weapon   ~ console   F1 test maps   F3 FPS   Esc menu
 
-Renderer notes: this build renders with the built-in CPU rasteriser and presents
-frames through GDI, so it works on any Windows 10/11 machine without OpenGL 3.3
-drivers or GPU.
+Mouse: raw relative input (no Windows pointer acceleration). Sensitivity can be
+tuned in data/config.ini:
+  [input]
+  sensitivity = 1.0        (0.1 .. 5.0)
+
+Renderer notes: the default build renders with the built-in CPU rasteriser and
+presents frames through GDI, so it works on any Windows 10/11 machine without
+OpenGL 3.3 drivers or GPU. --gl uses the hardware renderer when the driver
+supports OpenGL 3.3, otherwise the game falls back to software (see
+data/encombat.log for the reason).
 ''')
     zf.writestr('encombat-win64/run.bat', '@echo off\r\ncd /d "%~dp0"\r\nencombat.exe --data data %*\r\n')
     zf.writestr('encombat-win64/server.bat', '@echo off\r\ncd /d "%~dp0"\r\nencombat_server.exe --data data %*\r\n')

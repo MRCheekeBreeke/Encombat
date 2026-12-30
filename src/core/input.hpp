@@ -40,9 +40,11 @@ public:
     void pushText(const std::string& s) { text_ += s; }
     std::string takeText() { std::string s = text_; text_.clear(); return s; }
 
+    void clearMouseDelta() { mouseDX_ = 0; mouseDY_ = 0; }
     void endFrame() {
         for (auto& p : pressed_) p = false;
         for (auto& p : mousePressed_) p = false;
+        mouseDX_ = 0; mouseDY_ = 0;   // never carry stale look deltas into the next frame
     }
     void clear() { keys_.fill(false); mouse_.fill(false); text_.clear(); }
 

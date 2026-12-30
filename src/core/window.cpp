@@ -4,10 +4,10 @@
 #include <cstring>
 
 // Minimal Win32/X11 window + OpenGL context. No external windowing library.
+#include "GL/gl_api.h"
 #if defined(_WIN32)
   #include <windows.h>
-  #include <GL/gl.h>
-  // wglCreateContext / wglMakeCurrent are declared in wingdi.h -> no wglext.h needed here.
+  // wglCreateContext / wglMakeCurrent / wglGetProcAddress are declared in wingdi.h.
   #if defined(_MSC_VER)
     #pragma comment(lib, "opengl32.lib")
     #pragma comment(lib, "gdi32.lib")
@@ -17,11 +17,8 @@
   #include <X11/Xlib.h>
   #include <X11/Xutil.h>
   #include <GL/glx.h>
-  #include <GL/gl.h>
   #include <unistd.h>
   #include <fcntl.h>
-#else
-  #include <GL/gl.h>
 #endif
 
 namespace enc {
@@ -78,6 +75,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             w->onMouseMove(x, y);
             return 0;
         }
+        case WM_INPUT: {
+            // Raw mouse input: device counts, independent of pointer acceleration, screen
+            // edges and DPI scaling. Only used while the cursor is captured.
+            if (!w->mouseCaptured()) break;
+            UINT size = 0;
+            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 && size == 0)
+                break;
+            BYTE buf[sizeof(RAWINPUT) + 32];
+            if (size > sizeof(buf)) break;
+            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != size) break;
+            const RAWINPUT* ri = (const RAWINPUT*)buf;
+            if (ri->header.dwType == RIM_TYPEMOUSE) {
+                const RAWMOUSE& m = ri->data.mouse;
+                if (m.usFlags & MOUSE_MOVE_ABSOLUTE) break;      // tablets / RDP: ignore
+                if (m.lLastX != 0 || m.lLastY != 0) w->onRawMouse(m.lLastX, m.lLastY);
+            }
+            return 0;
+        }
+        case WM_KILLFOCUS:
+        case WM_CANCELMODE:
+            // Alt-tab / UAC / other window: drop capture so the cursor is usable again;
+            // the game loop re-captures on the next click inside the viewport.
+            if (w->mouseCaptured()) w->setMouseCaptured(false);
+            break;
         case WM_SETCURSOR: {
             if (w->mouseCaptured() && LOWORD(lp) == HTCLIENT) { SetCursor(nullptr); return TRUE; }
             break;
@@ -104,6 +125,8 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     LOGI("headless window backend (no display server)");
     return true;
 #elif defined(_WIN32)
+    // High-DPI aware so the client area is really 1280x720 and cursor/framebuffer agree.
+    SetProcessDPIAware();
     HINSTANCE inst = GetModuleHandle(nullptr);
     const char* cls = "EncombatWindow";
     WNDCLASS wc = {};
@@ -119,6 +142,13 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     SetWindowLongPtr(h, GWLP_USERDATA, (LONG_PTR)this);
     handle_ = h;
     HDC dc = GetDC(h);
+    // Raw mouse input for relative look; WM_INPUT arrives for this window while it has focus.
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01;   // HID_USAGE_PAGE_GENERIC
+    rid.usUsage = 0x02;       // HID_USAGE_GENERIC_MOUSE
+    rid.dwFlags = 0;          // foreground only
+    rid.hwndTarget = h;
+    rawMouse_ = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
     if (software_) {
         // Software framebuffer path: GDI blits, no WGL pixel format / GL context needed.
         ReleaseDC(h, dc);
@@ -136,9 +166,26 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     if (!fmt) { LOGE("ChoosePixelFormat failed"); return false; }
     SetPixelFormat(dc, fmt, &pfd);
     HGLRC rc = wglCreateContext(dc);
-    if (!rc) { LOGE("wglCreateContext failed"); return false; }
+    if (!rc) { LOGE("wglCreateContext failed"); ReleaseDC(h, dc); return false; }
     wglMakeCurrent(dc, rc);
     ctx_ = rc;
+    ReleaseDC(h, dc);
+    // opengl32.dll only exports GL 1.1; shaders/VBOs/VAOs live in the driver and have to be
+    // fetched through wglGetProcAddress with the context current (previously the exe linked
+    // no-op stubs instead, which is why --gl showed a black screen).
+    if (!glApiLoad()) {
+        LOGE("OpenGL entry points unavailable (driver older than OpenGL 1.5?)");
+        return false;
+    }
+    const char* ver = (const char*)glGetString(GL_VERSION);
+    std::string v = ver ? ver : "unknown";
+    LOGI("OpenGL context: " + v);
+    int major = 0, minor = 0;
+    if (ver) std::sscanf(ver, "%d.%d", &major, &minor);
+    if (major < 3 || (major == 3 && minor < 3)) {
+        LOGE("OpenGL 3.3 required for --gl, driver reports " + v);
+        return false;
+    }
     ShowWindow(h, SW_SHOW);
     UpdateWindow(h);
     return true;
@@ -167,6 +214,12 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
 
 void Window::destroy() {
 #if defined(_WIN32)
+    ClipCursor(nullptr);   // never leave the cursor trapped in a dead window's rect
+    if (ctx_) {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext((HGLRC)ctx_);
+        ctx_ = nullptr;
+    }
     if (handle_) {
         if (cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; }
         DestroyWindow((HWND)handle_); handle_ = nullptr;
@@ -244,7 +297,10 @@ bool Window::pollEvents() {
 
 void Window::swapBuffers() {
 #if defined(_WIN32)
-    if (handle_) SwapBuffers(GetDC((HWND)handle_));
+    if (handle_) {
+        HDC dc = GetDC((HWND)handle_);
+        if (dc) { SwapBuffers(dc); ReleaseDC((HWND)handle_, dc); }
+    }
 #elif defined(ENCOMBAT_X11)
     if (handle_ && ctx_) glXSwapBuffers((Display*)ctx_, (::Window)(intptr_t)handle_);
 #endif
@@ -284,13 +340,13 @@ void Window::presentSoftware(int w, int h, const void* rgba) {
         bw = w; bh = h;
     }
     if (bmp && bits) {
-        // RGBA (source) -> BGRA (DIB). Alpha is unused by GDI blits.
+        // RGBA (source) -> BGRA (DIB), 32 bits at a time. Alpha is unused by GDI blits.
         const size_t n = size_t(w) * h;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d32 = reinterpret_cast<uint32_t*>(bits);
         for (size_t i = 0; i < n; ++i) {
-            bits[i*4+0] = src[i*4+2];
-            bits[i*4+1] = src[i*4+1];
-            bits[i*4+2] = src[i*4+0];
-            bits[i*4+3] = 255;
+            uint32_t v = s32[i];
+            d32[i] = 0xFF000000u | ((v & 0x000000FFu) << 16) | (v & 0x0000FF00u) | ((v >> 16) & 0x000000FFu);
         }
         HGDIOBJ old = SelectObject(memdc, bmp);
         BitBlt(dc, 0, 0, w, h, memdc, 0, 0, SRCCOPY);
@@ -303,38 +359,54 @@ void Window::presentSoftware(int w, int h, const void* rgba) {
 }
 
 void Window::onMouseMove(int x, int y) {
-    if (captured_) {
-        // Relative mouse look: report the delta from the window centre, then re-centre.
+    // With raw input the pointer position is irrelevant while captured; the old code
+    // re-centred the cursor from inside WM_MOUSEMOVE, which shrank or doubled the
+    // reported delta every time a mouse event arrived late (hence the erratic turning).
+    if (captured_ && rawMouse_) return;
+    input_.setMouse((float)x, (float)y);
+}
+
+void Window::onRawMouse(int dx, int dy) {
+    if (!captured_) return;
 #if defined(_WIN32)
-        if (handle_) {
-            RECT rc; GetClientRect((HWND)handle_, &rc);
-            int cx = (rc.right - rc.left) / 2, cy = (rc.bottom - rc.top) / 2;
-            int dx = x - cx, dy = y - cy;
-            if (dx != 0 || dy != 0) {
-                input_.addMouseDelta((float)dx, (float)dy);
-                POINT p = { cx, cy };
-                ClientToScreen((HWND)handle_, &p);
-                SetCursorPos(p.x, p.y);
-            }
-        }
-#else
-        input_.setMouse((float)x, (float)y);
+    // A single WM_INPUT can carry a burst bigger than any human flick (RDP, driver
+    // coalescing); clamp so one packet cannot spin the camera around.
+    if (dx > 400) dx = 400; else if (dx < -400) dx = -400;
+    if (dy > 400) dy = 400; else if (dy < -400) dy = -400;
 #endif
+    input_.addMouseDelta((float)dx, (float)dy);
+}
+
+void Window::updateCursorClip() {
+#if defined(_WIN32)
+    if (!handle_) return;
+    if (captured_) {
+        RECT rc; GetClientRect((HWND)handle_, &rc);
+        POINT tl = { rc.left, rc.top }, br = { rc.right, rc.bottom };
+        ClientToScreen((HWND)handle_, &tl);
+        ClientToScreen((HWND)handle_, &br);
+        RECT clip = { tl.x, tl.y, br.x, br.y };
+        ClipCursor(&clip);
     } else {
-        input_.setMouse((float)x, (float)y);
+        ClipCursor(nullptr);
     }
+#endif
 }
 
 void Window::setMouseCaptured(bool captured) {
+    if (captured_ == captured) { updateCursorClip(); return; }
     captured_ = captured;
+    if (!captured_) input_.clearMouseDelta();
 #if defined(_WIN32)
     if (handle_) {
         if (captured && !cursorHidden_) { ShowCursor(FALSE); cursorHidden_ = true; }
         else if (!captured && cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; }
-        if (captured) {
+        updateCursorClip();
+        if (captured && !rawMouse_) {
+            // Fallback when raw input is unavailable: centre once; deltas are derived in
+            // onMouseMove from the window centre.
             RECT rc; GetClientRect((HWND)handle_, &rc);
-            int cx = (rc.right - rc.left) / 2, cy = (rc.bottom - rc.top) / 2;
-            POINT p = { cx, cy };
+            POINT p = { (rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2 };
             ClientToScreen((HWND)handle_, &p);
             SetCursorPos(p.x, p.y);
         }

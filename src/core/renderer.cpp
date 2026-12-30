@@ -5,21 +5,20 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <cstring>
-#if defined(_WIN32)
-  #include <windows.h>
-  #include <GL/gl.h>
-#else
-  #include <GL/gl.h>
-#endif
+#include <thread>
+#include <atomic>
+#include "GL/gl_api.h"
 
 namespace enc {
 
 Mat4 Camera::view() const {
-    Mat4 m = glm::identity<Mat4>();
-    m = glm::rotate(m, -yaw, Vec3(0, 1, 0));
-    m = glm::rotate(m, -pitch, Vec3(1, 0, 0));
-    m = glm::translate(m, -pos);
-    return m;
+    // Yaw is applied first in world space, pitch second around the camera's *local* X axis:
+    //   view = Rx(-pitch) * Ry(-yaw) * T(-pos)
+    // (The old order Ry * Rx rotated pitch around the world X axis, which turned into roll
+    //  whenever yaw was near +-90 degrees and inverted pitch at yaw = 180 degrees.)
+    Mat4 yawM = glm::rotate(glm::identity<Mat4>(), -yaw, Vec3(0, 1, 0));
+    Mat4 pitchM = glm::rotate(glm::identity<Mat4>(), -pitch, Vec3(1, 0, 0));
+    return pitchM * yawM * glm::translate(glm::identity<Mat4>(), -pos);
 }
 Mat4 Camera::proj(float aspect) const {
     return glm::perspective(glm::radians(fov), aspect, 0.05f, 2000.0f);
@@ -100,14 +99,19 @@ static unsigned compileShader(int type, const char* src) {
     }
     return s;
 }
-static unsigned makeProgram(const char* vs, const char* fs) {
+static unsigned makeProgram(const char* vs, const char* fs, bool& linked) {
     unsigned v = compileShader(GL_VERTEX_SHADER, vs);
     unsigned f = compileShader(GL_FRAGMENT_SHADER, fs);
     unsigned p = glCreateProgram();
+    if (!p) { linked = false; return 0; }
     glAttachShader(p, v); glAttachShader(p, f);
     glLinkProgram(p);
     int ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) { char buf[1024]; glGetProgramInfoLog(p, sizeof(buf), nullptr, buf); LOGE(std::string("program link: ") + buf); }
+    if (!ok) {
+        char buf[1024]; glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
+        LOGE(std::string("program link: ") + buf);
+        linked = false;
+    }
     glDeleteShader(v); glDeleteShader(f);
     return p;
 }
@@ -126,20 +130,29 @@ bool Renderer::init(bool software) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
-    setupShaders();
+    if (!setupShaders()) { LOGE("shader setup failed - OpenGL path unusable"); return false; }
+    // Non-zero default fog for the GL path: uninitialised uFogRange (0,0) makes the shader
+    // treat every fragment as fully fogged with uFogColor = black.
+    glUseProgram(prog3D_);
+    glUniform3f(glGetUniformLocation(prog3D_, "uFogColor"), fogColor_.r, fogColor_.g, fogColor_.b);
+    glUniform2f(glGetUniformLocation(prog3D_, "uFogRange"), fogStart_, fogEnd_);
+    glUniform3f(glGetUniformLocation(prog3D_, "uLightColor"), 1.0f, 1.0f, 1.0f);
     glGenVertexArrays(1, &vao_);
     glBindVertexArray(vao_);
     glGenBuffers(1, &vbo_);
     glGenBuffers(1, &ebo_);
     glGenBuffers(1, &uvbuf_);
     glGenBuffers(1, &nbuf_);
-    LOGI("Renderer initialised (OpenGL " + std::string((const char*)glGetString(GL_VERSION)) + ")");
+    const char* ver = (const char*)glGetString(GL_VERSION);
+    LOGI("Renderer initialised (OpenGL " + std::string(ver ? ver : "unknown") + ")");
     return true;
 }
 
-void Renderer::setupShaders() {
-    prog3D_ = makeProgram(VS3D, FS3D);
-    prog2D_ = makeProgram(VS2D, FS2D);
+bool Renderer::setupShaders() {
+    bool ok = true;
+    prog3D_ = makeProgram(VS3D, FS3D, ok);
+    prog2D_ = makeProgram(VS2D, FS2D, ok);
+    return ok && prog3D_ != 0 && prog2D_ != 0;
 }
 
 void Renderer::resize(int w, int h) {
@@ -162,6 +175,7 @@ void Renderer::beginFrame(const Color& clear) {
 
 void Renderer::endFrame() {
     if (software_) {
+        flushTriangles();
         auto post = [&](auto&& fn) {
             for (int y = 0; y < h_; ++y) for (int x = 0; x < w_; ++x) {
                 size_t i = (size_t(y) * w_ + x) * 4;
@@ -270,7 +284,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                     sv[k].uv = src[k]->uv;
                     sv[k].light = src[k]->light;
                 }
-                cpuTriangle3D(sv[0], sv[1], sv[2], textured ? texId : 0, tint);
+                queueTriangle3D(sv[0], sv[1], sv[2], textured ? texId : 0, tint);
                 stats_.triangles++;
             };
             for (int k = 1; k + 1 < pn; ++k) emit(poly[0], poly[k], poly[k + 1]);
@@ -420,6 +434,7 @@ void Renderer::drawArrays2D(const float* verts, int count, const Color& color, u
 }
 
 void Renderer::drawRect2D(float x, float y, float w, float h, const Color& color) {
+    if (software_) { cpuRect(x, y, w, h, color); stats_.drawCalls++; return; }
     float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
     drawArrays2D(v, 6, color, 0, false);
 }
@@ -548,25 +563,47 @@ void Renderer::cpuImage(float x, float y, float w, float h, unsigned texId,
     const float du = (u1 - u0) * invW, dv = (v1 - v0) * invH;
     const float tR = tint.r, tG = tint.g, tB = tint.b, tA = tint.a;
     const bool opaque = (tA >= 0.999f) && !mask;
+    // The source coordinate advances by a constant step per pixel, so it is kept as a
+    // 16.16 fixed-point value: tx = (fx >> 16) costs no multiply (the old code did
+    // int(fu * tw) per pixel, which dominated full-screen menu blits).
+    const float sx = du * float(tw) * 65536.0f, sy = dv * float(th) * 65536.0f;
+    const int n = x1 - x0;
     for (int py = y0; py < y1; ++py) {
         float fv = v0 + dv * (py - y);
         int ty = int(fv * th); if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
         const uint8_t* trow = pix + size_t(ty) * tw * 4;
         float fu = u0 + du * (x0 - x);
+        // 16.16 fixed point only when it fits: a full-screen 1:1 blit steps by tw*65536,
+        // which would overflow the 32-bit accumulator for any texture wider than 32767 px
+        // (and for 2048-wide atlases with large u spans). Fall back to float stepping then.
+        const float fend = fu * float(tw) + sx * float(std::max(0, n - 1)) * (1.0f / 65536.0f);
+        const bool useFixed = std::abs(sx) < 1.0e6f && std::abs(fu * float(tw)) < 1.0e6f &&
+                              std::abs(fend) < 1.0e6f;
+        float fu2 = fu;
+        int32_t fxi = 0, fstep = 0;
+        if (useFixed) {
+            fxi = int32_t(fu * float(tw) * 65536.0f);
+            fstep = int32_t(sx);
+        }
         uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
+        auto stepX = [&](int i) -> int {
+            int tx;
+            if (useFixed) tx = fxi >> 16;
+            else { tx = int(fu2 * tw); fu2 += du; }
+            if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
+            return tx;
+        };
         if (opaque) {
-            for (int px = x0; px < x1; ++px, p += 4, fu += du) {
-                int tx = int(fu * tw); if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
-                const uint8_t* s = trow + tx * 4;
+            for (int i = 0; i < n; ++i, p += 4, fxi += fstep) {
+                const uint8_t* s = trow + stepX(i) * 4;
                 p[0] = uint8_t(s[0] * tR);
                 p[1] = uint8_t(s[1] * tG);
                 p[2] = uint8_t(s[2] * tB);
                 p[3] = 255;
             }
         } else {
-            for (int px = x0; px < x1; ++px, p += 4, fu += du) {
-                int tx = int(fu * tw); if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
-                const uint8_t* s = trow + tx * 4;
+            for (int i = 0; i < n; ++i, p += 4, fxi += fstep) {
+                const uint8_t* s = trow + stepX(i) * 4;
                 float sa = s[3] * (1.0f / 255.0f);
                 float sr = s[0], sg = s[1], sb = s[2];
                 if (mask) { sr = sg = sb = 255.0f; }
@@ -581,44 +618,77 @@ void Renderer::cpuImage(float x, float y, float w, float h, unsigned texId,
                 p[3] = 255;
             }
         }
+        (void)sy;
     }
 }
 
-void Renderer::cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
-                             unsigned texId, const Color& tint) {
-    float minx = std::max(0.0f, std::min({a.screen.x, b.screen.x, c.screen.x}));
-    float maxx = std::min(float(w_ - 1), std::max({a.screen.x, b.screen.x, c.screen.x}));
-    float miny = std::max(0.0f, std::min({a.screen.y, b.screen.y, c.screen.y}));
-    float maxy = std::min(float(h_ - 1), std::max({a.screen.y, b.screen.y, c.screen.y}));
-    if (maxx < minx || maxy < miny) return;
-    float denom = (b.screen.y - c.screen.y) * (a.screen.x - c.screen.x) + (c.screen.x - b.screen.x) * (a.screen.y - c.screen.y);
-    if (std::abs(denom) < 1e-7f) return;
+void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
+                               unsigned texId, const Color& tint) {
+    // Cheap early-outs so degenerate / off-screen triangles never enter the queue.
+    const float minx = std::min({a.screen.x, b.screen.x, c.screen.x});
+    const float maxx = std::max({a.screen.x, b.screen.x, c.screen.x});
+    if (maxx < 0.0f || minx > float(w_)) return;
+    const float miny = std::min({a.screen.y, b.screen.y, c.screen.y});
+    const float maxy = std::max({a.screen.y, b.screen.y, c.screen.y});
+    if (maxy < 0.0f || miny > float(h_)) return;
+    const float denom = (b.screen.y - c.screen.y) * (a.screen.x - c.screen.x)
+                      + (c.screen.x - b.screen.x) * (a.screen.y - c.screen.y);
+    if (std::abs(denom) < 1e-9f) return;
 
-    const uint8_t* pix = nullptr; int tw = 0, th = 0; bool mask = false;
+    SoftTri t;
+    t.v[0] = a; t.v[1] = b; t.v[2] = c;
+    t.tint = tint;
     if (texId) {
         auto sit = softSurfaces_.find(texId);
-        if (sit != softSurfaces_.end()) { pix = sit->second.px.data(); tw = sit->second.w; th = sit->second.h; mask = sit->second.alphaMask; }
-        else if (g_textureManager) {
-            const Texture* t = g_textureManager->info(texId);
-            if (t && !t->pixels.empty()) { pix = t->pixels.data(); tw = t->width; th = t->height; }
+        if (sit != softSurfaces_.end()) {
+            t.pix = sit->second.px.data(); t.tw = sit->second.w; t.th = sit->second.h;
+            t.mask = sit->second.alphaMask;
+        } else if (g_textureManager) {
+            const Texture* tx = g_textureManager->info(texId);
+            if (tx && !tx->pixels.empty()) {
+                t.pix = tx->pixels.data(); t.tw = tx->width; t.th = tx->height;
+                t.hasAlpha = tx->hasAlpha;
+            }
         }
     }
-    if (zbuf_.size() != size_t(w_) * h_) zbuf_.assign(size_t(w_) * h_, 1.0f);
+    const float tA = tint.a;
+    t.opaque = (tA >= 0.999f) && !t.mask && (!t.pix || !t.hasAlpha);
+    // A fully transparent non-textured triangle contributes nothing.
+    if (!t.pix && tA <= 0.004f) return;
+    tris_.push_back(t);
+}
 
-    // Incremental edge functions: w0/w1 advance by constant steps along x and y,
-    // which removes ~6 multiplies per pixel from the inner loop.
+void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
+    const SoftVert& a = t.v[0];
+    const SoftVert& b = t.v[1];
+    const SoftVert& c = t.v[2];
+    const float minx = std::max(0.0f, std::min({a.screen.x, b.screen.x, c.screen.x}));
+    const float maxx = std::min(float(w_ - 1), std::max({a.screen.x, b.screen.x, c.screen.x}));
+    const float miny = std::max(float(yFrom), std::min({a.screen.y, b.screen.y, c.screen.y}));
+    const float maxy = std::min(float(yTo < 0 ? (h_ - 1) : (yTo - 1)),
+                                std::max({a.screen.y, b.screen.y, c.screen.y}));
+    if (maxx < minx || maxy < miny) return;
+    const float denom = (b.screen.y - c.screen.y) * (a.screen.x - c.screen.x)
+                      + (c.screen.x - b.screen.x) * (a.screen.y - c.screen.y);
+    if (std::abs(denom) < 1e-9f) return;
+
     const float invDenom = 1.0f / denom;
     const float A0 = (b.screen.y - c.screen.y) * invDenom, B0 = (c.screen.x - b.screen.x) * invDenom;
     const float A1 = (c.screen.y - a.screen.y) * invDenom, B1 = (a.screen.x - c.screen.x) * invDenom;
-    const float dW0dx = A0, dW0dy = B0;
-    const float dW1dx = A1, dW1dy = B1;
-    // edge coeffs relative to vertex c: w0 = A0*(x - cx) + B0*(y - cy)
     const float cx = c.screen.x, cy = c.screen.y;
-    float w0row = A0 * (float(int(minx)) + 0.5f - cx) + B0 * (float(int(miny)) + 0.5f - cy);
-    float w1row = A1 * (float(int(minx)) + 0.5f - cx) + B1 * (float(int(miny)) + 0.5f - cy);
+    // Snap the starting scanline to the band start so each band evaluates its own rows.
+    const int yStart = int(miny);
+    const int yEnd = int(maxy);
+    if (yStart > yEnd) return;
+    const float x0 = float(int(minx)) + 0.5f;
+    const float y0 = float(yStart) + 0.5f;
+    float w0row = A0 * (x0 - cx) + B0 * (y0 - cy);
+    float w1row = A1 * (x0 - cx) + B1 * (y0 - cy);
+
     const float zA = a.screen.z, zB = b.screen.z, zC = c.screen.z;
-    const float dZdx = zA * dW0dx + zB * dW1dx - zC * (dW0dx + dW1dx);   // dz/dx = (zA - zC)*dW0dx + (zB - zC)*dW1dx
-    const float dZdy = zA * dW0dy + zB * dW1dy - zC * (dW0dy + dW1dy);
+    const float dW0dx = A0, dW0dy = B0, dW1dx = A1, dW1dy = B1;
+    const float dZdx = (zA - zC) * dW0dx + (zB - zC) * dW1dx;
+    const float dZdy = (zA - zC) * dW0dy + (zB - zC) * dW1dy;
     const float iwA = a.iw, iwB = b.iw, iwC = c.iw;
     const float dIwdx = (iwA - iwC) * dW0dx + (iwB - iwC) * dW1dx;
     const float dIwdy = (iwA - iwC) * dW0dy + (iwB - iwC) * dW1dy;
@@ -638,28 +708,28 @@ void Renderer::cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVer
     float urow = uA * w0row + uB * w1row + uC * (1.0f - w0row - w1row);
     float vrow = vA * w0row + vB * w1row + vC * (1.0f - w0row - w1row);
 
+    const uint8_t* pix = t.pix;
+    const int tw = t.tw, th = t.th;
+    const bool mask = t.mask;
+    const bool opaque = t.opaque;
     const float invFogSpan = 1.0f / (fogEnd_ - fogStart_);
     const float fogR = fogColor_.r * 255.0f, fogG = fogColor_.g * 255.0f, fogB = fogColor_.b * 255.0f;
-    const float tR = tint.r, tG = tint.g, tB = tint.b, tA = tint.a;
-    const float oneMinusAlphaF = 1.0f - tA; // not used for opaque; kept for clarity
-    (void)oneMinusAlphaF;
+    const float tR = t.tint.r, tG = t.tint.g, tB = t.tint.b, tA = t.tint.a;
+    const int bxl = int(minx), bxr = int(maxx);
 
-    for (int y = int(miny); y <= int(maxy); ++y) {
-        // Analytic x-span for this scanline from the three edge functions: only the covered
-        // part of the bounding box is walked (big wins on large floor/wall triangles).
-        const int bxl = int(minx), bxr = int(maxx);
+    for (int y = yStart; y <= yEnd; ++y) {
         int xl = bxl, xr = bxr;
         {
-            // Double precision: after near-plane clipping projected vertices can reach 1e5+,
-            // where float edge slopes lose too much accuracy for a reliable x-span.
+            // Analytic x-span in double precision (see history: float slopes lose accuracy
+            // for triangles clipped against the near plane).
             const double px0 = double(bxl) + 0.5;
             const double w0r = w0row, w1r = w1row;
             const double dx0 = double(dW0dx), dx1 = double(dW1dx);
             auto clip = [&](double v, double d) {
                 if (std::abs(d) < 1e-14) { if (v < 0.0) { xl = bxr + 1; } return; }
                 double x = px0 - v / d;
-                if (d > 0) { double c = std::ceil(x); if (c > xl) xl = (c > double(bxr)) ? bxr + 1 : int(c); }
-                else       { double f = std::floor(x); if (f < xr) xr = (f < double(bxl)) ? bxl - 1 : int(f); }
+                if (d > 0) { double cc = std::ceil(x); if (cc > xl) xl = (cc > double(bxr)) ? bxr + 1 : int(cc); }
+                else       { double ff = std::floor(x); if (ff < xr) xr = (ff < double(bxl)) ? bxl - 1 : int(ff); }
             };
             clip(w1r, dx1);
             clip(w0r, dx0);
@@ -667,58 +737,133 @@ void Renderer::cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVer
             if (std::isnan(w0r) || std::isnan(w1r) || std::isnan(dx0) || std::isnan(dx1)) { xl = bxl; xr = bxr; }
         }
         if (xl <= xr) {
-        const int span = xl - int(minx);
-        float w0 = w0row + dW0dx * span, w1 = w1row + dW1dx * span;
-        float z = zrow + dZdx * span, iw = iwrow + dIwdx * span, light = lrow + dLdx * span;
-        float uu = urow + dUdx * span, vv = vrow + dVdx * span;
-        size_t zi = size_t(y) * w_ + xl;
-        uint8_t* dst = fb_.data() + zi * 4;
-        for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
-            float w2 = 1.0f - w0 - w1;
-            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
-                zbuf_[zi] = z;
-                float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
-                if (pix) {
-                    float invIw = 1.0f / iw;
-                    // Fractional UV without libm floor(): truncate, then wrap negatives into [0,1).
-                    float u = uu * invIw, v = vv * invIw;
-                    float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
-                    float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
-                    int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
-                    int ty = int(fv * th); if (ty >= th) ty = th - 1;
-                    size_t si = (size_t(ty) * tw + tx) * 4;
-                    sr = pix[si]; sg = pix[si + 1]; sb = pix[si + 2]; sa = pix[si + 3] * (1.0f / 255.0f);
-                    if (mask) { sr = sg = sb = 255.0f; }
-                }
-                float al = sa * tA;
-                if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
-                else {
-                    float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
-                    float fogT = (viewDist - fogStart_) * invFogSpan;
-                    if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
-                    float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
-                    if (fogT > 0.001f) {
-                        fr += (fogR - fr) * fogT;
-                        fg += (fogG - fg) * fogT;
-                        fb += (fogB - fb) * fogT;
+            const int span = xl - int(minx);
+            float w0 = w0row + dW0dx * span, w1 = w1row + dW1dx * span;
+            float z = zrow + dZdx * span, iw = iwrow + dIwdx * span, light = lrow + dLdx * span;
+            float uu = urow + dUdx * span, vv = vrow + dVdx * span;
+            size_t zi = size_t(y) * w_ + xl;
+            uint8_t* dst = fb_.data() + zi * 4;
+            if (opaque) {
+                // Fast path: no blending, no alpha fetch, straight opaque store.
+                for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                        float sr = 255.0f, sg = 255.0f, sb = 255.0f;
+                        float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
+                        float fogT = (viewDist - fogStart_) * invFogSpan;
+                        if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
+                        if (pix) {
+                            float invIw = 1.0f / iw;
+                            float u = uu * invIw, v = vv * invIw;
+                            float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
+                            float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
+                            int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
+                            int ty = int(fv * th); if (ty >= th) ty = th - 1;
+                            const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
+                            sr = s[0]; sg = s[1]; sb = s[2];
+                        }
+                        float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
+                        if (fogT > 0.001f) {
+                            fr += (fogR - fr) * fogT;
+                            fg += (fogG - fg) * fogT;
+                            fb += (fogB - fb) * fogT;
+                        }
+                        zbuf_[zi] = z;
+                        dst[0] = uint8_t(fr < 0 ? 0 : (fr > 255 ? 255 : fr));
+                        dst[1] = uint8_t(fg < 0 ? 0 : (fg > 255 ? 255 : fg));
+                        dst[2] = uint8_t(fb < 0 ? 0 : (fb > 255 ? 255 : fb));
+                        dst[3] = 255;
                     }
-                    float inv = 1.0f - al;
-                    float r = dst[0] * inv + fr * al;
-                    float g = dst[1] * inv + fg * al;
-                    float b = dst[2] * inv + fb * al;
-                    dst[0] = uint8_t(r < 0 ? 0 : (r > 255 ? 255 : r));
-                    dst[1] = uint8_t(g < 0 ? 0 : (g > 255 ? 255 : g));
-                    dst[2] = uint8_t(b < 0 ? 0 : (b > 255 ? 255 : b));
-                    dst[3] = 255;
+                    w0 += dW0dx; w1 += dW1dx;
+                    z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+                }
+            } else {
+                for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                        zbuf_[zi] = z;
+                        float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
+                        if (pix) {
+                            float invIw = 1.0f / iw;
+                            float u = uu * invIw, v = vv * invIw;
+                            float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
+                            float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
+                            int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
+                            int ty = int(fv * th); if (ty >= th) ty = th - 1;
+                            const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
+                            sr = s[0]; sg = s[1]; sb = s[2]; sa = s[3] * (1.0f / 255.0f);
+                            if (mask) { sr = sg = sb = 255.0f; }
+                        }
+                        float al = sa * tA;
+                        if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
+                        else {
+                            float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
+                            float fogT = (viewDist - fogStart_) * invFogSpan;
+                            if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
+                            float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
+                            if (fogT > 0.001f) {
+                                fr += (fogR - fr) * fogT;
+                                fg += (fogG - fg) * fogT;
+                                fb += (fogB - fb) * fogT;
+                            }
+                            if (al >= 0.996f) {
+                                dst[0] = uint8_t(fr < 0 ? 0 : (fr > 255 ? 255 : fr));
+                                dst[1] = uint8_t(fg < 0 ? 0 : (fg > 255 ? 255 : fg));
+                                dst[2] = uint8_t(fb < 0 ? 0 : (fb > 255 ? 255 : fb));
+                            } else {
+                                float inv = 1.0f - al;
+                                float r = dst[0] * inv + fr * al;
+                                float g = dst[1] * inv + fg * al;
+                                float b = dst[2] * inv + fb * al;
+                                dst[0] = uint8_t(r < 0 ? 0 : (r > 255 ? 255 : r));
+                                dst[1] = uint8_t(g < 0 ? 0 : (g > 255 ? 255 : g));
+                                dst[2] = uint8_t(b < 0 ? 0 : (b > 255 ? 255 : b));
+                            }
+                            dst[3] = 255;
+                        }
+                    }
+                    w0 += dW0dx; w1 += dW1dx;
+                    z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
                 }
             }
-            w0 += dW0dx; w1 += dW1dx;
-            z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
-        }
         }
         w0row += dW0dy; w1row += dW1dy;
         zrow += dZdy; iwrow += dIwdy; lrow += dLdy; urow += dUdy; vrow += dVdy;
     }
+}
+
+void Renderer::flushTriangles() {
+    if (tris_.empty()) return;
+    if (zbuf_.size() != size_t(w_) * h_) zbuf_.assign(size_t(w_) * h_, 1.0f);
+    // Band-parallel rasterisation: rows of the frame are split into horizontal bands and
+    // processed by worker threads that share the triangle list read-only and write disjoint
+    // framebuffer rows. Band order is preserved per pixel, so the output is bit-identical
+    // to the single-threaded path.
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    int threads = int(std::min<unsigned>(hw, 8u));
+    if (threads <= 1 || h_ < 64 || tris_.size() < 24) {
+        for (const auto& t : tris_) rasterizeTri(t, 0, -1);
+        tris_.clear();
+        return;
+    }
+    const int bands = threads * 2;              // more bands than threads -> better load balance
+    const int bandH = (h_ + bands - 1) / bands;
+    std::atomic<int> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            int b = next.fetch_add(1);
+            if (b >= bands) break;
+            int y0 = b * bandH, y1 = std::min(h_, y0 + bandH);
+            for (const auto& t : tris_) rasterizeTri(t, y0, y1);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(size_t(threads - 1));
+    for (int i = 0; i < threads - 1; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& th : pool) th.join();
+    tris_.clear();
 }
 
 void Renderer::cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Color& col) {

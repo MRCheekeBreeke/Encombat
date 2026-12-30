@@ -196,6 +196,38 @@ int main(int argc, char** argv) {
     game.tick(1.0f/60.0f); game.render();
     r.screenshot(shotDir + "/gameplay_night_nvg.png");
 
+    // 8b. Camera orientation: view matrix must agree with Camera::forward()/right() at any
+    // yaw and pitch (the old Ry*Rx order rolled the horizon near yaw = +-90 deg).
+    {
+        enc::Camera c;
+        c.yaw = 1.2f; c.pitch = 0.5f;
+        enc::Mat4 v = c.view();
+        auto axisWorld = [&](const enc::Vec4& a) {
+            enc::Vec4 w = glm::inverse(v) * a;
+            return enc::Vec3(w.x, w.y, w.z);
+        };
+        check(glm::length(axisWorld(enc::Vec4(0, 0, -1, 0)) - c.forward()) < 1e-4f,
+              "view matrix forward matches Camera::forward (yaw+pitch)");
+        check(glm::length(axisWorld(enc::Vec4(1, 0, 0, 0)) - c.right()) < 1e-4f,
+              "view matrix right matches Camera::right (no roll from pitch)");
+        check(std::abs(axisWorld(enc::Vec4(0, 1, 0, 0)).y - std::cos(c.pitch)) < 1e-4f,
+              "camera up has cos(pitch) vertical component (horizon stays level)");
+    }
+    // 8c. Mouse look: mouse right must turn the view right (forward gains +x at yaw 0),
+    // mouse down must look down.
+    game.startMap("proving_ground");
+    game.player().yaw = 0.0f; game.player().pitch = 0.0f;
+    game.input().addMouseDelta(200.0f, 0.0f);
+    game.tick(1.0f / 60.0f);
+    game.input().endFrame();
+    check(game.player().yaw < 0.0f, "mouse right decreases yaw");
+    check(game.player().camera().forward().x > 0.01f, "mouse right turns camera towards +right");
+    game.input().addMouseDelta(0.0f, 200.0f);
+    game.tick(1.0f / 60.0f);
+    game.input().endFrame();
+    check(game.player().pitch < 0.0f && game.player().camera().forward().y < 0.0f,
+          "mouse down looks down");
+
     // 9. Audio
     check(enc::g_audio->soundCount() >= 6 || game.console().execute("dump_audio " + shotDir + "/mix.wav").find("wrote") != std::string::npos,
           "audio assets load and mix");

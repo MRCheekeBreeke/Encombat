@@ -1,5 +1,6 @@
 // No-op OpenGL symbol stubs for headless test builds on hosts without libGL.
-// On Win10 / desktop Linux the real opengl32.lib / libGL is linked instead.
+// On Win10 / desktop Linux the real opengl32.lib / libGL is linked instead
+// (on Windows GL 3.3 entry points are resolved at runtime by third_party/gl_api.cpp).
 #include "GL/gl.h"
 
 extern "C" {
@@ -13,6 +14,7 @@ void glViewport(int,int,int,int) {}
 void glLineWidth(float) {}
 void glGenVertexArrays(int n, GLuint* a) { for (int i=0;i<n;++i) a[i]=1; }
 void glBindVertexArray(GLuint) {}
+void glDeleteVertexArrays(int, const GLuint*) {}
 void glGenBuffers(int n, GLuint* a) { for (int i=0;i<n;++i) a[i]=1; }
 void glBindBuffer(GLenum, GLuint) {}
 void glBufferData(GLenum, GLsizeiptr, const void*, GLenum) {}

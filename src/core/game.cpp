@@ -51,7 +51,11 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     if (!dedicated) {
         g_renderer = new Renderer();
         g_renderer->resize(1280, 720);
-        g_renderer->init(softwareRenderer);
+        if (!g_renderer->init(softwareRenderer)) {
+            LOGE("renderer init failed");
+            return false;
+        }
+        player_.sensScale = clampf(cfg.getFloat("input", "sensitivity", 1.0f), 0.1f, 5.0f);
         Text* t = new Text();
         t->loadFont(dataDir + "/fonts/russo-one.ttf", 40);       // slot 0: Cyrillic military display
         t->loadFont(dataDir + "/fonts/tektur-bold.ttf", 40);     // slot 1: Cyrillic industrial

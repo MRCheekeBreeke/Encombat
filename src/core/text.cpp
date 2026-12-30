@@ -3,7 +3,7 @@
 #include "globals.hpp"
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
-#include <GL/gl.h>
+#include "GL/gl_api.h"
 #include <fstream>
 
 namespace enc {
@@ -78,6 +78,12 @@ void Text::buildAtlas(Font& f, const std::string& path) {
         }
         f.atlas = g_renderer->registerSoftSurface(ATLAS, ATLAS, rgba.data(), true);
     } else {
+        // RGBA atlas: white RGB with the glyph coverage in alpha. A legacy GL_ALPHA texture
+        // samples as (0,0,0,alpha) in a 3.3 core shader, which painted all text black.
+        std::vector<uint8_t> rgba(size_t(ATLAS) * ATLAS * 4);
+        for (size_t i = 0; i < atlas.size(); ++i) {
+            rgba[i*4] = 255; rgba[i*4+1] = 255; rgba[i*4+2] = 255; rgba[i*4+3] = atlas[i];
+        }
         glGenTextures(1, &f.atlas);
         glBindTexture(GL_TEXTURE_2D, f.atlas);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -85,7 +91,7 @@ void Text::buildAtlas(Font& f, const std::string& path) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ATLAS, ATLAS, 0, GL_ALPHA, GL_UNSIGNED_BYTE, atlas.data());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS, ATLAS, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     }
     LOGI("font loaded: " + path + " glyphs=" + std::to_string(f.glyphs.size()));
 }

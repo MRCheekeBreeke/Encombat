@@ -28,6 +28,7 @@ private:
 struct Texture {
     unsigned glId = 0;
     int width = 0, height = 0, channels = 4;
+    bool hasAlpha = false;   // true when any pixel of the RGBA buffer is not fully opaque
     std::vector<uint8_t> pixels;
 };
 

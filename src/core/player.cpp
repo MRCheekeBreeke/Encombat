@@ -156,10 +156,12 @@ void Player::update(float dt, float now, Input& input, World& world,
         }
     }
 
-    // Look
+    // Look. Raw mouse counts are used; 0.0008 rad/count is ~25 cm per 360 deg at 800 CPI.
+    // Positive dx (mouse right) must DECREASE yaw: with forward = (-sin yaw, 0, -cos yaw),
+    // decreasing yaw turns the view towards +right.
     if (allowInput) {
-        float sens = ads ? 0.0011f : 0.0022f;
-        yaw += input.mouseDX() * sens;
+        float sens = 0.0008f * sensScale * (ads ? 0.55f : 1.0f);
+        yaw -= input.mouseDX() * sens;
         pitch = clampf(pitch - input.mouseDY() * sens, -1.45f, 1.45f);
     }
 
