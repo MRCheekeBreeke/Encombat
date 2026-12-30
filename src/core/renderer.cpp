@@ -131,6 +131,8 @@ bool Renderer::init(bool software) {
     glBindVertexArray(vao_);
     glGenBuffers(1, &vbo_);
     glGenBuffers(1, &ebo_);
+    glGenBuffers(1, &uvbuf_);
+    glGenBuffers(1, &nbuf_);
     LOGI("Renderer initialised (OpenGL " + std::string((const char*)glGetString(GL_VERSION)) + ")");
     return true;
 }
@@ -234,7 +236,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                     float hemi = 0.5f + 0.5f * n.y;               // sky light from above, bounce from below
                     diff = 0.34f + 0.50f * sun + 0.22f * hemi;
                 }
-                ev[j].light = diff;
+                ev[j].light = diff * lightScale_;
             }
             // Clip the triangle against the near plane z = -NEAR in eye space
             // (OpenGL eye space looks down -Z). Keeps geometry that straddles the camera.
@@ -298,8 +300,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
     if (uvs) {
-        glGenBuffers(1, &ebo_); // reuse as uv buffer slot (kept simple)
-        glBindBuffer(GL_ARRAY_BUFFER, ebo_);
+        glBindBuffer(GL_ARRAY_BUFFER, uvbuf_);
         glBufferData(GL_ARRAY_BUFFER, vertCount * 2 * sizeof(float), uvs, GL_DYNAMIC_DRAW);
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
@@ -307,10 +308,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         glDisableVertexAttribArray(1);
     }
     if (normals) {
-        // pack normals into a temp interleaved upload via second buffer
-        static unsigned nbuf = 0;
-        if (!nbuf) glGenBuffers(1, &nbuf);
-        glBindBuffer(GL_ARRAY_BUFFER, nbuf);
+        glBindBuffer(GL_ARRAY_BUFFER, nbuf_);
         glBufferData(GL_ARRAY_BUFFER, vertCount * 3 * sizeof(float), normals, GL_DYNAMIC_DRAW);
         glEnableVertexAttribArray(2);
         glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
@@ -355,11 +353,25 @@ void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color,
 }
 
 void Renderer::drawLine(const Vec3& a, const Vec3& b, const Color& color) {
-    float v[6] = {a.x, a.y, a.z, b.x, b.y, b.z};
-    float n[6] = {0,1,0, 0,1,0};
+    // Thin camera-facing ribbon (two triangles). Previously this pushed 2 vertices
+    // with GL_TRIANGLES, which rasterises nothing at all.
+    Vec3 dir = b - a;
+    float len = glm::length(dir);
+    if (len < 1e-5f) return;
+    Vec3 mid = (a + b) * 0.5f;
+    Vec3 toCam = cam_.pos - mid;
+    Vec3 side = glm::cross(dir, toCam);
+    float sideLen = glm::length(side);
+    if (sideLen < 1e-6f) side = Vec3(1, 0, 0); else side = side / sideLen;
+    const float halfW = 0.012f + len * 0.0015f;   // keep distant lines visible
+    Vec3 r = side * halfW;
+    Vec3 p0 = a - r, p1 = a + r, p2 = b + r, p3 = b - r;
+    float v[18] = {p0.x,p0.y,p0.z, p1.x,p1.y,p1.z, p2.x,p2.y,p2.z,
+                   p0.x,p0.y,p0.z, p2.x,p2.y,p2.z, p3.x,p3.y,p3.z};
+    Vec3 nrm = glm::normalize(toCam);
+    float n[18]; for (int i = 0; i < 6; ++i) { n[i*3]=nrm.x; n[i*3+1]=nrm.y; n[i*3+2]=nrm.z; }
     Mat4 model = glm::identity<Mat4>();
-    glLineWidth(1.0f);
-    drawMesh(v, 2, nullptr, n, model, color, 0, false);
+    drawMesh(v, 6, nullptr, n, model, color, 0, false);
 }
 
 void Renderer::drawQuad3D(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h, const Color& color, unsigned texId) {

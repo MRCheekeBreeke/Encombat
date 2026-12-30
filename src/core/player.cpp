@@ -120,7 +120,7 @@ void Player::throwGrenade(bool flash, ParticleSystem* fx) {
     g.angVel = Vec3(randf(-8,8), randf(-8,8), randf(-8,8));
     g.flash = flash;
     g.fuse = flash ? 1.8f : 2.5f;
-    extern std::vector<Grenade>* g_grenades;
+    extern std::vector<Grenade>* g_grenades;   // defined in game.cpp (same namespace enc)
     if (g_grenades) g_grenades->push_back(g);
     if (fx) fx->spawnMuzzleFlash(g.pos, c.forward());
 }

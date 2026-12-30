@@ -14,7 +14,8 @@
 namespace enc {
 namespace fs = std::filesystem;
 
-std::vector<ActiveGrenade>* g_grenades = nullptr;
+// Shared with player.cpp (which pushes thrown grenades into it)
+std::vector<Grenade>* g_grenades = nullptr;
 
 bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRenderer) {
     dataDir_ = dataDir;
@@ -262,6 +263,7 @@ void Game::render() {
         Camera cam = player_.camera();
         r.setCamera(cam);
         r.setFog(Color::hex(world_.level().fogHex), 30.0f, 150.0f);
+        r.setLightScale(world_.level().night ? 0.22f : 1.0f);
         r.beginFrame(sky);
         world_.render(r, *g_textureManager, *g_modelManager);
         // ground weapons

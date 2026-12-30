@@ -44,6 +44,7 @@ public:
     void setVignette(float amount);
     void setBlur(bool on);
     void setFog(const Color& color, float start, float end);
+    void setLightScale(float s) { lightScale_ = s; }
 
     RenderStats stats() const { return stats_; }
     int width() const { return w_; }
@@ -55,12 +56,14 @@ private:
     Camera cam_;
     RenderStats stats_;
     unsigned prog3D_ = 0, prog2D_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
+    unsigned uvbuf_ = 0, nbuf_ = 0;
     bool nightVision_ = false;
     float damageFlash_ = 0, vignette_ = 0;
     bool blur_ = false;
     bool software_ = false;
     Color fogColor_{0.55f, 0.62f, 0.70f};
     float fogStart_ = 25.0f, fogEnd_ = 140.0f;
+    float lightScale_ = 1.0f;
     std::vector<uint8_t> fb_;
     struct SoftSurface { int w = 0, h = 0; bool alphaMask = false; std::vector<uint8_t> px; };
     std::map<unsigned, SoftSurface> softSurfaces_;

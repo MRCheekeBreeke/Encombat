@@ -154,7 +154,18 @@ void PhysicsWorld::step(float dt) {
     for (int s = 0; s < substeps; ++s) {
         for (auto& b : bodies_) {
             if (!b.dynamic) continue;
-            if (b.sleeping) continue;
+            if (b.sleeping) {
+                // A sleeping body still has to notice when the ground under it is gone
+                // or when it was teleported: cheap check against statics only.
+                bool supported = false;
+                for (const auto& box : statics_) {
+                    if (b.pos.x + b.halfExtents.x >= box.min.x && b.pos.x - b.halfExtents.x <= box.max.x &&
+                        b.pos.z + b.halfExtents.z >= box.min.z && b.pos.z - b.halfExtents.z <= box.max.z &&
+                        std::abs(b.pos.y - b.halfExtents.y - box.max.y) < 0.35f) { supported = true; break; }
+                }
+                if (supported) continue;
+                b.sleeping = false; b.sleepTimer = 0;
+            }
             b.linVel += gravity_ * h;
             b.linVel *= std::max(0.0f, 1.0f - b.linearDamping * h);
             b.angVel *= std::max(0.0f, 1.0f - b.angularDamping * h);

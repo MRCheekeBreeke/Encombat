@@ -19,14 +19,6 @@ struct GroundWeapon {
     float bob = 0;
 };
 
-struct ActiveGrenade {
-    Vec3 pos, vel;
-    Vec3 angVel;
-    bool flash = false;
-    float fuse = 2.5f;
-    bool alive = true;
-};
-
 class Game {
 public:
     bool init(const std::string& dataDir, bool dedicated = false, bool softwareRenderer = false);
@@ -71,7 +63,7 @@ private:
     NetServer server_;
     NetClient client_;
     std::vector<GroundWeapon> groundWeapons_;
-    std::vector<ActiveGrenade> grenades_;
+    std::vector<Grenade> grenades_;
     std::string prompt_;
     bool noclip_ = false, god_ = false, showFps_ = false, nightVisionReady_ = false;
     Input dummyInput_;
