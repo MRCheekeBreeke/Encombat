@@ -1,0 +1,58 @@
+name: win64-release
+
+on:
+  push:
+    branches:
+      - arena/0e99ad09-encombat
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zig (mingw-w64 cross compiler)
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet ziglang
+          ZIG="$(python3 -c "import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig'))")"
+          chmod +x "$ZIG"
+          "$ZIG" version
+          echo "ZIG=$ZIG" >> "$GITHUB_ENV"
+
+      - name: Build Windows x64 client + server
+        run: bash tools/build_win64.sh
+
+      - name: Package encombat-win64.zip
+        run: python3 tools/package_win64.py
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encombat-win64
+          path: dist/encombat-win64.zip
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (win64-mvp)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: win64-mvp
+          name: "Encombat MVP — Windows x64 (software renderer)"
+          body: |
+            Windows x64 build of the Encombat MVP, cross-compiled with zig (mingw-w64 target).
+
+            Contents
+            - encombat.exe — game client (CPU rasteriser presented via GDI; no OpenGL 3.3 driver required)
+            - encombat_server.exe — dedicated server (UDP 27015)
+            - data/ — assets.epk, maps, fonts, scripts, art
+            - README.txt with keys and CLI flags
+
+            Quick start: unzip, run run.bat (or encombat.exe). Esc for menu, F1 for test maps, ~ for console.
+          files: dist/encombat-win64.zip
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

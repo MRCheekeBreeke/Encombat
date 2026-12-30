@@ -11,3 +11,6 @@ data/shots/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# local cross-build dir
+build-win64/
