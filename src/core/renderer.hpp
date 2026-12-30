@@ -1,0 +1,84 @@
+#pragma once
+#include "common.hpp"
+#include "camera.hpp"
+
+namespace enc {
+
+struct RenderStats {
+    int drawCalls = 0;
+    int triangles = 0;
+    int textures = 0;
+};
+
+class Renderer {
+public:
+    bool init(bool software = false);
+    bool softwareMode() const { return software_; }
+    // Software (headless) renderer: auxiliary RGBA surfaces addressed by opaque ids.
+    // Text atlas glyphs are A8 masks and are registered with format=1.
+    unsigned registerSoftSurface(int w, int h, const uint8_t* rgba, bool alphaMask = false);
+    void setCurrentTexture(unsigned texId) { cpuTexId_ = texId; }
+    void resize(int w, int h);
+    void beginFrame(const Color& clear);
+    void endFrame();
+
+    // 3D
+    void setCamera(const Camera& cam);
+    void drawMesh(const float* verts, int vertCount, const float* uvs, const float* normals,
+                  const Mat4& model, const Color& tint, unsigned texId, bool textured);
+    void drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId = 0, bool textured = false);
+    void drawLine(const Vec3& a, const Vec3& b, const Color& color);
+    void drawQuad3D(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h, const Color& color, unsigned texId = 0);
+
+    // 2D overlay (screen space, pixels)
+    void drawRect2D(float x, float y, float w, float h, const Color& color);
+    void drawRectOutline2D(float x, float y, float w, float h, const Color& color, float thickness = 1.0f);
+    void drawImage2D(float x, float y, float w, float h, unsigned texId, const Color& tint = Color(1,1,1,1));
+    void drawImageUV2D(float x, float y, float w, float h, unsigned texId,
+                       float u0, float v0, float u1, float v1, const Color& tint = Color(1,1,1,1));
+    void drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom);
+
+    // post / fx
+    void setNightVision(bool on);
+    void setDamageFlash(float amount);
+    void setVignette(float amount);
+    void setBlur(bool on);
+    void setFog(const Color& color, float start, float end);
+
+    RenderStats stats() const { return stats_; }
+    int width() const { return w_; }
+    int height() const { return h_; }
+    bool screenshot(const std::string& path) const;
+
+private:
+    int w_ = 1280, h_ = 720;
+    Camera cam_;
+    RenderStats stats_;
+    unsigned prog3D_ = 0, prog2D_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
+    bool nightVision_ = false;
+    float damageFlash_ = 0, vignette_ = 0;
+    bool blur_ = false;
+    bool software_ = false;
+    Color fogColor_{0.55f, 0.62f, 0.70f};
+    float fogStart_ = 25.0f, fogEnd_ = 140.0f;
+    std::vector<uint8_t> fb_;
+    struct SoftSurface { int w = 0, h = 0; bool alphaMask = false; std::vector<uint8_t> px; };
+    std::map<unsigned, SoftSurface> softSurfaces_;
+    unsigned cpuTexId_ = 0;
+    unsigned nextSoftId_ = 0x80000000u;
+    void setupShaders();
+    void drawArrays2D(const float* verts, int count, const Color& color, unsigned texId, bool textured);
+    void cpuClear(const Color& c);
+    void cpuRect(float x, float y, float w, float h, const Color& c);
+    void cpuGradient(float x, float y, float w, float h, const Color& a, const Color& b);
+    void cpuImage(float x, float y, float w, float h, unsigned texId,
+                  float u0, float v0, float u1, float v1, const Color& tint);
+    void cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Color& col);
+    // Perspective-correct, depth-tested, textured shaded triangle for the software path.
+    struct SoftVert { Vec3 screen; float iw = 1; Vec2 uv; float light = 1; };
+    void cpuTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
+                        unsigned texId, const Color& tint);
+    std::vector<float> zbuf_;
+};
+
+} // namespace enc

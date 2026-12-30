@@ -1,0 +1,43 @@
+# Encombat typography shortlist — 40 serious digital / tactical / futuristic typefaces
+# Researched for the 2082 military HUD and menu system.
+# [BUNDLED] = shipped in data/fonts/ ; [C] = Cyrillic supported
+01 Russo One [BUNDLED][C]       - heavy military display, menu headers
+02 Tektur [BUNDLED][C]          - industrial square stencil, logo & titles
+03 PT Sans Narrow [BUNDLED][C]  - compact tactical body text
+04 Orbitron [BUNDLED]           - classic sci-fi digital, HUD numerals
+05 Share Tech Mono [BUNDLED]    - terminal / console monospace
+06 Black Ops One [BUNDLED]      - military stencil display
+07 Oxanium [BUNDLED]            - angular futuristic technical
+08 Exo 2 [BUNDLED][C]           - sci-fi sans, Cyrillic
+09 Oswald [BUNDLED][C]          - condensed military headlines
+10 Roboto Condensed [BUNDLED]   - clean compact UI
+11 Chakra Petch [BUNDLED]       - angular tactical cyber
+12 Rajdhani [BUNDLED]           - squared industrial numerals
+13 Saira Stencil One [BUNDLED]  - stencil display
+14 IBM Plex Mono [BUNDLED][C]   - technical telemetry
+15 Eurostile / Square 721       - retro-futuristic display (reference)
+16 Microgramma                  - geometric technical (reference)
+17 Bank Gothic                  - military sci-fi (reference)
+18 Orbitron Black               - heavy HUD digits (reference)
+19 Targo 4F Stencil [C]         - professional tactical stencil
+20 Brave Brigade                - squadron stencil display
+21 Stardos Stencil              - military crate stencil
+22 Allerta Stencil              - light stencil
+23 Big Shoulders Stencil        - condensed stencil
+24 Turret Road                  - condensed mechanical
+25 Space Armada                 - military sci-fi
+26 Audiowide                    - wide techno display
+27 Michroma                     - techno display
+28 Xenium                       - square futuristic
+29 Syncopate                    - wide digital
+30 Aldrich                      - technical squares
+31 Quantico                     - tactical condensed
+32 Questrial                    - neutral technical
+33 Atomic Age                   - retro digital
+34 Geo                          - geometric futuristic
+35 Ion                          - sci-fi display
+36 Jura                         - rounded technical
+37 Kompressor                   - condensed digital
+38 Nova Square                  - square techno
+39 Russo One Italic [C]         - angled display
+40 Tektur Expanded [C]          - wide industrial headline

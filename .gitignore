@@ -1,0 +1,13 @@
+# build outputs
+build/
+build_*/
+*.o
+*.d
+
+# runtime logs & generated screenshots / audio dumps
+data/encombat.log
+data/shots/
+
+# Python bytecode
+__pycache__/
+*.pyc

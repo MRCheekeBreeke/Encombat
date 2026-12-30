@@ -1,0 +1,137 @@
+#include "text.hpp"
+#include "log.hpp"
+#include "globals.hpp"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+#include <GL/gl.h>
+#include <fstream>
+
+namespace enc {
+
+int Text::loadFont(const std::string& path, int pixelSize) {
+    Font f;
+    f.name = path; f.pixelSize = pixelSize;
+    buildAtlas(f, path);
+    if (!f.atlas) return -1;
+    fonts_.push_back(std::move(f));
+    active_ = int(fonts_.size()) - 1;
+    return active_;
+}
+
+static int decodeUTF8(const std::string& s, size_t i, size_t& len) {
+    int cp = (unsigned char)s[i]; len = 1;
+    if ((cp & 0xE0) == 0xC0 && i + 1 < s.size()) {
+        cp = ((cp & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F); len = 2;
+    } else if ((cp & 0xF0) == 0xE0 && i + 2 < s.size()) {
+        cp = ((cp & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F); len = 3;
+    }
+    return cp;
+}
+
+void Text::buildAtlas(Font& f, const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { LOGW("font not found: " + path); return; }
+    std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    stbtt_fontinfo info;
+    if (!stbtt_InitFont(&info, data.data(), 0)) { LOGW("font init failed: " + path); return; }
+
+    std::vector<int> cps;
+    for (int c = 32; c < 127; ++c) cps.push_back(c);
+    for (int c = 0x400; c <= 0x4FF; ++c) cps.push_back(c);
+    cps.push_back(0x2014); cps.push_back(0x2013); cps.push_back(0x2116);
+
+    int x = 1, y = 1, lineH = 0;
+    std::vector<unsigned char> atlas(size_t(ATLAS) * ATLAS, 0);
+    float scale = stbtt_ScaleForPixelHeight(&info, float(f.pixelSize));
+    for (int cp : cps) {
+        int w = 0, h = 0, xoff = 0, yoff = 0;
+        unsigned char* bmp = stbtt_GetCodepointBitmap(&info, scale, scale, cp, &w, &h, &xoff, &yoff);
+        if (!bmp || w <= 0 || h <= 0) {
+            // Whitespace / zero-size glyphs still carry an advance width (crucial for spaces).
+            int adv = 0, lsb = 0;
+            stbtt_GetCodepointHMetrics(&info, cp, &adv, &lsb);
+            Glyph g; g.adv = int(adv * scale);
+            f.glyphs[cp] = g;
+            if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+            continue;
+        }
+        if (x + w + 2 > ATLAS) { x = 1; y += lineH + 2; lineH = 0; }
+        if (y + h + 2 > ATLAS) { stbtt_FreeBitmap(bmp, nullptr); break; }
+        for (int row = 0; row < h; ++row)
+            for (int col = 0; col < w; ++col)
+                atlas[size_t(y + row) * ATLAS + (x + col)] = bmp[col + row * w];
+        Glyph g; g.w = w; g.h = h; g.xoff = xoff; g.yoff = yoff;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&info, cp, &adv, &lsb);
+        g.adv = int(adv * scale);
+        g.posPacked = unsigned(x | (y << 16));
+        f.glyphs[cp] = g;
+        x += w + 2;
+        lineH = std::max(lineH, h);
+        stbtt_FreeBitmap(bmp, nullptr);
+    }
+    // Software (headless) renderer: register the A8 glyph mask as a CPU surface and mirror it to RGBA.
+    if (g_renderer && g_renderer->softwareMode()) {
+        std::vector<uint8_t> rgba(size_t(ATLAS) * ATLAS * 4);
+        for (size_t i = 0; i < atlas.size(); ++i) {
+            rgba[i*4] = 255; rgba[i*4+1] = 255; rgba[i*4+2] = 255; rgba[i*4+3] = atlas[i];
+        }
+        f.atlas = g_renderer->registerSoftSurface(ATLAS, ATLAS, rgba.data(), true);
+    } else {
+        glGenTextures(1, &f.atlas);
+        glBindTexture(GL_TEXTURE_2D, f.atlas);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ATLAS, ATLAS, 0, GL_ALPHA, GL_UNSIGNED_BYTE, atlas.data());
+    }
+    LOGI("font loaded: " + path + " glyphs=" + std::to_string(f.glyphs.size()));
+}
+
+float Text::measure(const std::string& s, float size) const {
+    if (fonts_.empty()) return 0;
+    const Font& f = fonts_[active_];
+    float w = 0, k = size / float(f.pixelSize);
+    for (size_t i = 0; i < s.size(); ) {
+        size_t len; int cp = decodeUTF8(s, i, len);
+        auto it = f.glyphs.find(cp);
+        if (it != f.glyphs.end()) w += it->second.adv * k;
+        i += len;
+    }
+    return w;
+}
+
+void Text::draw(Renderer& r, float x, float y, const std::string& s, float size, const Color& color, bool shadow) {
+    if (fonts_.empty()) return;
+    const Font& f = fonts_[active_];
+    float k = size / float(f.pixelSize);
+    float cx = x;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t len; int cp = decodeUTF8(s, i, len);
+        auto it = f.glyphs.find(cp);
+        if (it != f.glyphs.end()) {
+            const Glyph& g = it->second;
+            if (g.w > 0 && g.h > 0) {
+                int gx = int(g.posPacked & 0xFFFF), gy = int((g.posPacked >> 16) & 0xFFFF);
+                float gw = g.w * k, gh = g.h * k;
+                float gx0 = cx + g.xoff * k, gy0 = y + g.yoff * k;
+                float u0 = float(gx) / float(ATLAS), v0 = float(gy) / float(ATLAS);
+                float u1 = float(gx + g.w) / float(ATLAS), v1 = float(gy + g.h) / float(ATLAS);
+                if (shadow) r.drawImageUV2D(gx0 + 1.5f, gy0 + 1.5f, gw, gh, f.atlas, u0, v0, u1, v1, Color(0,0,0,0.7f));
+                r.drawImageUV2D(gx0, gy0, gw, gh, f.atlas, u0, v0, u1, v1, color);
+            }
+            cx += g.adv * k;
+        }
+        i += len;
+    }
+}
+void Text::drawCentered(Renderer& r, float cx, float y, const std::string& s, float size, const Color& color, bool shadow) {
+    draw(r, cx - measure(s, size) * 0.5f, y, s, size, color, shadow);
+}
+void Text::drawRight(Renderer& r, float rx, float y, const std::string& s, float size, const Color& color, bool shadow) {
+    draw(r, rx - measure(s, size), y, s, size, color, shadow);
+}
+
+} // namespace enc

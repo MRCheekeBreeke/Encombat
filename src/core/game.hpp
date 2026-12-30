@@ -1,0 +1,89 @@
+#pragma once
+#include "common.hpp"
+#include "console.hpp"
+#include "script.hpp"
+#include "world.hpp"
+#include "player.hpp"
+#include "weapons.hpp"
+#include "particles.hpp"
+#include "hud.hpp"
+#include "menus.hpp"
+#include "net.hpp"
+#include "audio.hpp"
+
+namespace enc {
+
+struct GroundWeapon {
+    WeaponInstance weapon;
+    bool active = true;
+    float bob = 0;
+};
+
+struct ActiveGrenade {
+    Vec3 pos, vel;
+    Vec3 angVel;
+    bool flash = false;
+    float fuse = 2.5f;
+    bool alive = true;
+};
+
+class Game {
+public:
+    bool init(const std::string& dataDir, bool dedicated = false, bool softwareRenderer = false);
+    void shutdown();
+    void tick(float dt);
+    void render();
+    void handleInput(Input& input);
+
+    bool startMap(const std::string& name);
+    void showMenu(MenuScreen s);
+    void requestQuit() { quit_ = true; }
+    bool wantsQuit() const { return quit_; }
+    bool hasPlayed() const { return hasPlayed_; }
+    bool inGame() const { return inGame_; }
+    bool dedicated() const { return dedicated_; }
+
+    Console& console() { return console_; }
+    World& world() { return world_; }
+    Player& player() { return player_; }
+    WeaponLibrary& weapons() { return weaponLib_; }
+    Menus& menus() { return menus_; }
+    std::vector<GroundWeapon>& groundWeapons() { return groundWeapons_; }
+    void registerCommands();
+
+private:
+    std::string dataDir_;
+    bool dedicated_ = false, quit_ = false, inGame_ = false, hasPlayed_ = false;
+    float now_ = 0;
+    int fpsFrames_ = 0;
+    float fpsAccum_ = 0;
+    int fps_ = 0;
+
+    Console console_;
+    Script script_;
+    World world_;
+    Player player_;
+    WeaponLibrary weaponLib_;
+    ParticleSystem particles_;
+    HUD hud_;
+    Menus menus_;
+    AudioEngine audio_;
+    NetServer server_;
+    NetClient client_;
+    std::vector<GroundWeapon> groundWeapons_;
+    std::vector<ActiveGrenade> grenades_;
+    std::string prompt_;
+    bool noclip_ = false, god_ = false, showFps_ = false, nightVisionReady_ = false;
+    Input dummyInput_;
+public:
+    // Active input source (real window input, or the synthetic one in headless tests)
+    Input& input();
+
+    void spawnGroundWeapons();
+    void updateGrenades(float dt);
+    void updatePickup();
+    void interactPickup();
+    bool traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const;
+};
+
+} // namespace enc
