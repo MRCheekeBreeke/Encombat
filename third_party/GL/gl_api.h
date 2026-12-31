@@ -172,6 +172,12 @@ extern PFNGLUNIFORM4FPROC glUniform4f;
 // Resolves every entry point above. Requires a current WGL context.
 // Returns false (and logs the first missing symbol) if the driver is older than GL 1.5/2.0.
 bool glApiLoad();
+// Non-null entry points only. A modern driver plus the Microsoft GDI Generic fallback
+// leaves some 3.3 symbols missing; the renderer probes this before touching them so a
+// missing function never turns into a jump to address 0 (the old "--gl closes at once").
+bool glApiReady(const char* const* names, int count);
+bool glApiHave(const char* name);
+void glApiBindContext();
 
 #else  // !_WIN32
 

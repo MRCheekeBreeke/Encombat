@@ -23,21 +23,44 @@ struct ScreenEffect {
     Color color{1,1,1,1};
 };
 
+// A persistent bullet hole / surface mark. Rendered as a camera-independent quad lying on
+// the surface, slightly offset to avoid z-fighting, with the texture projected onto the
+// hit plane so holes on walls and floors stay at the same world size.
+struct Decal {
+    Vec3 pos;
+    Vec3 normal;
+    Vec3 right, up;       // in-surface basis
+    float size = 0.15f;
+    float rot = 0.0f;
+    float alpha = 1.0f;
+    float life = 0.0f;    // 0 = permanent
+    float age = 0.0f;
+    int material = 0;
+};
+
 class ParticleSystem {
 public:
     void spawn(ParticleKind kind, const Vec3& pos, const Vec3& vel = Vec3(0), float scale = 1.0f);
     void spawnImpact(const Vec3& pos, const Vec3& normal, int material);
+    // Adds a bullet hole and returns it; the game decides the texture from the material.
+    void addDecal(const Vec3& pos, const Vec3& normal, float size = 0.16f, int material = 0);
+    void renderDecals(class Renderer& r, const struct Camera& cam, class TextureManager& tex);
+    void clearDecals() { decals_.clear(); }
+    size_t decalCount() const { return decals_.size(); }
     void spawnExplosion(const Vec3& pos, float radius);
     void spawnMuzzleFlash(const Vec3& pos, const Vec3& dir);
     void screenEffect(const std::string& tex, float x, float y, float scale, float life, const Color& col = Color(1,1,1,1));
     void update(float dt);
     void render3D(class Renderer& r, const Camera& cam, class TextureManager& tex);
     void render2D(class Renderer& r, class TextureManager& tex);
-    void clear() { particles_.clear(); screen_.clear(); }
+    void clear() { particles_.clear(); screen_.clear(); decals_.clear(); }
+    void clearEffects() { particles_.clear(); screen_.clear(); }
     size_t count() const { return particles_.size(); }
 private:
     std::vector<Particle> particles_;
     std::vector<ScreenEffect> screen_;
+    std::vector<Decal> decals_;
+    static constexpr size_t kMaxDecals = 96;
 };
 
 } // namespace enc

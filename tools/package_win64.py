@@ -33,6 +33,8 @@ Usage:
                                    falls back to software automatically if unavailable)
   encombat.exe --data <dir>        data directory (default "data")
   encombat.exe --exec "map city_block"  run console command at start
+  encombat.exe --windowed | --fullscreen | --borderless
+  encombat.exe --width 1600 --height 900
 
 Keys:
   W A S D move   Space jump   Shift sprint   C crouch   Z prone
@@ -51,6 +53,8 @@ OpenGL 3.3 drivers or GPU. --gl uses the hardware renderer when the driver
 supports OpenGL 3.3, otherwise the game falls back to software (see
 data/encombat.log for the reason).
 ''')
-    zf.writestr('encombat-win64/run.bat', '@echo off\r\ncd /d "%~dp0"\r\nencombat.exe --data data %*\r\n')
+    # Windowless launchers: `start ""` detaches the GUI process, so no console window
+    # is left hovering behind the game (the old run.bat kept a black cmd box open).
+    zf.writestr('encombat-win64/run.bat', '@echo off\r\ncd /d "%~dp0"\r\nstart "" "encombat.exe" --data data %*\r\n')
     zf.writestr('encombat-win64/server.bat', '@echo off\r\ncd /d "%~dp0"\r\nencombat_server.exe --data data %*\r\n')
 print('wrote', out, os.path.getsize(out), 'bytes')

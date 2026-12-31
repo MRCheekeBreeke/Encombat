@@ -172,7 +172,10 @@ def soldier_model():
     return make_emd([(tris, 'tex/metal.etx')])
 
 # ------------------------------------------------------------------ .elvl
-def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets):
+# Version 2 adds: sky panorama texture name, fog start/end, and a per-box flag bit
+# "invisible" (bit 1) for solid boundary walls that must never be rendered.
+def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets,
+              sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None):
     strings = []
     def sid(s):
         if s not in strings: strings.append(s)
@@ -180,11 +183,21 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     body = bytearray()
     body += struct.pack('<III', sid(name), sid(author), sid(desc))
     body += struct.pack('<III', sky, fog, flags)
+    body += struct.pack('<I', sid(sky_tex))
+    body += struct.pack('<ff', fog_start, fog_end)
+    bmin, bmax = bounds if bounds else ((-100.0, -50.0, -100.0), (100.0, 200.0, 100.0))
+    body += struct.pack('<6f', *bmin, *bmax)
     body += struct.pack('<I', len(boxes))
-    for pos, size, color, tex, mat, solid in boxes:
+    for box in boxes:
+        if len(box) == 7:
+            pos, size, color, tex, mat, solid, visible = box
+        else:
+            pos, size, color, tex, mat, solid = box
+            visible = True
         body += struct.pack('<9f', *pos, *size, *color)
         body += struct.pack('<II', sid(tex), mat)
-        body += struct.pack('<I', 1 if solid else 0)
+        bflags = (1 if solid else 0) | (0 if visible else 2)
+        body += struct.pack('<I', bflags)
     body += struct.pack('<I', len(props))
     for pos, size, model, tex, mass, mat, shape in props:
         body += struct.pack('<6f', *pos, *size)
@@ -202,7 +215,7 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         body += struct.pack('<6fI', *pos, size[0], size[1], 0.0, typ)
     # string table is emitted after all ids have been assigned
     b = bytearray(b'ENCELVL1')
-    b += struct.pack('<II', 1, len(strings))
+    b += struct.pack('<II', 2, len(strings))
     for s in strings:
         sb = s.encode(); b += struct.pack('<I', len(sb)) + sb
     b += body
@@ -395,8 +408,63 @@ register_command("lua_version", function() return "Lua 5.4.7 / Encombat bridge v
 def ground(w, d, tex='tex/concrete.etx', thickness=1.0, y=-0.5):
     return ([(0,y,0),(w,thickness,d),(0.55,0.56,0.56),tex,0,1])
 
-def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67)):
-    return ([(x,y,z),(sx,sy,sz),color,tex,0,1])
+def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), mat=0, solid=1, visible=True):
+    return ([(x,y,z),(sx,sy,sz),color,tex,mat,solid,visible])
+
+
+def deco(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67)):
+    """Visible, non-solid decorative box (backdrop buildings, distant mountains, terrain)."""
+    return ([(x,y,z),(sx,sy,sz),color,tex,0,0])
+
+
+# ------------------------------------------------------------------ world extents (v2 levels)
+def _visible_box(box):
+    """Unpack a level box; returns (pos, size, visible)."""
+    if len(box) == 7:
+        return box[0], box[1], box[6]
+    return box[0], box[1], True
+
+
+def level_bounds(boxes, pad=0.0):
+    """Playable AABB from the visible solid boxes: the footprint the invisible boundary
+    walls sit on. Never includes the boundary walls themselves."""
+    mnx = mnz = 1e9; mxx = mxz = -1e9; mxy = 0.0
+    for b in boxes:
+        pos, size, vis = _visible_box(b)
+        if not vis: continue
+        if b[5] == 0: continue
+        # Distant backdrop (skyline towers, mountains, terrain aprons) is non-solid scenery
+        # that sits far outside the play area - it must not stretch the playable bounds.
+        if pos[1] - size[1] * 0.5 > 30.0 or max(size[0], size[2]) > 140.0: continue
+        mnx = min(mnx, pos[0] - size[0] * 0.5); mxx = max(mxx, pos[0] + size[0] * 0.5)
+        mnz = min(mnz, pos[2] - size[2] * 0.5); mxz = max(mxz, pos[2] + size[2] * 0.5)
+        mxy = max(mxy, pos[1] + size[1] * 0.5)
+    return (mnx - pad, -50.0, mnz - pad), (mxx + pad, max(200.0, mxy * 4.0), mxz + pad)
+
+
+def boundary_walls(xmin, xmax, zmin, zmax, height=48.0, thick=1.0):
+    """Four invisible solid walls around the playable area. They stop the player and stop
+    bullets (material -1 => no decals) but are never drawn, so the map no longer looks like
+    a platform floating in the void."""
+    return [
+        ([(0.0, height * 0.5, zmin), (xmax - xmin + thick, height, thick), (1, 1, 1), '', 0, 1, False]),
+        ([(0.0, height * 0.5, zmax), (xmax - xmin + thick, height, thick), (1, 1, 1), '', 0, 1, False]),
+        ([(xmin, height * 0.5, 0.0), (thick, height, zmax - zmin + thick), (1, 1, 1), '', 0, 1, False]),
+        ([(xmax, height * 0.5, 0.0), (thick, height, zmax - zmin + thick), (1, 1, 1), '', 0, 1, False]),
+    ]
+
+
+def wrap_level(base_boxes, base_props, base_weapons, base_spawns, base_targets,
+               bounds, walls=True, extra_boxes=None, extra_props=None):
+    """Adds invisible boundary walls (unless disabled) and returns the full 5-tuple."""
+    boxes = list(base_boxes)
+    if extra_boxes: boxes += extra_boxes
+    if walls:
+        (xmin, _, zmin), (xmax, _, zmax) = bounds
+        boxes += boundary_walls(xmin, xmax, zmin, zmax)
+    props = list(base_props) + (extra_props or [])
+    return boxes, props, list(base_weapons), list(base_spawns), list(base_targets)
+
 
 def level_proving_ground():
     boxes = [ground(80, 80, 'tex/asphalt.etx')]
@@ -420,14 +488,36 @@ def level_proving_ground():
     props = []
     for i,(x,z) in enumerate([(-32,15),(-32,18),(32,15),(32,18),(-20,-4),(20,-4),(0,-2)]):
         props.append(([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2]))
-    # full arsenal placed on stands (all 68 weapons!)
+    # full arsenal placed on stands (all 76 weapons are placed by main())
     weapons = []
-    all_names = [f'define' ] # filled below from lua names
-    return boxes, props, weapons, [([0,1.7,32], 0.0), ([6,1.7,32], 0.0)], \
-           [([-24,2.0,-36],[1.0,1.0],0), ([-18,2.0,-36],[1.0,1.0],0), ([-12,2.0,-36],[1.0,1.0],0),
-            ([-6,2.0,-36],[1.0,1.0],0), ([0,2.0,-36],[1.0,1.0],0), ([6,2.0,-36],[1.0,1.0],0),
-            ([12,2.0,-36],[1.0,1.0],0), ([18,2.0,-36],[1.0,1.0],0), ([24,2.0,-36],[1.0,1.0],0),
-            ([-18,4.0,-30],[0.7,0.7],1), ([0,4.0,-30],[0.7,0.7],1), ([18,4.0,-30],[0.7,0.7],1)]
+    spawns = [([0,1.7,32], 0.0), ([6,1.7,32], 0.0)]
+    targets = [([-24,2.0,-36],[1.0,1.0],0), ([-18,2.0,-36],[1.0,1.0],0), ([-12,2.0,-36],[1.0,1.0],0),
+               ([-6,2.0,-36],[1.0,1.0],0), ([0,2.0,-36],[1.0,1.0],0), ([6,2.0,-36],[1.0,1.0],0),
+               ([12,2.0,-36],[1.0,1.0],0), ([18,2.0,-36],[1.0,1.0],0), ([24,2.0,-36],[1.0,1.0],0),
+               ([-18,4.0,-30],[0.7,0.7],1), ([0,4.0,-30],[0.7,0.7],1), ([18,4.0,-30],[0.7,0.7],1)]
+    # Surrounding training camp (decorative, non-solid looks: far barracks, hangars, water tower)
+    camp = []
+    for i, (x, z, w, d, h) in enumerate([(-78, -70, 26, 16, 9), (-44, -86, 30, 14, 12), (8, -94, 40, 18, 8),
+                                          (62, -78, 24, 22, 14), (96, -40, 20, 34, 10), (-96, -30, 22, 30, 11),
+                                          (-92, 44, 30, 18, 7), (90, 40, 26, 20, 9), (40, 92, 36, 16, 10)]):
+        camp.append(deco(x, h * 0.5, z, w, h, d, 'tex/concrete.etx', (0.42, 0.45, 0.48)))
+        camp.append(deco(x, h + 0.5, z, w * 1.04, 1.0, d * 1.04, 'tex/metal.etx', (0.32, 0.35, 0.38)))
+    # watch towers
+    for (x, z) in [(-64, -52), (64, -52), (-64, 52), (64, 52)]:
+        camp.append(deco(x, 7, z, 3, 14, 3, 'tex/metal.etx', (0.36, 0.38, 0.4)))
+        camp.append(deco(x, 14.4, z, 6, 0.8, 6, 'tex/metal.etx', (0.4, 0.42, 0.44)))
+    # distant tree line + hills (very far back; fades into fog)
+    rnd = random.Random(77)
+    for i in range(46):
+        ang = i / 46.0 * math.pi * 2
+        dist = 150 + rnd.uniform(0, 60)
+        x = math.sin(ang) * dist; z = math.cos(ang) * dist
+        if abs(x) < 45 and abs(z) < 45: continue
+        h = rnd.uniform(14, 34)
+        camp.append(deco(x, h * 0.5, z, rnd.uniform(24, 50), h, rnd.uniform(24, 50), 'tex/rock.etx', (0.30, 0.36, 0.30)))
+    bounds = ((-40.0, -50.0, -40.0), (40.0, 240.0, 40.0))
+    boxes, props, weapons, spawns, targets = wrap_level(boxes, props, weapons, spawns, targets, bounds, extra_boxes=camp)
+    return boxes, props, weapons, spawns, targets
 
 def level_night_proving_ground():
     boxes, props, _, spawns, targets = level_proving_ground()
@@ -438,8 +528,12 @@ def level_night_proving_ground():
 
 def level_city_block():
     boxes = [ground(120, 120, 'tex/asphalt.etx', 1.0)]
-    boxes += [wall(0,2,-60,120,4,1,'tex/brick.etx'), wall(0,2,60,120,4,1,'tex/brick.etx'),
-              wall(-60,2,0,1,4,120,'tex/brick.etx'), wall(60,2,0,1,4,120,'tex/brick.etx')]
+    # The old 4 m brick box around the block is replaced by invisible boundary walls; the
+    # visible edge is a low kerb, and the city continues beyond it (see skyline below).
+    boxes += [wall(0,0.3,-59.5,120,0.6,0.6,'tex/concrete.etx',(0.60,0.60,0.58)),
+              wall(0,0.3,59.5,120,0.6,0.6,'tex/concrete.etx',(0.60,0.60,0.58)),
+              wall(-59.5,0.3,0,0.6,0.6,120,'tex/concrete.etx',(0.60,0.60,0.58)),
+              wall(59.5,0.3,0,0.6,0.6,120,'tex/concrete.etx',(0.60,0.60,0.58))]
     # sidewalks
     for x in (-22,22):
         boxes.append(wall(x,0.1,0,10,0.2,110,'tex/concrete.etx',(0.62,0.62,0.6)))
@@ -460,11 +554,32 @@ def level_city_block():
         boxes.append(wall(bx-6,1.0,bz,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
         boxes.append(wall(bx+4,5.0,bz+4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
         boxes.append(wall(bx-4,9.0,bz-4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
-    # background skyline silhouettes (non-solid)
-    for i in range(18):
-        x = -55 + i*6.5
-        h = 20 + (i*7)%35
-        boxes.append(wall(x,h*0.5,-58,5,h,5,'tex/concrete.etx',(0.28,0.30,0.33)))
+    # Distant city blocks outside the playable square: asphalt aprons continue the streets
+    # and rows of buildings + towers fill the horizon (visible, non-solid decoration).
+    decor = []
+    for (x, z, w, d) in [(-90, 0, 60, 118), (90, 0, 60, 118), (0, -90, 120, 60), (0, 90, 120, 60)]:
+        decor.append(deco(x, -0.55, z, w, 1.0, d, 'tex/asphalt.etx', (0.50, 0.52, 0.55)))
+    rnd = random.Random(2082)
+    def skyline_ring(radius, count, hmin, hmax):
+        for i in range(count):
+            ang = (i + rnd.uniform(-0.25, 0.25)) / count * math.pi * 2
+            r = radius + rnd.uniform(-8, 14)
+            x = math.sin(ang) * r; z = math.cos(ang) * r
+            w = rnd.uniform(10, 22); d = rnd.uniform(10, 22)
+            h = rnd.uniform(hmin, hmax)
+            shade = 0.26 + rnd.uniform(0, 0.10)
+            decor.append(deco(x, h * 0.5, z, w, h, d, 'tex/concrete.etx', (shade, shade + 0.02, shade + 0.05)))
+            # roof block / antenna
+            decor.append(deco(x, h + 0.8, z, w * 0.55, 1.6, d * 0.55, 'tex/metal.etx', (shade * 0.85, shade * 0.85, shade * 0.9)))
+    skyline_ring(96, 26, 18, 64)
+    skyline_ring(150, 30, 30, 110)
+    skyline_ring(215, 26, 40, 150)
+    # street lamps around the block (tall thin poles with a warm head)
+    for i in range(16):
+        ang = i / 16.0 * math.pi * 2
+        x = math.sin(ang) * 72; z = math.cos(ang) * 72
+        decor.append(deco(x, 4.5, z, 0.35, 9.0, 0.35, 'tex/metal.etx', (0.25, 0.27, 0.3)))
+        decor.append(deco(x, 9.1, z, 1.2, 0.35, 1.2, 'tex/metal.etx', (0.85, 0.75, 0.45)))
     # street cover: cars/barriers
     for z in (-35,-15,5,25,40):
         boxes.append(wall(-4+ (z%6), 0.6, z, 2.2, 1.2, 4.5, 'tex/metal.etx',(0.35,0.38,0.42)))
@@ -473,16 +588,18 @@ def level_city_block():
              for x,z in [(-20,-10),(-20,10),(20,-10),(20,10),(0,30)]]
     spawns = [([0,1.7,50], 0.0), ([4,1.7,50], 0.0)]
     targets = []
-    return boxes, props, [], spawns, targets
+    boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, targets,
+                                                    ((-60.0, -50.0, -60.0), (60.0, 260.0, 60.0)))
+    boxes += decor
+    return boxes, props, wps, spawns, targets
 
 def level_forest_mountain():
     boxes = [ground(160, 160, 'tex/grass.etx', 1.0)]
-    boxes += [wall(0,2,-80,160,4,1,'tex/rock.etx',(0.45,0.48,0.42)),
-              wall(0,2,80,160,4,1,'tex/rock.etx',(0.45,0.48,0.42)),
-              wall(-80,2,0,1,4,160,'tex/rock.etx',(0.45,0.48,0.42)),
-              wall(80,2,0,1,4,160,'tex/rock.etx',(0.45,0.48,0.42))]
+    # Invisible boundary walls replace the old 4 m rock box; the visible forest and mountain
+    # ranges continue far past the playable square. Surrounding terrain plane below.
+    boxes += [deco(0, -0.6, 0, 900, 1.0, 900, 'tex/grass.etx', (0.32, 0.46, 0.26))]
     rnd = random.Random(2082)
-    # mountain ridges (background and playable slopes)
+    # mountain ridges: playable edge slopes (close) plus a far ring of big peaks
     for i in range(14):
         x = -70 + i*11
         h = 12 + rnd.randint(0,22)
@@ -490,6 +607,28 @@ def level_forest_mountain():
     for i in range(10):
         z = -50 + i*12
         boxes.append(wall(68, 5+i*0.5, z, 16, 10+i, 12, 'tex/rock.etx', (0.40,0.43,0.38)))
+    for i in range(18):
+        x = -150 + i*18
+        h = 46 + rnd.randint(0, 46)
+        boxes.append(deco(x, h*0.5-2, -112 - rnd.uniform(0, 22), 34, h, 22, 'tex/rock.etx', (0.36,0.38,0.35)))
+    for i in range(16):
+        z = -120 + i*18
+        h = 40 + rnd.randint(0, 40)
+        boxes.append(deco(126 + rnd.uniform(0, 20), h*0.5-2, z, 24, h, 34, 'tex/rock.etx', (0.37,0.40,0.36)))
+        boxes.append(deco(-126 - rnd.uniform(0, 20), h*0.5-2, z, 24, h, 34, 'tex/rock.etx', (0.37,0.40,0.36)))
+    for i in range(18):
+        x = -150 + i*18
+        h = 38 + rnd.randint(0, 40)
+        boxes.append(deco(x, h*0.5-2, 116 + rnd.uniform(0, 22), 34, h, 22, 'tex/rock.etx', (0.36,0.38,0.35)))
+    # outer forest belt: trees scattered over the surrounding terrain (decorative)
+    for i in range(150):
+        ang = rnd.uniform(0, math.pi * 2)
+        dist = rnd.uniform(86, 210)
+        x = math.sin(ang) * dist; z = math.cos(ang) * dist
+        if abs(x) < 82 and abs(z) < 82: continue
+        h = rnd.uniform(9, 17)
+        boxes.append(deco(x, h*0.4, z, 0.9, h*0.8, 0.9, 'tex/wood.etx', (0.30,0.22,0.15)))
+        boxes.append(deco(x, h*0.95, z, rnd.uniform(4.5, 7.5), h*0.5, rnd.uniform(4.5, 7.5), 'tex/grass.etx', (0.18,0.32,0.15)))
     # trees (trunk + canopy as simple boxes)
     for i in range(70):
         x = rnd.uniform(-60,60); z = rnd.uniform(-52,55)
@@ -507,22 +646,34 @@ def level_forest_mountain():
     boxes.append(wall(14,1.5,-25,6,3,8,'tex/concrete.etx',(0.55,0.55,0.53)))
     props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
              for x,z in [(-10,-8),(12,-22),(0,15)]]
-    return boxes, props, [], [([0,1.7,55], 0.0), ([4,1.7,55], 0.0)], []
+    spawns = [([0,1.7,55], 0.0), ([4,1.7,55], 0.0)]
+    boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-80.0, -50.0, -80.0), (80.0, 260.0, 80.0)))
+    return boxes, props, wps, spawns, targets
 
 def level_winter_base():
     boxes = [ground(120, 120, 'tex/snow.etx', 1.0, -0.5)]
-    boxes += [wall(0,2,-60,120,4,1,'tex/rock.etx',(0.75,0.80,0.85)),
-              wall(0,2,60,120,4,1,'tex/rock.etx',(0.75,0.80,0.85)),
-              wall(-60,2,0,1,4,120,'tex/rock.etx',(0.75,0.80,0.85)),
-              wall(60,2,0,1,4,120,'tex/rock.etx',(0.75,0.80,0.85))]
-    # icy mountain walls around
-    for i in range(12):
-        x = -55 + i*10
-        boxes.append(wall(x,10,-56,12,20,10,'tex/ice.etx',(0.70,0.82,0.90)))
-    for i in range(8):
-        z = -45 + i*13
-        boxes.append(wall(54,8,z,10,16,14,'tex/ice.etx',(0.70,0.82,0.90)))
-        boxes.append(wall(-54,8,z,10,16,14,'tex/rock.etx',(0.60,0.65,0.70)))
+    # Outer snowfield continues the terrain far past the base; invisible walls bound play.
+    boxes += [deco(0, -0.6, 0, 900, 1.0, 900, 'tex/snow.etx', (0.80, 0.86, 0.92))]
+    # ice ridges and rock walls ring the valley well outside the playable base
+    rnd = random.Random(2082)
+    for i in range(24):
+        ang = i / 24.0 * math.pi * 2 + rnd.uniform(-0.08, 0.08)
+        r = 92 + rnd.uniform(0, 26)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        h = rnd.uniform(26, 62)
+        tex = 'tex/ice.etx' if rnd.random() < 0.6 else 'tex/rock.etx'
+        col = (0.70, 0.82, 0.90) if tex == 'tex/ice.etx' else (0.60, 0.65, 0.70)
+        boxes.append(deco(x, h * 0.5 - 1, z, rnd.uniform(18, 30), h, rnd.uniform(18, 30), tex, col))
+    for i in range(20):
+        ang = i / 20.0 * math.pi * 2 + rnd.uniform(-0.1, 0.1)
+        r = 165 + rnd.uniform(0, 40)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        h = rnd.uniform(60, 130)
+        boxes.append(deco(x, h * 0.5 - 2, z, rnd.uniform(30, 48), h, rnd.uniform(30, 48), 'tex/ice.etx', (0.74, 0.84, 0.92)))
+    # distant fuel tanks / antenna masts on the periphery (decor)
+    for (x, z) in [(-78, -20), (-78, 26), (78, -30), (76, 18), (10, 84)]:
+        boxes.append(deco(x, 3.5, z, 7, 7, 7, 'tex/metal.etx', (0.48, 0.54, 0.60)))
+        boxes.append(deco(x, 8.0, z, 0.8, 3.0, 0.8, 'tex/metal.etx', (0.42, 0.46, 0.5)))
     # base compound: enterable barracks + hangar + watchtowers
     for bx,bz in [(-20,10),(20,10)]:
         for side in (-1,1):
@@ -548,7 +699,9 @@ def level_winter_base():
         boxes.append(wall(38,0.7,z,1.5,1.4,6,'tex/concrete.etx',(0.7,0.72,0.75)))
     props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
              for x,z in [(-8,5),(8,5),(-8,-5),(8,-5),(0,25)]]
-    return boxes, props, [], [([0,1.7,45], 0.0), ([4,1.7,45], 0.0)], []
+    spawns = [([0,1.7,45], 0.0), ([4,1.7,45], 0.0)]
+    boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-60.0, -50.0, -60.0), (60.0, 260.0, 60.0)))
+    return boxes, props, wps, spawns, targets
 
 def make_ice_variant(src_dir):
     src = os.path.join(src_dir, 'rock.png')
@@ -564,6 +717,99 @@ def make_ice_variant(src_dir):
         out[i*4+2] = int(min(255, lum*0.95 + 125))
         out[i*4+3] = a
     write_png(dst, w, h, out)
+
+
+# ------------------------------------------------------------------ sky panoramas
+def make_sky(name, kind, W=512, H=256, seed=7):
+    """Equirectangular sky panorama: upper half sky/gradient + clouds/stars, lower half
+    fades into the horizon colour. 2:1 aspect so u=angle and v=elevation."""
+    rnd = random.Random(seed)
+    buf = bytearray(W * H * 4)
+    if kind == 'night':
+        top = (6, 10, 22); mid = (18, 30, 52); hor = (48, 64, 82); low = (24, 30, 38)
+        star_field = []
+        for _ in range(420):
+            star_field.append((rnd.randrange(W), rnd.randrange(0, H // 2), rnd.uniform(120, 255), rnd.uniform(0.3, 1.0)))
+    elif kind == 'dusk':
+        top = (40, 46, 92); mid = (150, 96, 108); hor = (236, 152, 92); low = (90, 66, 52)
+        star_field = []
+    elif kind == 'winter':
+        top = (138, 170, 206); mid = (182, 206, 232); hor = (226, 236, 244); low = (180, 196, 210)
+        star_field = []
+    elif kind == 'forest':
+        top = (104, 148, 208); mid = (158, 192, 228); hor = (206, 222, 232); low = (86, 110, 82)
+        star_field = []
+    else:  # day
+        top = (72, 122, 196); mid = (140, 178, 224); hor = (206, 224, 236); low = (118, 132, 138)
+        star_field = []
+
+    # cloud blobs: (u_center, v_center, radius_u, radius_v, tone)
+    clouds = []
+    if kind in ('day', 'forest', 'winter', 'dusk'):
+        for _ in range(14):
+            clouds.append((rnd.uniform(0, 1), rnd.uniform(0.12, 0.42), rnd.uniform(0.05, 0.16), rnd.uniform(0.03, 0.09), rnd.uniform(0.4, 0.95)))
+    for y in range(H):
+        v = (y + 0.5) / H       # 0 zenith .. 1 nadir
+        if v < 0.5:
+            t = v / 0.5
+            c = (top[0] + (mid[0] - top[0]) * t, top[1] + (mid[1] - top[1]) * t, top[2] + (mid[2] - top[2]) * t)
+            c = (c[0] + (hor[0] - c[0]) * t * t, c[1] + (hor[1] - c[1]) * t * t, c[2] + (hor[2] - c[2]) * t * t)
+        else:
+            t = (v - 0.5) / 0.5
+            c = (hor[0] + (low[0] - hor[0]) * t, hor[1] + (low[1] - hor[1]) * t, hor[2] + (low[2] - hor[2]) * t)
+        for x in range(W):
+            u = (x + 0.5) / W
+            r, g, b = c
+            # clouds: wrapped horizontal distance
+            for (cu, cv, ru, rv, tone) in clouds:
+                du = abs(u - cu)
+                du = min(du, 1.0 - du)
+                dv = abs(v - cv)
+                e = (du / ru) ** 2 + (dv / rv) ** 2
+                if e < 1.0:
+                    k = (1.0 - e) ** 2 * 0.55 * tone
+                    r += (252 - r) * k; g += (250 - g) * k; b += (246 - b) * k
+            # subtle horizontal banding for a painted sky
+            band = 0.5 + 0.5 * math.sin(v * 38.0 + math.sin(u * 12.0) * 1.5)
+            if kind != 'night':
+                r += band * 6; g += band * 6; b += band * 7
+            i = (y * W + x) * 4
+            buf[i] = int(max(0, min(255, r)))
+            buf[i + 1] = int(max(0, min(255, g)))
+            buf[i + 2] = int(max(0, min(255, b)))
+            buf[i + 3] = 255
+    if star_field:
+        for (sx, sy, br, _) in star_field:
+            i = (sy * W + sx) * 4
+            buf[i] = int(min(255, buf[i] + br))
+            buf[i + 1] = int(min(255, buf[i + 1] + br))
+            buf[i + 2] = int(min(255, buf[i + 2] + br * 0.9))
+    # night: soft moon glow
+    if kind == 'night':
+        mx, my = int(W * 0.72), int(H * 0.18)
+        for y in range(max(0, my - 14), min(H, my + 15)):
+            for x in range(max(0, mx - 14), min(W, mx + 15)):
+                d = math.hypot(x - mx, y - my)
+                k = max(0.0, 1.0 - d / 14.0) ** 2
+                i = (y * W + x) * 4
+                buf[i] = int(min(255, buf[i] + 150 * k))
+                buf[i + 1] = int(min(255, buf[i + 1] + 160 * k))
+                buf[i + 2] = int(min(255, buf[i + 2] + 175 * k))
+    return bytes(buf)
+
+
+def make_sky_etx(kind, seed=7):
+    W, H = 512, 256
+    return make_etx(W, H, make_sky(kind, kind, W, H, seed))
+
+
+def _panorama(out, name, sky, fog, seed=3):
+    """256x256 side texture with 2:1 panorama on the top 128 rows and a solid-ish haze
+    below (the renderer only samples the upper half via v, so this keeps the .etx square)."""
+    W, H = 512, 256
+    rgba = bytearray(make_sky(name, sky, W, H, seed))
+    return make_etx(W, H, rgba)
+
 
 def make_fx_sprites(src_dir):
     """Offline-authored 2D sprite textures for particles, blood and targets."""
@@ -595,6 +841,40 @@ def make_fx_sprites(src_dir):
             return (175,25,20,255)
         return (235,232,220,255)
     emit('target.png', target_fn)
+    # Bullet-hole / surface-mark decals (deterministic procedural sprites, no photos needed).
+    def hole_fn(u, v, x, y):
+        d = math.sqrt(u*u + v*v)
+        ang = math.atan2(v, u)
+        jag = 1.0 + 0.16*math.sin(ang*5 + 0.7) + 0.09*math.sin(ang*9)
+        edge = 0.78 * jag
+        if d < edge*0.55:
+            return (14, 13, 12, 255)
+        if d < edge:
+            k = (d - edge*0.55) / (edge*0.45)
+            c = 30 + 55*k
+            return (c, c*0.96, c*0.9, 255*(1.0 - 0.25*k))
+        if d < edge + 0.14:
+            k = 1.0 - (d - edge) / 0.14
+            return (120, 118, 112, 130*k)
+        return (0, 0, 0, 0)
+    emit('decal_hole.png', hole_fn)
+    def decal_material(base_r, base_g, base_b):
+        def fn(u, v, x, y):
+            d = math.sqrt(u*u + v*v)
+            ang = math.atan2(v, u)
+            jag = 1.0 + 0.14*math.sin(ang*4 + 1.1) + 0.08*math.sin(ang*7)
+            edge = max(0.0, 0.80 * jag - d)
+            if edge <= 0.0:
+                return (0, 0, 0, 0)
+            core = d < 0.30
+            n = 0.86 + 0.14*math.sin(x*0.9)*math.cos(y*0.7)
+            a = 210 * min(1.0, edge / 0.25)
+            if core: return (base_r*0.22, base_g*0.22, base_b*0.22, a)
+            return (base_r*0.55*n, base_g*0.55*n, base_b*0.55*n, a*0.8)
+        return fn
+    emit('decal_concrete.png', decal_material(205, 202, 192))
+    emit('decal_metal.png', decal_material(190, 196, 204))
+    emit('decal_wood.png', decal_material(170, 130, 88))
 
 # ------------------------------------------------------------------ main build
 def main():
@@ -626,6 +906,8 @@ def main():
         'tex/plaster.etx':'plaster.png',
         'tex/target.etx':'target.png', 'tex/smoke.etx':'smoke.png', 'tex/fire.etx':'fire.png',
         'tex/flash.etx':'flash.png', 'tex/spark.etx':'spark.png', 'tex/blood.etx':'blood.png',
+        'tex/decal_hole.etx':'decal_hole.png', 'tex/decal_concrete.etx':'decal_concrete.png',
+        'tex/decal_metal.etx':'decal_metal.png', 'tex/decal_wood.etx':'decal_wood.png',
     }
     assets = {}
     for dest, src in tex_sources.items():
@@ -636,6 +918,13 @@ def main():
             print('missing texture source:', src)
             alt = os.path.join(src_dir, 'concrete.png')
             assets[dest] = make_etx_from_png(alt, 256) if os.path.exists(alt) else make_etx(4,4,bytearray([128,128,128,255]*16))
+
+    # sky panoramas (.etx, 512x256 equirectangular)
+    assets['tex/sky_day.etx'] = make_sky_etx('day', seed=11)
+    assets['tex/sky_dusk.etx'] = make_sky_etx('dusk', seed=23)
+    assets['tex/sky_night.etx'] = make_sky_etx('night', seed=31)
+    assets['tex/sky_winter.etx'] = make_sky_etx('winter', seed=41)
+    assets['tex/sky_forest.etx'] = make_sky_etx('forest', seed=53)
 
     # sounds (.ews offline synthesis)
     for k, seed in [('gunshot',1),('suppressed',2),('explosion',3),('flashbang',4),('pickup',5),('melee',6)]:
@@ -649,29 +938,45 @@ def main():
     assets['models/soldier.emd'] = soldier_model()
     assets['models/attach.emd'] = make_emd([(box_tris((0,0,0),(0.04,0.04,0.12)), 'tex/metal.etx')])
 
-    # levels (.elvl)
+    # levels (.elvl version 2: sky panorama, fog range, playable bounds, invisible walls)
     levels = {}
+    # Per-level sky + fog settings (fogEnd large: the world extends far beyond the play area)
+    level_meta = {
+        'proving_ground':       dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
+        'night_proving_ground': dict(sky='tex/sky_night.etx',  fog_start=40.0, fog_end=420.0),
+        'city_block':           dict(sky='tex/sky_dusk.etx',   fog_start=110.0, fog_end=900.0),
+        'forest_mountain':      dict(sky='tex/sky_forest.etx', fog_start=120.0, fog_end=1100.0),
+        'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=140.0, fog_end=1200.0),
+    }
     def build_level(fname, name, desc, sky, fog, flags, builder):
         boxes, props, wps, spawns, targets = builder()
-        assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets)
+        meta = level_meta[fname]
+        bmin, bmax = level_bounds(boxes)
+        assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets,
+                                                  sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
+                                                  bounds=(bmin, bmax))
         levels[fname] = (len(boxes), len(props))
-    build_level('proving_ground','Полигон','Огневой полигон: стенды, тир, мишени, укрытия',0x9aaab8,0x9aaab8,0, level_proving_ground)
-    build_level('night_proving_ground','Ночной полигон','Ночной полигон: доступен ПНВ (клавиша N)',0x0b1218,0x0b1218,3, level_night_proving_ground)
-    build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
-    build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
-    build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
 
     # populate proving ground with every weapon on the stands & in the range
-    pg = assets['maps/proving_ground.elvl']
-    # rebuild proving_ground with all 68 weapons placed on stands and tables
     boxes, props, _, spawns, targets = level_proving_ground()
     wps = []
     for i, wn in enumerate(wnames):
         row = i // 6; col = i % 6
         wps.append(([-28+col*10.0, 1.42+ (row//4)*0.4, 20 + (row%4)*1.4], wn, []))
-    assets['maps/proving_ground.elvl'] = make_elvl('Полигон','Encombat','68 видов вооружения на стендах + тир с мишенями',0x9aaab8,0x9aaab8,0, boxes, props, wps, spawns, targets)
+    bmin, bmax = level_bounds(boxes)
+    meta = level_meta['proving_ground']
+    assets['maps/proving_ground.elvl'] = make_elvl('Полигон','Encombat','76 видов вооружения на стендах + тир с мишенями',0x9aaab8,0x9aaab8,0, boxes, props, wps, spawns, targets,
+                                                    sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin, bmax))
+    levels['proving_ground'] = (len(boxes), len(props))
     boxes2, props2, _, spawns2, targets2 = level_night_proving_ground()
-    assets['maps/night_proving_ground.elvl'] = make_elvl('Ночной полигон','Encombat','Ночной тир с ПНВ (N) и полным арсеналом',0x0b1218,0x0b1218,3, boxes2, props2, wps, spawns2, targets2)
+    bmin2, bmax2 = level_bounds(boxes2)
+    meta = level_meta['night_proving_ground']
+    assets['maps/night_proving_ground.elvl'] = make_elvl('Ночной полигон','Encombat','Ночной тир с ПНВ (N) и полным арсеналом',0x0b1218,0x0b1218,3, boxes2, props2, wps, spawns2, targets2,
+                                                           sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin2, bmax2))
+    levels['night_proving_ground'] = (len(boxes2), len(props2))
+    build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
+    build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
+    build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
 
     # pack custom archive .epk
     entries = []

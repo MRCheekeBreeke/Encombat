@@ -39,6 +39,8 @@ void ParticleSystem::spawn(ParticleKind kind, const Vec3& pos, const Vec3& vel, 
 }
 
 void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int material) {
+    // Slightly larger marks so a bullet hole reads at range, smaller blood spatter on bodies.
+    addDecal(pos, normal, material == 4 ? 0.11f : 0.20f, material);
     for (int i = 0; i < 8; ++i) {
         Vec3 v = normal * randf(1, 4) + Vec3(randf(-3,3), randf(-1,4), randf(-3,3));
         spawn(material == 4 ? ParticleKind::Blood : ParticleKind::Spark, pos, v, 0.7f);
@@ -47,6 +49,45 @@ void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int materi
         Vec3 v = normal * randf(0.2f, 1.0f) + Vec3(randf(-0.5f,0.5f), randf(0,0.8f), randf(-0.5f,0.5f));
         spawn(material == 1 ? ParticleKind::Dust : ParticleKind::Smoke, pos, v, 0.6f);
     }
+}
+
+void ParticleSystem::addDecal(const Vec3& pos, const Vec3& normal, float size, int material) {
+    if (material < 0) return;            // invisible boundary walls leave no marks
+    Vec3 n = glm::length(normal) > 1e-5f ? glm::normalize(normal) : Vec3(0, 1, 0);
+    Decal d;
+    d.pos = pos + n * 0.012f;
+    d.normal = n;
+    // Stable tangent frame for the hole quad.
+    Vec3 tangent = std::abs(n.y) > 0.9f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+    d.right = glm::normalize(glm::cross(tangent, n));
+    d.up = glm::normalize(glm::cross(n, d.right));
+    d.size = size;
+    d.rot = randf(0.0f, 6.28318f);
+    d.life = 0.0f;
+    d.material = material;
+    decals_.push_back(d);
+    if (decals_.size() > kMaxDecals) decals_.erase(decals_.begin(), decals_.begin() + (decals_.size() - kMaxDecals));
+}
+
+void ParticleSystem::renderDecals(Renderer& r, const Camera& cam, TextureManager& tex) {
+    if (decals_.empty()) return;
+    auto decalTex = [&](int material) -> unsigned {
+        switch (material) {
+            case 1: return tex.get("tex/decal_concrete.etx");
+            case 2: return tex.get("tex/decal_metal.etx");
+            case 3: return tex.get("tex/decal_wood.etx");
+            case 5: return tex.get("tex/decal_concrete.etx");   // dirt/ground hit: dust ring, not a hole
+            default: return tex.get("tex/decal_hole.etx");
+        }
+    };
+    for (auto& d : decals_) {
+        float cr = std::cos(d.rot), sr = std::sin(d.rot);
+        Vec3 rx = d.right * cr + d.up * sr;
+        Vec3 uy = d.up * cr - d.right * sr;
+        unsigned tid = decalTex(d.material);
+        r.drawQuad3D(d.pos, rx, uy, d.size, d.size, Color(1, 1, 1, d.alpha), tid);
+    }
+    (void)cam;
 }
 
 void ParticleSystem::spawnExplosion(const Vec3& pos, float radius) {

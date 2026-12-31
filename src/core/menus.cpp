@@ -3,6 +3,9 @@
 #include "texture.hpp"
 #include "text.hpp"
 #include "game.hpp"
+#include "globals.hpp"
+#include "renderer.hpp"
+#include "window.hpp"
 #include "log.hpp"
 #include <filesystem>
 
@@ -36,6 +39,8 @@ static const std::map<std::string, std::string> descriptions = {
 
 void Menus::show(MenuScreen s) {
     screen_ = s; selected_ = 0;
+    hasLayout_ = false;
+    itemRects_.clear();
     refreshDescription();
 }
 
@@ -55,6 +60,7 @@ void Menus::refreshDescription() {
         {"settings", "Настройки графики и управления."},
         {"splash", "Вернуться к выбору типа игры."},
         {"quit", "Выйти из игры."},
+        {"resume", "Вернуться в бой с того же места."},
     };
     auto it = help.find(items_[selected_].action);
     currentDesc_ = it == help.end() ? "Пункт меню не доступен в текущей сборке MVP." : it->second;
@@ -75,6 +81,15 @@ void Menus::rebuildItems(Game& game) {
                 {"Настройки", "settings", false, true},
                 {"В главное меню", "splash", false, false},
                 {"Выход", "quit", false, false},
+            };
+            break;
+        case MenuScreen::Pause:
+            items_ = {
+                {"Продолжить", "resume", false, false},
+                {"", "", true, true},
+                {"Настройки", "", false, true},
+                {"В главное меню", "splash", false, false},
+                {"Выход из игры", "quit", false, false},
             };
             break;
         case MenuScreen::Campaign:
@@ -110,8 +125,96 @@ void Menus::rebuildItems(Game& game) {
 }
 
 
+void Menus::layoutItems(float W, float H) {
+    layoutW_ = W; layoutH_ = H;
+    hasLayout_ = true;
+    float s = H / 720.0f;
+    itemRects_.clear();
+    float panelW = W * 0.36f;
+    float y = 96 * s;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const auto& it = items_[i];
+        if (it.divider) {
+            y += 26 * s;
+            itemRects_.push_back(Rect{});
+            continue;
+        }
+        itemRects_.push_back(Rect{ panelW - 224 * s, y - 2 * s, 200 * s, 28 * s });
+        y += 32 * s;
+    }
+    for (int i = 0; i < 3; ++i) {
+        float tw = W * 0.27f, th = H * 0.26f;
+        float tx = W * (0.04f + i * 0.31f), ty = H * 0.43f;
+        tileRects_[i] = Rect{ tx, ty, tw, th };
+    }
+    debugButtonRect_ = Rect{ W - 200 * s, 28 * s, 170 * s, 66 * s };
+}
+
+Menus::Hit Menus::hitTest(float mx, float my, float screenW, float screenH) const {
+    Hit h;
+    if (!hasLayout_ || std::abs(screenW - layoutW_) > 1.0f || std::abs(screenH - layoutH_) > 1.0f) return h;
+    auto inside = [&](const Rect& r) {
+        return r.w > 0 && r.h > 0 && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+    };
+    if (debugOpen_) return h;
+    if (screen_ == MenuScreen::Splash) {
+        for (int i = 0; i < 3; ++i) if (inside(tileRects_[i])) { h.index = i; h.tile = true; return h; }
+        return h;
+    }
+    if (screen_ == MenuScreen::None) return h;
+    for (size_t i = 0; i < itemRects_.size() && i < items_.size(); ++i) {
+        if (items_[i].divider) continue;
+        if (inside(itemRects_[i])) { h.index = int(i); return h; }
+    }
+    return h;
+}
+
+void Menus::updateMouse(Input& input, Game& game, float W, float H) {
+    float mx = input.mouseX(), my = input.mouseY();
+    // Pending click edge is consumed here when it lands on a menu item.
+    bool clicked = input.peekMousePressed(MouseBtn::Left);
+    if (screen_ == MenuScreen::Splash) {
+        if (clicked && mx >= debugButtonRect_.x && mx <= debugButtonRect_.x + debugButtonRect_.w &&
+            my >= debugButtonRect_.y && my <= debugButtonRect_.y + debugButtonRect_.h) {
+            input.mousePressed(MouseBtn::Left);   // consume
+            debugOpen_ = true;
+            return;
+        }
+        Hit hit = hitTest(mx, my, W, H);
+        if (hit.tile && hit.index >= 0 && hit.index < 3) {
+            selected_ = hit.index;
+            mouseHover_ = true;
+            if (clicked) {
+                input.mousePressed(MouseBtn::Left);   // consume so the next screen does not also click
+                static const MenuScreen order[3] = {MenuScreen::SpecOps, MenuScreen::Campaign, MenuScreen::Multiplayer};
+                game.showMenu(order[selected_]);
+                return;
+            }
+        }
+        refreshDescription();
+        return;
+    }
+    if (screen_ == MenuScreen::None) return;
+    Hit hit = hitTest(mx, my, W, H);
+    if (hit.index >= 0 && hit.index < int(items_.size())) {
+        if (!items_[hit.index].divider) selected_ = hit.index;
+        if (clicked && !items_[hit.index].disabled && !items_[hit.index].divider && !items_[hit.index].action.empty()) {
+            input.mousePressed(MouseBtn::Left);   // consume: the click belongs to the menu
+            activate(items_[hit.index].action, game);
+            return;
+        }
+    }
+    refreshDescription();
+}
+
 void Menus::update(Input& input, Game& game) {
     if (screen_ == MenuScreen::None) return;
+    float W = g_renderer ? float(g_renderer->width()) : (g_window ? float(g_window->width()) : 1280.0f);
+    float H = g_renderer ? float(g_renderer->height()) : (g_window ? float(g_window->height()) : 720.0f);
+    // Rebuild the item list first (the actions depend on game state), then the layout so the
+    // hit rectangles always match freshly built items even before the first render.
+    refresh(game);
+    layoutItems(W, H);
     if (debugOpen_) {
         if (input.pressed(Key::Escape) || input.pressed(Key::F1)) { debugOpen_ = false; return; }
         int count = int(mapList_.size());
@@ -128,14 +231,20 @@ void Menus::update(Input& input, Game& game) {
         static const MenuScreen order[3] = {MenuScreen::SpecOps, MenuScreen::Campaign, MenuScreen::Multiplayer};
         if (input.pressed(Key::Left)) selected_ = (selected_ + 2) % 3;
         if (input.pressed(Key::Right)) selected_ = (selected_ + 1) % 3;
-        if (input.pressed(Key::Enter) || input.mousePressed(MouseBtn::Left)) {
+        if (input.pressed(Key::Enter)) {
             game.showMenu(order[selected_]);
+            return;
         }
+        updateMouse(input, game, W, H);
+        refreshDescription();
         return;
     }
 
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
-    if (input.pressed(Key::Escape)) { show(MenuScreen::Splash); return; }
+    if (input.pressed(Key::Escape)) {
+        if (screen_ == MenuScreen::Pause) { game.showMenu(MenuScreen::None); return; }
+        show(MenuScreen::Splash); return;
+    }
     if (!items_.empty() && input.pressed(Key::Up)) {
         do { selected_ = (selected_ - 1 + int(items_.size())) % int(items_.size()); }
         while (!items_.empty() && items_[selected_].divider);
@@ -144,10 +253,12 @@ void Menus::update(Input& input, Game& game) {
         do { selected_ = (selected_ + 1) % int(items_.size()); }
         while (!items_.empty() && items_[selected_].divider);
     }
-    if (input.pressed(Key::Enter) || input.mousePressed(MouseBtn::Left)) {
+    if (input.pressed(Key::Enter)) {
         if (!items_.empty() && !items_[selected_].disabled && !items_[selected_].action.empty())
             activate(items_[selected_].action, game);
+        return;
     }
+    updateMouse(input, game, W, H);
     refreshDescription();
 }
 
@@ -160,6 +271,8 @@ void Menus::activate(const std::string& action, Game& game) {
         game.requestQuit();
     } else if (action == "settings") {
         game.console().execute("help");
+    } else if (action == "resume") {
+        game.showMenu(MenuScreen::None);
     }
 }
 
@@ -168,6 +281,37 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
     float W = float(r.width()), H = float(r.height());
     float s = H / 720.0f;
     Color white(0.93f,0.95f,0.95f), lime(0.55f,0.87f,0.28f), dim(0.55f,0.58f,0.58f);
+    layoutItems(W, H);
+
+    if (screen_ == MenuScreen::Pause) {
+        // Translucent pause overlay drawn on top of the frozen game frame.
+        r.drawRect2D(0, 0, W, H, Color(0.01f, 0.02f, 0.02f, 0.55f));
+        float panelW = W * 0.36f;
+        r.drawRect2D(0, 0, panelW, H, Color(0.03f,0.04f,0.04f,0.80f));
+        r.drawRect2D(panelW, 0, 1.5f*s, H, Color(0.7f,0.8f,0.7f,0.3f));
+        text.drawRight(r, panelW - 24*s, 32*s, "ПАУЗА", 26*s, white);
+        r.drawRect2D(panelW - 220*s, 74*s, 196*s, 1*s, Color(0.6f,0.7f,0.6f,0.5f));
+        float y = 96*s;
+        for (size_t i = 0; i < items_.size(); ++i) {
+            const auto& it = items_[i];
+            if (it.divider) {
+                r.drawRect2D(panelW - 220*s, y + 8*s, 196*s, 1*s, Color(0.5f,0.6f,0.5f,0.35f));
+                y += 26*s;
+                continue;
+            }
+            bool sel = int(i) == selected_;
+            if (sel) {
+                r.drawRect2D(panelW - 224*s, y - 2*s, 200*s, 28*s, Color(0.35f,0.55f,0.18f,0.28f));
+                r.drawRect2D(panelW - 224*s, y - 2*s, 3*s, 28*s, lime);
+            }
+            text.drawRight(r, panelW - 28*s, y + 2*s, it.label, 17*s,
+                           it.disabled ? dim : (sel ? white : Color(0.78f,0.80f,0.80f)));
+            y += 32*s;
+        }
+        text.draw(r, panelW + 28*s, H - 100*s, currentDesc_, 15*s, white);
+        text.draw(r, panelW + 28*s, H - 36*s, "ESC — ПРОДОЛЖИТЬ   •   ЛКМ / ENTER — ВЫБРАТЬ", 11*s, dim);
+        return;
+    }
 
     unsigned bg = bgSplash_;
     if (screen_ == MenuScreen::SpecOps) bg = bgSpecOps_;

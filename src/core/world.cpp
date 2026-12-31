@@ -30,14 +30,14 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         return false;
     }
     size_t p = 8;
-    auto u32 = [&]() -> uint32_t { uint32_t v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
-    auto f32 = [&]() -> float { float v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
+    auto u32 = [&]() -> uint32_t { if (p + 4 > raw.size()) return 0; uint32_t v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
+    auto f32 = [&]() -> float { if (p + 4 > raw.size()) return 0; float v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
     // NOTE: never write Vec3(f32(), f32(), f32()) — C++ argument evaluation order is
     // unspecified and GCC evaluates right-to-left, which silently scrambles the axes.
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version != 1) { LOGE("unsupported level version"); return false; }
+    if (version < 1 || version > 2) { LOGE("unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -55,6 +55,18 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     level_.skyHex = sky; level_.fogHex = fog;
     level_.night = (flags & 1) != 0;
     level_.nvAvailable = (flags & 2) != 0;
+    if (version >= 2) {
+        level_.skyTex = str();
+        level_.fogStart = f32();
+        level_.fogEnd = f32();
+        level_.boundsMin = vec3();
+        level_.boundsMax = vec3();
+        level_.hasBounds = level_.boundsMax.x > level_.boundsMin.x + 1.0f;
+        if (level_.skyTex.empty()) level_.skyTex = level_.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
+        if (level_.fogEnd <= level_.fogStart) { level_.fogStart = 70.0f; level_.fogEnd = 650.0f; }
+    } else {
+        level_.skyTex = level_.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
+    }
 
     uint32_t boxCount = u32();
     for (uint32_t i = 0; i < boxCount; ++i) {
@@ -64,7 +76,9 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         b.color = vec3();
         b.texture = str();
         b.material = int(u32());
-        b.solid = (u32() & 1) != 0;
+        uint32_t bf = u32();
+        b.solid = (bf & 1) != 0;
+        b.visible = (bf & 2) == 0;   // bit 1 = never rendered (invisible boundary wall)
         level_.boxes.push_back(b);
     }
     uint32_t propCount = u32();
@@ -97,36 +111,64 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     }
     mapName_ = mapName;
 
+    // Playable bounds come from the level file (v2). For v1 levels fall back to the footprint
+    // of the visible solid geometry.
+    if (!level_.hasBounds) {
+        bool any = false;
+        Vec3 mn(1e9f), mx(-1e9f);
+        for (auto& b : level_.boxes) {
+            if (!b.solid || !b.visible) continue;
+            if (b.size.y > 24.0f) continue;
+            Vec3 lo = b.pos - b.size * 0.5f, hi = b.pos + b.size * 0.5f;
+            mn = glm::min(mn, Vec3(lo.x, lo.y, lo.z));
+            mx = glm::max(mx, Vec3(hi.x, hi.y, hi.z));
+            any = true;
+        }
+        if (any) {
+            level_.boundsMin = Vec3(mn.x, -50.0f, mn.z);
+            level_.boundsMax = Vec3(mx.x, std::max(400.0f, mx.y), mx.z);
+            level_.hasBounds = true;
+        }
+    }
+
     if (g_physics) {
         g_physics->clear();
         for (auto& b : level_.boxes)
-            if (b.solid) g_physics->addStaticBox(b.pos, b.size, "level");
+            if (b.solid) g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary");
         for (auto& pr : level_.props) {
             RigidBody rb;
             rb.shape = pr.shape == 1 ? BodyShape::Sphere : (pr.shape == 2 ? BodyShape::Cylinder : BodyShape::Box);
             rb.halfExtents = pr.size * 0.5f;
             rb.radius = std::max(pr.size.x, pr.size.z) * 0.5f;
+            if (rb.shape == BodyShape::Sphere) rb.halfExtents = Vec3(rb.radius);
+            else if (rb.shape == BodyShape::Cylinder) rb.halfExtents = Vec3(rb.radius, pr.size.y * 0.5f, rb.radius);
             rb.pos = pr.pos;
             rb.setMass(pr.mass);
-            rb.restitution = 0.2f; rb.friction = 0.6f;
+            rb.restitution = 0.15f; rb.friction = 0.65f;
             rb.model = pr.model; rb.material = pr.texture;
             rb.color = Color(0.6f,0.6f,0.6f).rgb();
+            rb.homePos = pr.pos;
             g_physics->addBody(rb);
         }
+        if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
+        else g_physics->clearBounds();
     }
     LOGI("loaded map '" + level_.name + "' boxes=" + std::to_string(level_.boxes.size()) +
          " props=" + std::to_string(level_.props.size()) +
          " weapons=" + std::to_string(level_.weapons.size()) +
          " spawns=" + std::to_string(level_.spawns.size()) +
-         " targets=" + std::to_string(level_.targets.size()));
+         " targets=" + std::to_string(level_.targets.size()) +
+         (level_.hasBounds ? (" bounds=" + std::to_string(level_.boundsMin.x) + ".." + std::to_string(level_.boundsMax.x) +
+                              " x " + std::to_string(level_.boundsMin.z) + ".." + std::to_string(level_.boundsMax.z)) : std::string()),
+         "world");
     return true;
 }
 
 void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const {
     for (auto& b : level_.boxes) {
+        if (!b.visible) continue;               // invisible boundary walls
         unsigned tid = b.texture.empty() ? 0 : tex.get(b.texture);
         r.drawBox(b.pos, b.size, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
-        
     }
     if (g_physics) {
         for (auto& rb : g_physics->bodies()) {
@@ -158,7 +200,9 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
 
     // static AABBs
     if (g_physics) {
-        for (const auto& box : g_physics->statics()) {
+        const auto& statics = g_physics->statics();
+        for (size_t si = 0; si < statics.size(); ++si) {
+            const auto& box = statics[si];
             float tmin = 0, tmax = best;
             Vec3 nrm(0,1,0);
             bool ok = true;
@@ -176,24 +220,31 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
             }
             if (ok && tmin <= best) {
                 best = tmin; hit = true;
-                point = a + dir * tmin; normal = nrm; material = 0;
+                point = a + dir * tmin; normal = nrm;
+                // Look up the level box so the impact can pick the right decal/particles.
+                // Invisible boundary walls report material -1 (hard, no decals).
+                material = 0;
+                for (auto& lb : level_.boxes) {
+                    if (!lb.solid) continue;
+                    Vec3 lo = lb.pos - lb.size * 0.5f - Vec3(0.03f), hi = lb.pos + lb.size * 0.5f + Vec3(0.03f);
+                    if (point.x >= lo.x && point.x <= hi.x && point.y >= lo.y && point.y <= hi.y && point.z >= lo.z && point.z <= hi.z &&
+                        lb.pos.y - lb.size.y * 0.5f <= point.y) {
+                        material = lb.visible ? lb.material : -1;
+                        break;
+                    }
+                }
                 if (body) *body = nullptr;
             }
         }
-        // dynamic bodies (sphere approximation, good enough for 6DOF props)
-        for (auto& rb : g_physics->bodies()) {
-            Vec3 oc = a - rb.pos;
-            float r = rb.supportRadius() * 0.9f;
-            float bq = glm::dot(oc, dir), cq = glm::dot(oc, oc) - r*r;
-            float disc = bq*bq - cq;
-            if (disc < 0) continue;
-            float t = -bq - std::sqrt(disc);
-            if (t < 0 || t > best) continue;
-            best = t; hit = true;
-            point = a + dir * t;
-            normal = glm::normalize(point - rb.pos);
-            material = 2;
-            if (body) *body = (RigidBody*)&rb;
+        // dynamic bodies
+        Vec3 bhit, bnrm; RigidBody* bbody = nullptr;
+        if (g_physics->raycastBodies(a, dir, best, bhit, bnrm, &bbody) && bbody) {
+            float t = glm::dot(bhit - a, dir);
+            if (t <= best) {
+                best = t; hit = true;
+                point = bhit; normal = bnrm; material = 2;
+                if (body) *body = bbody;
+            }
         }
     }
     // shooting targets
@@ -217,34 +268,61 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
 }
 
 bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float height, Vec3& resolved) const {
+    (void)from;
     resolved = to;
     if (!g_physics) return false;
     bool collided = false;
-    // horizontal check against statics expanded by player radius
-    for (const auto& b : g_physics->statics()) {
-        float cy = resolved.y + height * 0.5f;
-        if (b.max.y < resolved.y + 0.15f || b.min.y > resolved.y + height - 0.05f) continue;
-        if (resolved.x + radius > b.min.x && resolved.x - radius < b.max.x &&
-            resolved.z + radius > b.min.z && resolved.z - radius < b.max.z) {
-            // push out along smallest penetration
-            float px = std::min(resolved.x + radius - b.min.x, b.max.x - (resolved.x - radius));
-            float pz = std::min(resolved.z + radius - b.min.z, b.max.z - (resolved.z - radius));
-            if (px < pz) resolved.x += (resolved.x > (b.min.x + b.max.x)*0.5f ? px : -px);
-            else resolved.z += (resolved.z > (b.min.z + b.max.z)*0.5f ? pz : -pz);
-            collided = true;
+    // Iterative resolution: a capsule wedged into a corner needs a couple of passes before
+    // every push-out stops overlapping anything.
+    for (int iter = 0; iter < 4; ++iter) {
+        bool any = false;
+        for (const auto& b : g_physics->statics()) {
+            Vec3 push;
+            if (capsuleVsAABB(resolved, radius, height, b, push)) {
+                resolved += push;
+                any = true; collided = true;
+            }
         }
-        (void)cy;
+        if (!any) break;
     }
-    // ground support
-    float foot = resolved.y;
-    float bestFloor = -1e9f;
-    for (const auto& b : g_physics->statics()) {
-        if (resolved.x + radius < b.min.x || resolved.x - radius > b.max.x ||
-            resolved.z + radius < b.min.z || resolved.z - radius > b.max.z) continue;
-        if (b.max.y <= foot + 0.35f && b.max.y > bestFloor) bestFloor = b.max.y;
-    }
-    if (bestFloor > -1e8f && resolved.y < bestFloor + 0.05f) { resolved.y = bestFloor; collided = true; }
     return collided;
+}
+
+bool World::overlapsSolid(const Vec3& foot, float radius, float height) const {
+    if (!g_physics) return false;
+    for (const auto& b : g_physics->statics()) {
+        Vec3 push;
+        if (capsuleVsAABB(foot, radius, height, b, push)) return true;
+    }
+    return false;
+}
+
+bool World::floorBelow(const Vec3& foot, float radius, float maxDrop, float& floorY) const {
+    if (!g_physics) return false;
+    bool found = false;
+    float best = -1e9f;
+    for (const auto& b : g_physics->statics()) {
+        // Must overlap horizontally
+        if (foot.x + radius <= b.min.x || foot.x - radius >= b.max.x) continue;
+        if (foot.z + radius <= b.min.z || foot.z - radius >= b.max.z) continue;
+        // Top must be at or below the foot (with a small tolerance for standing exactly on it)
+        if (b.max.y > foot.y + 0.02f) continue;
+        if (b.max.y < foot.y - maxDrop) continue;
+        if (b.max.y > best) { best = b.max.y; found = true; }
+    }
+    if (found) floorY = best;
+    return found;
+}
+
+bool World::grounded(const Vec3& foot, float radius, float height, float tol) const {
+    (void)height;
+    if (!g_physics) return false;
+    for (const auto& b : g_physics->statics()) {
+        if (foot.x + radius <= b.min.x + 0.001f || foot.x - radius >= b.max.x - 0.001f) continue;
+        if (foot.z + radius <= b.min.z + 0.001f || foot.z - radius >= b.max.z - 0.001f) continue;
+        if (b.max.y <= foot.y + tol && b.max.y >= foot.y - tol) return true;
+    }
+    return false;
 }
 
 std::vector<std::string> World::availableMaps(const std::string& dataDir) const {

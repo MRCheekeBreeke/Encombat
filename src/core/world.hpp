@@ -9,6 +9,7 @@ struct LevelBox {
     std::string texture;
     int material = 0;
     bool solid = true;
+    bool visible = true;     // invisible boundary walls are solid but never drawn
 };
 struct LevelProp {
     Vec3 pos, size;
@@ -30,11 +31,17 @@ struct Level {
     std::string name, author, description;
     uint32_t skyHex = 0x8ca0b4, fogHex = 0x8ca0b4;
     bool night = false, nvAvailable = false;
+    std::string skyTex = "tex/sky_day.etx";
+    float fogStart = 70.0f, fogEnd = 650.0f;
     std::vector<LevelBox> boxes;
     std::vector<LevelProp> props;
     std::vector<LevelWeapon> weapons;
     std::vector<SpawnPoint> spawns;
     std::vector<Target> targets;
+    // Playable area (footprint of the solid geometry, excluding invisible boundary walls
+    // and decorative scenery). Used for minimap bounds and physics limits.
+    Vec3 boundsMin{-1e9f}, boundsMax{1e9f};
+    bool hasBounds = false;
 };
 
 class World {
@@ -42,10 +49,19 @@ public:
     bool load(const std::string& dataDir, const std::string& mapName);
     void render(class Renderer& r, class TextureManager& tex, class ModelManager& models) const;
     bool traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const;
+    // Sweeps a vertical capsule (feet at `to`) out of all solid static geometry.
+    // Returns true when anything was pushed out.
     bool moveCapsule(const Vec3& from, const Vec3& to, float radius, float height, Vec3& resolved) const;
+    // True when the capsule at `foot` intersects any solid geometry.
+    bool overlapsSolid(const Vec3& foot, float radius, float height) const;
+    // True when the capsule stands on (or within `tol` of) a solid surface.
+    bool grounded(const Vec3& foot, float radius, float height, float tol = 0.03f) const;
+    // Nearest floor height under the capsule (searches downward from `foot` up to maxDrop).
+    bool floorBelow(const Vec3& foot, float radius, float maxDrop, float& floorY) const;
     const Level& level() const { return level_; }
     const std::vector<LevelWeapon>& groundWeapons() const { return level_.weapons; }
     const std::string& currentMap() const { return mapName_; }
+    bool loaded() const { return !mapName_.empty(); }
     std::vector<std::string> availableMaps(const std::string& dataDir) const;
     Vec3 spawnPos(int index = 0) const;
     float spawnYaw(int index = 0) const;

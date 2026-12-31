@@ -88,6 +88,33 @@ void main(){
   frag = vec4(c.rgb * col.rgb, c.a * col.a);
 })";
 
+// Sky panorama: full-screen quad sampling an equirectangular texture by view direction.
+static const char* VS_SKY = R"(
+#version 330 core
+layout(location=0) in vec2 aPos;
+out vec2 vNdc;
+void main(){ vNdc = aPos; gl_Position = vec4(aPos, 1.0, 1.0); }
+)";
+static const char* FS_SKY = R"(
+#version 330 core
+in vec2 vNdc;
+uniform sampler2D uSky;
+uniform mat4 uInvVP;
+uniform vec3 uTint;
+uniform float uHorizon;
+out vec4 frag;
+void main(){
+  vec4 p = uInvVP * vec4(vNdc, 1.0, 1.0);
+  vec3 dir = normalize(p.xyz / p.w);
+  float u = atan(dir.x, -dir.z) / 6.2831853 + 0.5;
+  float v = clamp(0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265, 0.0, 1.0);
+  vec3 c = texture(uSky, vec2(u, v)).rgb * uTint;
+  // Fade the bottom half into the horizon colour so the panorama seam is invisible.
+  c = mix(c, uTint * 0.72, smoothstep(0.55, 1.0, v) * uHorizon);
+  frag = vec4(c, 1.0);
+}
+)";
+
 static unsigned compileShader(int type, const char* src) {
     unsigned s = glCreateShader(type);
     glShaderSource(s, 1, &src, nullptr);
@@ -99,7 +126,7 @@ static unsigned compileShader(int type, const char* src) {
     }
     return s;
 }
-static unsigned makeProgram(const char* vs, const char* fs, bool& linked) {
+unsigned Renderer::makeProgram(const char* vs, const char* fs, bool& linked) {
     unsigned v = compileShader(GL_VERTEX_SHADER, vs);
     unsigned f = compileShader(GL_FRAGMENT_SHADER, fs);
     unsigned p = glCreateProgram();
@@ -131,6 +158,10 @@ bool Renderer::init(bool software) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
     if (!setupShaders()) { LOGE("shader setup failed - OpenGL path unusable"); return false; }
+    {
+        bool ok = true;
+        progSky_ = makeProgram(VS_SKY, FS_SKY, ok);
+    }
     // Non-zero default fog for the GL path: uninitialised uFogRange (0,0) makes the shader
     // treat every fragment as fully fogged with uFogColor = black.
     glUseProgram(prog3D_);
@@ -163,13 +194,135 @@ void Renderer::resize(int w, int h) {
 
 void Renderer::beginFrame(const Color& clear) {
     stats_ = RenderStats{};
-    if (software_) { cpuClear(clear); return; }
+    pass_ = 0;
+    tris_.clear();
+    if (software_) { cpuSky(clear); return; }
     glClearColor(clear.r, clear.g, clear.b, clear.a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (skyTex_) {
+        // Draw the panorama first with depth writes off.
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        if (progSky_) {
+            glUseProgram(progSky_);
+            Mat4 invVP = glm::inverse(cam_.proj(float(w_) / float(std::max(1, h_))) * cam_.view());
+            glUniformMatrix4fv(glGetUniformLocation(progSky_, "uInvVP"), 1, GL_FALSE, &invVP[0][0]);
+            glUniform3f(glGetUniformLocation(progSky_, "uTint"), lightScale_ < 0.5f ? 0.30f : 1.0f,
+                        lightScale_ < 0.5f ? 0.34f : 1.0f, lightScale_ < 0.5f ? 0.42f : 1.0f);
+            glUniform1f(glGetUniformLocation(progSky_, "uHorizon"), 1.0f);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, skyTex_);
+            glUniform1i(glGetUniformLocation(progSky_, "uSky"), 0);
+            static const float quad[] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
+            glBindVertexArray(vao_);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_DYNAMIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+            glDisableVertexAttribArray(1);
+            glDisableVertexAttribArray(2);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glBindVertexArray(0);
+            glUseProgram(prog3D_);
+        }
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
     if (nightVision_) { glClearColor(0.0f, 0.15f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
     if (damageFlash_ > 0.001f) {
         glClearColor(damageFlash_ * 0.6f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+    }
+}
+
+void Renderer::cpuSky(const Color& clear) {
+    // Vertical gradient fallback (used when the level has no sky panorama).
+    uint8_t r = uint8_t(clear.r*255), g = uint8_t(clear.g*255), b = uint8_t(clear.b*255), a = uint8_t(clear.a*255);
+    for (int y = 0; y < h_; ++y) {
+        float t = float(y) / std::max(1, h_ - 1);
+        float k = 0.86f + 0.20f * t;   // darken zenith, lift horizon
+        uint8_t rr = uint8_t(std::min(255.0f, r * k)), gg = uint8_t(std::min(255.0f, g * k)), bb = uint8_t(std::min(255.0f, b * k));
+        for (int x = 0; x < w_; ++x) {
+            size_t i = (size_t(y) * w_ + x) * 4;
+            fb_[i]=rr; fb_[i+1]=gg; fb_[i+2]=bb; fb_[i+3]=a;
+        }
+    }
+    std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
+    // Pan the equirectangular panorama behind the vertical gradient using the camera's yaw
+    // and pitch: every pixel gets the colour of the direction it looks at.
+    const Texture* sky = nullptr;
+    if (skyTex_ && g_textureManager) sky = g_textureManager->info(skyTex_);
+    if (!sky || sky->pixels.empty() || sky->width <= 0 || sky->height <= 0) {
+        decalSky_ = false;
+        return;
+    }
+    decalSky_ = true;
+    const int sw = sky->width, sh = sky->height;
+    const uint8_t* sp = sky->pixels.data();
+    const float aspect = float(w_) / float(std::max(1, h_));
+    const float fovY = glm::radians(cam_.fov);
+    const float tanY = std::tan(fovY * 0.5f);
+    const float tanX = tanY * aspect;
+    const float yaw = cam_.yaw, pitch = cam_.pitch;
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const float cp = std::cos(pitch), sp2 = std::sin(pitch);
+    const Vec3 fwd(-sy * cp, sp2, -cy * cp);
+    const Vec3 right(cy, 0, -sy);
+    const Vec3 up = glm::cross(right, fwd) * -1.0f;   // true up in camera space
+    const float nightTint = lightScale_ < 0.5f ? 0.30f : 1.0f;
+    const float horizonFade = 0.72f * nightTint;
+    for (int y = 0; y < h_; ++y) {
+        float ndcY = 1.0f - 2.0f * (y + 0.5f) / h_;
+        for (int x = 0; x < w_; ++x) {
+            float ndcX = 2.0f * (x + 0.5f) / w_ - 1.0f;
+            Vec3 dir = glm::normalize(fwd + right * (ndcX * tanX) + up * (ndcY * tanY));
+            float u = std::atan2(dir.x, -dir.z) / 6.283185307179586f + 0.5f;
+            float v = clampf(0.5f - std::asin(clampf(dir.y, -1.0f, 1.0f)) / 3.14159265f, 0.0f, 1.0f);
+            int tx = int(u * sw); if (tx < 0) tx = 0; else if (tx >= sw) tx = sw - 1;
+            int ty = int(v * sh); if (ty < 0) ty = 0; else if (ty >= sh) ty = sh - 1;
+            const uint8_t* pxs = sp + (size_t(ty) * sw + tx) * 4;
+            float fr = pxs[0] * nightTint, fg = pxs[1] * nightTint, fb2 = pxs[2] * nightTint;
+            // Fade the lower hemisphere into the horizon colour.
+            float t = clampf((v - 0.55f) / 0.45f, 0.0f, 1.0f);
+            if (t > 0.0f) {
+                fr = lerpf(fr, horizonFade * 255.0f, t);
+                fg = lerpf(fg, horizonFade * 255.0f, t);
+                fb2 = lerpf(fb2, horizonFade * 255.0f, t);
+            }
+            size_t i = (size_t(y) * w_ + x) * 4;
+            fb_[i] = uint8_t(clampf(fr, 0.0f, 255.0f));
+            fb_[i+1] = uint8_t(clampf(fg, 0.0f, 255.0f));
+            fb_[i+2] = uint8_t(clampf(fb2, 0.0f, 255.0f));
+            fb_[i+3] = 255;
+        }
+    }
+    if (nightVision_) {
+        for (size_t i = 0; i < size_t(w_) * h_ * 4; i += 4) {
+            float lum = 0.30f * fb_[i] + 0.59f * fb_[i+1] + 0.11f * fb_[i+2];
+            fb_[i] = uint8_t(clampf(lum * 0.28f, 0.0f, 255.0f));
+            fb_[i+1] = uint8_t(clampf(lum * 0.92f, 0.0f, 255.0f));
+            fb_[i+2] = uint8_t(clampf(lum * 0.30f, 0.0f, 255.0f));
+        }
+    }
+}
+
+void Renderer::beginPass(int id) {
+    pass_ = id;
+    if (software_) {
+        flushTriangles();
+        if (id == 1) std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
+        return;
+    }
+    if (id == 1) {
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glDepthRange(0.0, 0.0);   // view model always in front of the world
+    }
+}
+
+void Renderer::flushPass(int id) {
+    if (software_) { flushTriangles(); return; }
+    if (id == 1) {
+        glDepthRange(0.0, 1.0);
     }
 }
 
@@ -637,6 +790,7 @@ void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftV
 
     SoftTri t;
     t.v[0] = a; t.v[1] = b; t.v[2] = c;
+    t.pass = pass_;
     t.tint = tint;
     if (texId) {
         auto sit = softSurfaces_.find(texId);
@@ -843,8 +997,8 @@ void Renderer::flushTriangles() {
     if (hw == 0) hw = 1;
     int threads = int(std::min<unsigned>(hw, 8u));
     if (threads <= 1 || h_ < 64 || tris_.size() < 24) {
-        for (const auto& t : tris_) rasterizeTri(t, 0, -1);
-        tris_.clear();
+        for (const auto& t : tris_) if (t.pass == pass_) rasterizeTri(t, 0, -1);
+        tris_.erase(std::remove_if(tris_.begin(), tris_.end(), [&](const SoftTri& t) { return t.pass == pass_; }), tris_.end());
         return;
     }
     const int bands = threads * 2;              // more bands than threads -> better load balance
@@ -855,7 +1009,7 @@ void Renderer::flushTriangles() {
             int b = next.fetch_add(1);
             if (b >= bands) break;
             int y0 = b * bandH, y1 = std::min(h_, y0 + bandH);
-            for (const auto& t : tris_) rasterizeTri(t, y0, y1);
+            for (const auto& t : tris_) if (t.pass == pass_) rasterizeTri(t, y0, y1);
         }
     };
     std::vector<std::thread> pool;

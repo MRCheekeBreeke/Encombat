@@ -20,8 +20,17 @@ struct Grenade {
 struct Player {
     int id = 0;
     std::string name = "Operator";
-    Vec3 pos{0, 1.7f, 0};
+    // pos is the FEET position. The camera sits at pos + eyeHeight(), the collision capsule
+    // occupies [pos.y, pos.y + stanceHeight()].
+    Vec3 pos{0, 0.0f, 0};
     Vec3 vel{0};
+    float eyeBlend = 1.68f;      // smoothed eye height (stance transitions)
+    bool blockedStand = false;   // crouched because there is no room to stand up
+    float landDip = 0.0f;        // small camera dip after landing
+    float jumpBuffer = 0.0f;     // pressed-jump buffered for a few frames
+    float lastFloorY = 0.0f;     // last floor height found under the capsule
+    int jumpCount = 0;           // total jumps performed (diagnostics)
+    int wallHits = 0;
     float yaw = 0, pitch = 0;
     float sensScale = 1.0f;                      // [input] sensitivity multiplier (raw mouse counts)
     float health = 100.0f, maxHealth = 100.0f;   // never shown on HUD
@@ -52,6 +61,10 @@ struct Player {
                          const WeaponLibrary& lib, float screenAspect) const;
     Camera camera() const;
     float eyeHeight() const;
+    // Collision capsule height for the current stance (full body height).
+    float stanceHeight() const;
+    static float stanceHeight(Stance s);
+    bool fitsAt(class World& world, Stance s) const;
     void fire(const WeaponLibrary& lib, class Ballistics& ball, class ParticleSystem* fx, class AudioEngine& audio, float now);
     void throwGrenade(bool flash, class ParticleSystem* fx);
 };

@@ -4,6 +4,9 @@
 #include "GL/gl.h"
 
 extern "C" {
+void glDepthMask(GLboolean) {}
+void glDepthRange(double,double) {}
+void glClearDepth(double) {}
 void glEnable(GLenum) {}
 void glDisable(GLenum) {}
 void glCullFace(GLenum) {}

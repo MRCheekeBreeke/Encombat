@@ -10,6 +10,7 @@
 #include "menus.hpp"
 #include "net.hpp"
 #include "audio.hpp"
+#include "log.hpp"
 
 namespace enc {
 
@@ -29,6 +30,10 @@ public:
 
     bool startMap(const std::string& name);
     void showMenu(MenuScreen s);
+    void setPaused(bool p);
+    bool paused() const { return paused_; }
+    void onWindowResize(int w, int h);
+    const std::string& dataDir() const { return dataDir_; }
     void requestQuit() { quit_ = true; }
     bool wantsQuit() const { return quit_; }
     bool hasPlayed() const { return hasPlayed_; }
@@ -66,6 +71,19 @@ private:
     std::vector<Grenade> grenades_;
     std::string prompt_;
     bool noclip_ = false, god_ = false, showFps_ = false, nightVisionReady_ = false;
+    bool paused_ = false;
+    float pauseShownAt_ = 0.0f;
+    // Persisted settings (also editable from the pause menu / console).
+    struct Settings {
+        float sensitivity = 1.0f;
+        bool fullscreen = false;
+        bool useGL = false;
+    } settings_;
+    std::string configPath_;
+    void saveSettings();
+    void applyWindowSettings();
+    void handleConsoleInput(Input& input);
+    void updateConsoleFromLog(enc::Log::Level lvl, const std::string& line);
     Input dummyInput_;
 public:
     // Active input source (real window input, or the synthetic one in headless tests)

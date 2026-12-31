@@ -213,17 +213,35 @@ void Game::registerCommands() {
         return "fov set (runtime)";
     });
     C("r_fullscreen", "r_fullscreen — полноэкранный режим", [&](auto&) {
-        if (g_window) g_window->setDisplayMode(DisplayMode::Fullscreen);
-        return "fullscreen requested";
+        settings_.fullscreen = true;
+        applyWindowSettings();
+        saveSettings();
+        return std::string("fullscreen 1280x720 -> ") + std::to_string(g_window ? g_window->width() : 0) + "x" +
+               std::to_string(g_window ? g_window->height() : 0);
     });
     C("r_borderless", "r_borderless — безрамочное окно", [&](auto&) {
         if (g_window) g_window->setDisplayMode(DisplayMode::Borderless);
         return "borderless requested";
     });
     C("r_windowed", "r_windowed — оконный режим", [&](auto&) {
-        if (g_window) g_window->setDisplayMode(DisplayMode::Windowed);
+        settings_.fullscreen = false;
+        applyWindowSettings();
+        saveSettings();
         return "windowed requested";
     });
+    C("r_apply", "r_apply — применить настройки видео", [&](auto&) {
+        applyWindowSettings();
+        return "video settings applied";
+    });
+    C("sensitivity", "sensitivity [0.1..5] — чувствительность мыши", [&](auto& a) {
+        if (!a.empty()) {
+            settings_.sensitivity = clampf(argF(a, 0, 1.0f), 0.1f, 5.0f);
+            player_.sensScale = settings_.sensitivity;
+            saveSettings();
+        }
+        return "sensitivity = " + std::to_string(settings_.sensitivity);
+    });
+    C("logfile", "logfile — путь к файлу журнала", [&](auto&) { return Log::path(); });
     C("r_res", "r_res <w> <h>", [&](auto& a) {
         if (g_window && a.size() >= 2) {
             g_window->w_ = argI(a,0,1280); g_window->h_ = argI(a,1,720);

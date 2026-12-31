@@ -34,30 +34,104 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     }
     r.drawRect2D(cx - 1*s, 20*s, 2*s, 12*s, accent);
 
-    // Minimap (top left): tactical 2082 grid showing nearby walls
-    float mx = 24*s, my = 24*s, ms = 148*s;
-    r.drawRect2D(mx, my, ms, ms, Color(0.03f,0.05f,0.06f,0.65f));
-    r.drawRectOutline2D(mx, my, ms, ms, Color(0.45f,0.65f,0.55f,0.55f), 1*s);
-    float scale = 1.4f * s;
-    float cosY = std::cos(-p.yaw), sinY = std::sin(-p.yaw);
-    auto toMap = [&](const Vec3& wp) -> Vec2 {
-        Vec2 d(wp.x - p.pos.x, wp.z - p.pos.z);
-        float rx = d.x * cosY - d.y * sinY;
-        float ry = d.x * sinY + d.y * cosY;
-        return Vec2(mx + ms*0.5f + rx * scale, my + ms*0.5f + ry * scale);
+    // Minimap (top left): north-up tactical panel. Walls/structures are collected around
+    // the player every frame and drawn as filled rectangles, with the world-to-map transform
+    // built from a proper basis so shapes never shear or swing when the player turns.
+    float mx = 24*s, my = 24*s, ms = 150*s;
+    r.drawRect2D(mx, my, ms, ms, Color(0.03f,0.05f,0.06f,0.80f));
+    // Clip the map contents by drawing an inner background after computing, then culling
+    // every rectangle against the panel bounds.
+    float cxMap = mx + ms * 0.5f, cyMap = my + ms * 0.5f;
+    // Range adapts to the level bounds so big outdoors maps (forest/winter) fit in the panel
+    // instead of showing an empty square, while the small proving ground stays zoomed in.
+    float halfExtent = 42.0f;
+    const Level& lv = world.level();
+    if (lv.hasBounds) {
+        // Base the range on the level footprint (not the player's offset from the centre), so
+        // standing at the south edge of the proving ground does not zoom the map all the way out.
+        float span = std::max(lv.boundsMax.x - lv.boundsMin.x, lv.boundsMax.z - lv.boundsMin.z) * 0.55f;
+        halfExtent = std::min(std::max(halfExtent, span), 260.0f);
+    }
+    float ppm = (ms * 0.5f) / halfExtent;          // pixels per metre
+    auto toMap = [&](float wx, float wz) -> Vec2 {
+        // North is -Z in world space (camera forward at yaw 0 is -Z), so north is up on the
+        // panel: +Z (south) increases screen Y, -Z (north) decreases it.
+        return Vec2(cxMap + (wx - p.pos.x) * ppm, cyMap + (wz - p.pos.z) * ppm);
+    };
+    auto insidePanel = [&](float x, float y, float w, float h) {
+        return x + w > mx && x < mx + ms && y + h > my && y < my + ms;
     };
     for (auto& b : world.level().boxes) {
-        if (!b.solid || b.size.y < 0.4f) continue;
-        Vec2 a = toMap(b.pos - b.size * 0.5f);
-        Vec2 c = toMap(b.pos + b.size * 0.5f);
-        if (c.x < mx || a.x > mx + ms || c.y < my || a.y > my + ms) continue;
-        r.drawRectOutline2D(std::min(a.x,c.x), std::min(a.y,c.y),
-                            std::max(2.0f, std::abs(c.x-a.x)), std::max(2.0f, std::abs(c.y-a.y)),
-                            Color(0.45f,0.55f,0.50f,0.55f), 1*s);
+        if (!b.solid || !b.visible) continue;           // invisible boundary walls are not shown
+        if (b.size.y < 0.6f) continue;                  // floors/ground
+        if (b.size.y > 26.0f) continue;                 // towering backdrop scenery
+        if (std::max(b.size.x, b.size.z) > 60.0f) continue; // huge terrain aprons
+        Vec3 lo = b.pos - b.size * 0.5f, hi = b.pos + b.size * 0.5f;
+        // Axis-aligned footprint in world space -> axis-aligned rectangle in map space.
+        Vec2 a0 = toMap(lo.x, hi.z), a1 = toMap(hi.x, lo.z);
+        float rx = std::min(a0.x, a1.x), ry = std::min(a0.y, a1.y);
+        float rw = std::max(1.0f, std::abs(a1.x - a0.x));
+        float rh = std::max(1.0f, std::abs(a1.y - a0.y));
+        if (!insidePanel(rx, ry, rw, rh)) continue;
+        bool tall = b.size.y > 3.0f;
+        Color c = tall ? Color(0.32f,0.40f,0.38f,0.75f) : Color(0.22f,0.28f,0.27f,0.65f);
+        r.drawRect2D(rx, ry, rw, rh, c);
     }
-    r.drawRect2D(mx + ms*0.5f - 4*s, my + ms*0.5f - 4*s, 8*s, 8*s, accent);
-    r.drawRect2D(mx + ms*0.5f - 1*s, my + ms*0.5f - 14*s, 2*s, 10*s, accent);
+    // Player arrow: solid triangle pointing along the player's facing direction.
+    // Screen-up on the map is north (-Z), so a player facing yaw 0 (looking towards -Z) points up.
+    float yawMap = -p.yaw;                          // clockwise from north
+    auto dirPt = [&](float ang, float len) -> Vec2 {
+        // ang radians clockwise from "up"
+        return Vec2(cxMap + std::sin(ang) * len, cyMap - std::cos(ang) * len);
+    };
+    Vec2 tip = dirPt(yawMap, 10*s);
+    Vec2 baseC = dirPt(yawMap + 3.14159265f, 6*s);
+    Vec2 left = Vec2(tip.x + (baseC.x - tip.x) * 0.0f, 0);
+    (void)left;
+    // Base corners are perpendicular to the facing direction.
+    float fx = std::sin(yawMap), fy = -std::cos(yawMap);      // forward in screen space
+    float rx2 = -fy, ry2 = fx;                                 // right (screen space)
+    Vec2 b0(baseC.x - rx2 * 5.0f*s, baseC.y - ry2 * 5.0f*s);
+    Vec2 b1(baseC.x + rx2 * 5.0f*s, baseC.y + ry2 * 5.0f*s);
+    float ymin = std::min(tip.y, std::min(b0.y, b1.y));
+    float ymax = std::max(tip.y, std::max(b0.y, b1.y));
+    int rowStep = std::max(1, int(s));
+    for (float y = ymin; y <= ymax; y += float(rowStep)) {
+        float yc = y + 0.5f * rowStep;
+        // Edge intersection helper: x where the segment (a->b) crosses scanline yc.
+        auto edgeX = [&](Vec2 a, Vec2 b, bool& ok) -> float {
+            float dy = b.y - a.y;
+            if (std::abs(dy) < 1e-4f) { ok = false; return 0; }
+            float t = (yc - a.y) / dy;
+            if (t < -0.02f || t > 1.02f) { ok = false; return 0; }
+            ok = true;
+            return a.x + (b.x - a.x) * t;
+        };
+        float xs[3]; int xn = 0; bool ok;
+        float x1 = edgeX(tip, b0, ok); if (ok) xs[xn++] = x1;
+        float x2 = edgeX(b0, b1, ok); if (ok) xs[xn++] = x2;
+        float x3 = edgeX(b1, tip, ok); if (ok) xs[xn++] = x3;
+        if (xn < 2) continue;
+        float lo = xs[0], hi = xs[0];
+        for (int k = 1; k < xn; ++k) { lo = std::min(lo, xs[k]); hi = std::max(hi, xs[k]); }
+        if (hi > lo) r.drawRect2D(lo, y, hi - lo, float(rowStep), accent);
+    }
+    // North marker: the highlighted north indicator is the contrast colour (orange), the
+    // same accent used for the game icon. It sits in the top-left of the panel (the map
+    // rotates the indicator on the compass strip, the panel itself stays north-up).
+    Color north(0.98f, 0.55f, 0.12f);
+    r.drawRect2D(mx, my, 20*s, 20*s, Color(0.02f,0.03f,0.04f,0.85f));
+    text.drawCentered(r, mx + 10*s, my + 3*s, "N", 13*s, north, true);
+    // Scale bar (10 m) with a small label, plus the panel border and sector tag.
+    float barW = 10.0f * ppm;
+    float sbY = my + ms - 10*s;
+    r.drawRect2D(mx + 6*s, sbY, barW, 2*s, Color(0.80f,0.88f,0.82f,0.9f));
+    r.drawRect2D(mx + 6*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
+    r.drawRect2D(mx + 6*s + barW - 1.5f*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
+    // Panel footer strip: sector tag, clear of map geometry.
+    r.drawRect2D(mx, my + ms - 22*s, ms, 22*s, Color(0.02f,0.03f,0.04f,0.80f));
     text.draw(r, mx + 6*s, my + ms - 18*s, "SECTOR // 2082", 10*s, dim, false);
+    r.drawRectOutline2D(mx, my, ms, ms, Color(0.45f,0.65f,0.55f,0.65f), 1*s);
 
     // Crosshair (dynamic spread)
     WeaponInstance* w = const_cast<Player*>(&p)->active();
@@ -103,7 +177,9 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     const char* st = p.stance == Stance::Prone ? "PRONE" : (p.stance == Stance::Crouch ? "CROUCH" : "STAND");
     text.draw(r, 26*s, H - 32*s, std::string(st) + (p.nightVision ? "   [NV ON]" : ""), 12*s, p.nightVision ? accent : dim);
     if (world.targetCount() > 0) {
-        text.draw(r, 26*s, my + ms + 12*s, "TARGETS  " + std::to_string(world.targetsHit()) + " / " + std::to_string(world.targetCount()), 13*s, accent);
+        float tw = text.measure("TARGETS  00 / 00", 13*s) + 14*s;
+        r.drawRect2D(mx + ms + 12*s, my, tw, 24*s, Color(0.02f,0.03f,0.04f,0.72f));
+        text.draw(r, mx + ms + 19*s, my + 5*s, "TARGETS  " + std::to_string(world.targetsHit()) + " / " + std::to_string(world.targetCount()), 13*s, accent);
     }
     if (!prompt.empty()) {
         text.drawCentered(r, cx, H * 0.65f, prompt, 16*s, white);

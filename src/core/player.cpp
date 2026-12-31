@@ -19,9 +19,24 @@ float Player::eyeHeight() const {
     return 1.68f;
 }
 
+float Player::stanceHeight(Stance s) {
+    switch (s) {
+        case Stance::Stand: return 1.80f;
+        case Stance::Crouch: return 1.15f;
+        case Stance::Prone: return 0.60f;
+    }
+    return 1.80f;
+}
+
+float Player::stanceHeight() const { return stanceHeight(stance); }
+
+bool Player::fitsAt(World& world, Stance s) const {
+    return !world.overlapsSolid(pos, 0.34f, stanceHeight(s));
+}
+
 Camera Player::camera() const {
     Camera c;
-    c.pos = pos + Vec3(0, eyeHeight(), 0);
+    c.pos = pos + Vec3(0, eyeBlend + landDip, 0);
     c.yaw = yaw + recoilYaw;
     c.pitch = clampf(pitch + recoilPitch, -1.45f, 1.45f);
     c.fov = lerpf(75.0f, 55.0f, adsBlend) + (sprinting ? 4.0f : 0.0f);
@@ -165,12 +180,29 @@ void Player::update(float dt, float now, Input& input, World& world,
         pitch = clampf(pitch - input.mouseDY() * sens, -1.45f, 1.45f);
     }
 
-    // Stance
+    // Stance. Changing stance never teleports the player: pos is the feet position and the
+    // eye height is only smoothed for the camera, so the capsule grows/shrinks in place.
     if (allowInput) {
-        if (input.pressed(Key::Z)) stance = stance == Stance::Prone ? Stance::Stand : Stance::Prone;
-        if (input.pressed(Key::C)) stance = stance == Stance::Crouch ? Stance::Stand : Stance::Crouch;
+        if (input.pressed(Key::Z)) {
+            if (stance == Stance::Prone) {
+                if (fitsAt(world, Stance::Stand)) { stance = Stance::Stand; blockedStand = false; }
+                else blockedStand = true;
+            } else stance = Stance::Prone;
+        }
+        if (input.pressed(Key::C)) {
+            if (stance == Stance::Crouch) {
+                if (fitsAt(world, Stance::Stand)) { stance = Stance::Stand; blockedStand = false; }
+                else blockedStand = true;
+            } else if (stance == Stance::Stand) stance = Stance::Crouch;
+            else stance = Stance::Crouch;   // from prone: rise to crouch
+        }
     }
-    sprinting = allowInput && input.down(Key::Shift) && !ads && stance == Stance::Stand && vel.y <= 0.01f;
+    // No headroom: stay crouched instead of clipping into the ceiling.
+    if (stance == Stance::Stand && !fitsAt(world, Stance::Stand)) {
+        stance = Stance::Crouch; blockedStand = true;
+    }
+    if (stance != Stance::Stand && fitsAt(world, Stance::Stand)) blockedStand = false;
+    sprinting = allowInput && input.down(Key::Shift) && !ads && stance == Stance::Stand && onGround;
 
     // Movement
     float speed = stance == Stance::Prone ? 1.5f : (stance == Stance::Crouch ? 3.0f : (sprinting ? 7.2f : 4.8f));
@@ -185,20 +217,58 @@ void Player::update(float dt, float now, Input& input, World& world,
         if (input.down(Key::A)) wish -= right;
     }
     if (glm::length(wish) > 0.001f) wish = glm::normalize(wish) * speed;
-    vel.x = lerpf(vel.x, wish.x, std::min(1.0f, dt * (onGround ? 12.0f : 3.0f)));
-    vel.z = lerpf(vel.z, wish.z, std::min(1.0f, dt * (onGround ? 12.0f : 3.0f)));
-    if (allowInput && input.pressed(Key::Space) && onGround && stance != Stance::Prone) {
-        vel.y = 5.4f; onGround = false;
+    float accel = onGround ? 12.0f : 3.0f;
+    vel.x = lerpf(vel.x, wish.x, std::min(1.0f, dt * accel));
+    vel.z = lerpf(vel.z, wish.z, std::min(1.0f, dt * accel));
+
+    // Jump: one impulse per press, only from the ground (the old onGround test compared the
+    // already-updated position with itself, so holding Space let the player keep jumping in
+    // mid-air and "fly").
+    jumpBuffer = std::max(0.0f, jumpBuffer - dt);
+    if (allowInput && input.pressed(Key::Space)) jumpBuffer = 0.12f;      // small coyote/buffer window
+    if (jumpBuffer > 0.0f && onGround && stance != Stance::Prone && vel.y <= 0.01f) {
+        vel.y = 5.4f;
+        onGround = false;
+        jumpBuffer = 0.0f;
+        jumpCount++;
     }
     vel.y -= 15.0f * dt;
-    Vec3 next = pos + vel * dt;
+    if (vel.y < -55.0f) vel.y = -55.0f;   // terminal velocity
+
+    // Integrate with capsule collision. The capsule has the same radius in every stance.
+    const float capR = 0.34f;
+    const float capH = stanceHeight();
+    Vec3 feet = pos;
+    Vec3 nextFeet = feet + vel * dt;
     Vec3 resolved;
-    world.moveCapsule(Vec3(pos.x, pos.y - eyeHeight(), pos.z),
-                      Vec3(next.x, next.y - eyeHeight(), next.z), 0.34f, stance == Stance::Prone ? 0.6f : (stance == Stance::Crouch ? 1.2f : 1.8f), resolved);
-    pos = resolved + Vec3(0, eyeHeight(), 0);
-    onGround = std::abs(vel.y) < 0.01f || resolved.y <= pos.y - eyeHeight() + 0.02f;
-    if (onGround && vel.y < 0) vel.y = 0;
-    if (pos.y < -30) { pos = world.spawnPos(id); vel = Vec3(0); }
+    world.moveCapsule(feet, nextFeet, capR, capH, resolved);
+
+    // Ground detection: a floor exists directly under the capsule and we are not moving up.
+    // resolved >= nextFeet.y means the capsule was pushed up out of a floor: that IS the
+    // ground contact, which is how the ceiling/floor push-out is interpreted.
+    bool pushedUp = (nextFeet.y <= feet.y + 1e-5f) && (resolved.y > nextFeet.y + 1e-5f);
+    float floorProbe = resolved.y - (pushedUp ? 0.0f : 0.12f);
+    bool floorExists = world.floorBelow(Vec3(resolved.x, floorProbe, resolved.z), capR, 0.25f, lastFloorY);
+    bool wasOnGround = onGround;
+    onGround = floorExists && vel.y <= 0.01f && (resolved.y - lastFloorY) < 0.06f;
+    if (floorExists && vel.y <= 0.0f && resolved.y < lastFloorY) {
+        resolved.y = lastFloorY;                    // snap onto the floor, no sinking
+    }
+    if (floorExists && onGround) {
+        if (!wasOnGround && vel.y < -3.0f) landDip = std::min(0.10f, -vel.y * 0.006f);
+        if (vel.y < 0) vel.y = 0.0f;
+    }
+    // Ceiling: upward motion that ended lower than intended hit something overhead.
+    if (vel.y > 0.0f && nextFeet.y > feet.y + 1e-4f && resolved.y < nextFeet.y - 1e-4f) {
+        vel.y = 0.0f;
+    }
+    if (onGround && glm::length(vel) > 0.01f) { /* sliding is fine */ }
+    pos = resolved;
+    if (pos.y < -30) { pos = world.spawnPos(id) - Vec3(0, 0, 0); vel = Vec3(0); onGround = false; }
+
+    // Smooth the camera eye height towards the stance target.
+    eyeBlend = lerpf(eyeBlend, eyeHeight(), std::min(1.0f, dt * 12.0f));
+    landDip = lerpf(landDip, 0.0f, std::min(1.0f, dt * 10.0f));
 
     // Actions
     if (allowInput) {

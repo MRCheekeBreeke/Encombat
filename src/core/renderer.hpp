@@ -21,6 +21,13 @@ public:
     void resize(int w, int h);
     void beginFrame(const Color& clear);
     void endFrame();
+    // Render passes: 0 = world (depth-tested together with the depth buffer), 1 = view model
+    // (drawn over the world with a fresh depth buffer, so the weapon can never be hidden by
+    // particles, decals or a wall the camera is pressed against).
+    void beginPass(int id);
+    void flushPass(int id);
+    // Sky panorama (2:1 equirectangular) drawn as the background of the 3D pass.
+    void setSky(unsigned texId) { skyTex_ = texId; }
 
     // 3D
     void setCamera(const Camera& cam);
@@ -57,7 +64,7 @@ private:
     int w_ = 1280, h_ = 720;
     Camera cam_;
     RenderStats stats_;
-    unsigned prog3D_ = 0, prog2D_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
+    unsigned prog3D_ = 0, prog2D_ = 0, progSky_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
     unsigned uvbuf_ = 0, nbuf_ = 0;
     bool nightVision_ = false;
     float damageFlash_ = 0, vignette_ = 0;
@@ -65,6 +72,12 @@ private:
     bool software_ = false;
     Color fogColor_{0.55f, 0.62f, 0.70f};
     float fogStart_ = 25.0f, fogEnd_ = 140.0f;
+    unsigned skyTex_ = 0;
+    unsigned makeProgram(const char* vs, const char* fs, bool& linked);
+    int pass_ = 0;
+    bool decalSky_ = false;
+    void cpuSky(const Color& clear);
+    void cpuBlitSky(const uint8_t* sky, int sw, int sh);
     float lightScale_ = 1.0f;
     std::vector<uint8_t> fb_;
     struct SoftSurface { int w = 0, h = 0; bool alphaMask = false; std::vector<uint8_t> px; };
@@ -88,6 +101,7 @@ private:
         bool mask = false;
         bool hasAlpha = false;
         bool opaque = false;
+        int pass = 0;
         Color tint;
     };
     // 3D triangles are queued during a frame and rasterised band-parallel in endFrame().

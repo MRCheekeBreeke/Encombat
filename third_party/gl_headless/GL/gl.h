@@ -86,6 +86,7 @@ void glBindTexture(GLenum, GLuint); void glTexParameteri(GLenum,GLenum,GLint);
 void glPixelStorei(GLenum,GLint);
 void glTexImage2D(GLenum,GLint,GLint,int,int,GLint,GLenum,GLenum,const void*);
 void glGenerateMipmap(GLenum); void glReadPixels(int,int,int,int,GLenum,GLenum,void*);
+void glDepthMask(GLboolean); void glDepthRange(double,double); void glClearDepth(double);
 const GLubyte* glGetString(GLenum);
 }
 #endif

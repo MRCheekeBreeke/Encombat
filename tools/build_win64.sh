@@ -28,8 +28,14 @@ done
 for f in main.cpp app_main.cpp server_main.cpp; do
   "$ZIG" c++ -target $TARGET $CXXFLAGS -c "$ROOT/src/$f" -o "$OUT/${f%.cpp}.o"
 done
+echo "== Windows resources (icon + version info) =="
+if [ -f "$ROOT/data/art/encombat.ico" ]; then
+  ( cd "$ROOT/tools" && "$ZIG" rc encombat.rc "$OUT/encombat.res" ) || echo "warning: zig rc failed; building without icon resource"
+fi
+RES_OBJ=""
+[ -f "$OUT/encombat.res" ] && RES_OBJ="$OUT/encombat.res"
 echo "== Link =="
-"$ZIG" c++ -target $TARGET -O2 -mwindows -Wl,--subsystem,windows $(ls "$OUT"/*.o | grep -v server_main) \
+"$ZIG" c++ -target $TARGET -O2 -mwindows -Wl,--subsystem,windows $(ls "$OUT"/*.o | grep -v server_main) $RES_OBJ \
   -o "$OUT/encombat.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32
 "$ZIG" c++ -target $TARGET -O2 $(ls "$OUT"/*.o | grep -v app_main) \
   -o "$OUT/encombat_server.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32
