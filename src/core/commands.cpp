@@ -339,10 +339,13 @@ void Game::registerCommands() {
             return "spawned " + std::to_string(n) + " dynamic 6DOF crate(s)";
         } else if (a[0] == "weapon" && a.size() > 1) {
             if (!weaponLib_.get(a[1])) return "unknown weapon";
+            // Same path as a weapon dropped in play: a real dynamic body, so it falls to the
+            // floor instead of hanging in mid-air where the player was looking.
             GroundWeapon gw; gw.weapon = weaponLib_.create(a[1]);
-            gw.weapon.pos = p; gw.weapon.onGround = true;
+            gw.weapon.pos = p; gw.weapon.onGround = false;
             groundWeapons_.push_back(gw);
-            return "spawned " + a[1];
+            spawnGroundWeaponBody(groundWeapons_.back(), true);
+            return "spawned " + a[1] + " (dynamic body)";
         } else if (a[0] == "smoke") { particles_.spawn(ParticleKind::Smoke, p); return "smoke"; }
         else if (a[0] == "fire") { particles_.spawn(ParticleKind::Fire, p); return "fire"; }
         else if (a[0] == "explosion") { particles_.spawnExplosion(p, 3.0f); return "explosion"; }
@@ -389,9 +392,9 @@ void Game::registerCommands() {
     C("ent_clear", "ent_clear [bodies|projectiles|all] — очистить динамические сущности", [&](auto& a) {
         std::string w = a.empty() ? "all" : lower(a[0]);
         if ((w == "all" || w == "bodies") && g_physics) {
-            // Remove dynamic bodies only: PhysicsWorld does not expose a per-body erase, so
-            // clear() is used (statics are re-added on the next map load).
-            g_physics->clear();
+            // Dynamic bodies only: statics + the static broadphase grid must survive so the
+            // player keeps standing on the map after the command.
+            g_physics->clearDynamic();
         }
         if ((w == "all" || w == "projectiles") && g_ballistics) g_ballistics->clear();
         return "cleared " + w;

@@ -203,6 +203,41 @@ int main(int argc, char** argv) {
               "the other slot is now in hand");
     }
 
+    // 4d. ent_clear must not wipe the map: statics and the broadphase grid survive, so the
+    //     player still stands on the floor after clearing dynamic bodies.
+    {
+        auto& g3 = game;
+        g3.startMap("proving_ground");
+        g3.tick(1.0f/60.0f);
+        if (enc::g_physics) {
+            size_t staticsBefore = enc::g_physics->staticCount();
+            int bodiesBefore = int(enc::g_physics->bodyCount());
+            // spawn a dropped weapon so there is something dynamic to remove
+            g3.player().giveWeapon(wl.create("AK-M82"), 0);
+            g3.player().giveWeapon(wl.create("M4-V3"), 1);
+            g3.dropAndSwitchWeapon();
+            g3.tick(1.0f/60.0f);
+            int bodiesWithDrop = int(enc::g_physics->bodyCount());
+            check(bodiesWithDrop > bodiesBefore, "drop added a dynamic body before ent_clear");
+            enc::g_physics->clearDynamic();
+            check(enc::g_physics->bodyCount() == 0, "clearDynamic removes gameplay bodies");
+            check(enc::g_physics->staticCount() == staticsBefore && staticsBefore > 0,
+                  "clearDynamic keeps the map statics (ent_clear must not erase the level)");
+            // the floor still collides: a box dropped from 1 m lands on it
+            enc::RigidBody probe;
+            probe.halfExtents = enc::Vec3(0.25f);
+            probe.pos = g3.player().pos + enc::Vec3(0, 1.2f, 0);
+            probe.setMass(5.0f);
+            enc::g_physics->addBody(probe);
+            for (int i = 0; i < 90; ++i) enc::g_physics->step(1.0f/60.0f);
+            float probeY = 1e9f;
+            for (const auto& b : enc::g_physics->bodies()) if (b.halfExtents.x < 0.3f) probeY = b.pos.y;
+            // started 1.2 m above the player's feet; a live floor stops it near ground level
+            check(probeY < g3.player().pos.y + 0.8f && probeY > g3.player().pos.y - 1.5f,
+                  "map floor still collides after clearDynamic");
+        }
+    }
+
     // 5. 6DOF physics: falling box tilts and settles on ground
     enc::PhysicsWorld pw;
     pw.setGravity(enc::Vec3(0,-9.81f,0));

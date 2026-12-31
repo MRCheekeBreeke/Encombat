@@ -79,6 +79,13 @@ void PhysicsWorld::clear() {
     terrain_ = nullptr;
 }
 
+// Removes only the bodies that gameplay spawned (props, dropped weapons, debris) and keeps
+// the map's static geometry and its broadphase grid intact — `clear()` is for map unload.
+void PhysicsWorld::clearDynamic() {
+    bodies_.clear();
+    respawnCount_ = 0;
+}
+
 // ------------------------------------------------------------------ static broadphase
 // Uniform grid: maps a world AABB to a contiguous range of cells and stores overlapping
 // static box indices in each cell. Traces and body contacts only visit the cells a query

@@ -126,7 +126,8 @@ public:
     void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "", int material = 0);
     RigidBody& addBody(const RigidBody& b);
     void removeBodyById(uint32_t ownerId, int ownerKind);
-    void clear();
+    void clear();                 // everything, including map statics (map unload only)
+    void clearDynamic();          // gameplay entities only: keeps map statics + broadphase
     void step(float dt);
     void applyImpulseAt(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint) { applyImpulse(b, impulse, worldPoint); }
     bool raycastStatic(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal) const;
