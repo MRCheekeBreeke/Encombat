@@ -65,19 +65,31 @@ struct Player {
     // while it is stowed, so the toggle is visible and gameplay-meaningful).
     // Key "3": switch the trigger to the underbarrel module fitted on the active weapon
     // (shotgun / grenade launcher / flamethrower). Toggles between the host weapon and
-    // the module; the module recharges its shells automatically.
+    // the module. Each module has its own magazine drawn from its own reserve ammo
+    // (12ga / 40mm / flamer fuel) and is reloaded by hand with R, exactly like a gun.
     bool underbarrelActive = false;
     const AttachmentDef* underbarrelModule(const WeaponLibrary& lib) const;
     bool toggleUnderbarrel(const WeaponLibrary& lib);   // key 3, returns true if toggled
     int wModuleAmmo = 0, moduleCap = 0;
-    float moduleRegen = 0, moduleCooldown = 0;
+    float moduleReloadTimer = 0, moduleCooldown = 0;
+    bool moduleReloading = false, moduleReloadStart = false, moduleReloadEnd = false;
+    bool moduleReloadBolt = false;
+    bool moduleInit = false;        // first frame a module is seen: load the magazine from the pool
     void fireModule(const WeaponLibrary& lib, Ballistics& ball, class ParticleSystem* fx, class AudioEngine& audio);
+    // Module magazine helpers (see update()/fireModule()).
+    const char* moduleAmmoName(const AttachmentDef* m) const;   // 12ga | 40mm | flamer
+    int moduleMagSize(const AttachmentDef* m) const;            // 4 | 2 | 96 (flamer: pressure units)
+    bool reloadModule(const WeaponLibrary& lib, class AudioEngine& audio);
+    void syncModuleAmmo(const WeaponLibrary& lib);              // after equip / weapon switch
     // Sounds the player owns (steps, landing, breath): emitted from update() so they follow
     // the current surface/material under the feet.
     std::string surfaceSound = "concrete";      // concrete | metal | wood | gravel | grass | snow
     // Called whenever a footstep is emitted: game.cpp hooks this to make noise the AI/world
     // reacts to and to keep the surface in sync with the floor material.
     std::function<void(const std::string&, float)> onFootstep;
+    // Key 1/2: the game hooks this so the weapon in hand is dropped on the ground as a
+    // physics body before the switch, instead of vanishing from the slot.
+    std::function<void()> onSwitchRequest;
     int stepVariant = 0;
     float stepAccum = 0.0f;
     float breathTimer = 0.0f;

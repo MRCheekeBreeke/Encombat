@@ -1,0 +1,45 @@
+ENCOMBAT // 2082 - SOUND CREDITS
+================================
+
+Every sound in data/snd/*.ews (and inside assets.epk) is cut from real CC0 / public-domain
+field recordings and foley, not from oscillators. tools/sound_src.py documents the exact
+source file for every take and rebuilds the whole catalogue from the original recordings.
+
+Sources (all CC0 1.0 Universal / public domain):
+
+  * The Free Firearm Sound Library
+      Ben Jaszczak, Brian Nelson, Kevin Heras, Matthew Nanney (Still North Media)
+      CC0 1.0.  96 kHz / 24-bit stereo field takes: near (shooter) and mid-distance
+      (downrange) for rifles, pistols, shotguns, machine guns and suppressed weapons.
+      Mirror: github.com/petroulacl/fps-asset-kit (sfx/firearm_sfx/Prepared SFX Library)
+      Used for: all gun reports (rifle_556, rifle_545, rifle_762, rifle_58, pdw, lmg,
+      shotgun, sniper_762, sniper_50, pistol_9, pistol_45, pistol_57, pistol_magnum),
+      suppressed shots, explosions and rocket launches, mechanisms.
+
+  * Kenney "Impact Sounds" (1.0) - CC0, kenney.nl
+      Used for: bullet impacts by surface (concrete, metal, wood, glass, dirt), footsteps,
+      casings, body hits.
+
+  * Kenney "RPG Audio" (1.0) - CC0, kenney.nl
+      Used for: knife, cloth, leather, small handle foley.
+
+  * Fantozzi's Footsteps (Grass / Sand / Stone) - CC0, OpenGameArt
+      Used for: player footsteps per surface.
+
+  * "bb - Smol Mechanisms (May 2021)" - CC0 foley (clicks, ratchets, springs)
+      Used for: magazine out/in, bolt rack, pump, shell insert, dry fire, weapon switch,
+      pin pull.
+
+  * "100 CC0 SFX" packs (100-CC0-SFX, 100-CC0-wood-metal-SFX, 80-CC0-creature-SFX,
+      30-cc0-sfx-loops, 40-cc0-water-splash-slime-sfx, 25-CC0-bang-sfx, sci-fi-sounds)
+      CC0.  Mirror: github.com/lavenderdotpet/CC0-Public-Domain-Sounds
+      Used for: metal/stone/wood impacts, glass, ambience loops (wind, city, forest, rain),
+      creature grunts, grenade bounce, low explosions, thrusters.
+
+  * Warfork CC0 sound pack (warfork-cc0 in the same repository)
+      Used for: item pickups, shell pickup, world foley, player fall/jump/gasp/death.
+
+All sounds were resampled to 44.1 kHz mono 16-bit, trimmed and level-matched by
+tools/sound_src.py; no oscillator synthesis is used for any shipped sound. The legacy
+DSP generator in tools/make_assets.py remains only as a fallback for names the recording
+catalogue does not cover and is not used for any sound in this build.

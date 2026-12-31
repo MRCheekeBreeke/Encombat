@@ -40,6 +40,9 @@ struct AttachmentDef {
 
 struct WeaponDef {
     std::string name;
+    // Per-weapon attachment anchors in weapon space (author-time mount points emitted by
+    // tools/gunmodels.py). Empty until parsed; hasMount() reports whether a slot was authored.
+    std::map<std::string, Vec3> mounts;
     WeaponClass cls = WeaponClass::AssaultRifle;
     std::string model, texture, sound, ammoName;
     AmmoType ammo;
@@ -54,6 +57,11 @@ struct WeaponDef {
     std::string fireMode;
     std::string templateName;
     std::vector<std::string> allowedMuzzle, allowedOptic, allowedMag, allowedGrip, allowedUnderbarrel;
+    bool hasMount(const std::string& key, Vec3& out) const {
+        auto it = mounts.find(key);
+        if (it == mounts.end()) return false;
+        out = it->second; return true;
+    }
 };
 
 // Distinct physical weapon object: identity = (defName + exact sorted attachment set).

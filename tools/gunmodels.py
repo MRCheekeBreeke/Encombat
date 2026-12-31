@@ -1,0 +1,826 @@
+"""Parametric firearm / attachment modeller for Encombat.
+
+Every one of the 76 catalogue weapons gets its own mesh (no shared class placeholder) and
+its own attachment anchors, so a module sits where was authored for that gun rather than
+at a heuristic guess from the bounding box. Attachment models (suppressors, optics, mags,
+grips, underbarrel modules) are modelled here as well and are real 3-D parts: optical
+sights are genuine 3-D tubes/frames with lenses, not slabs.
+
+Weapon space: +X right, +Y up, -Z forward (the barrel points down -Z), origin at the
+receiver centre. All sizes are metres.
+"""
+import math, random, hashlib
+import meshgen as mg
+
+STEEL = (0.74, 0.78, 0.82)
+DARK = (0.24, 0.25, 0.28)
+POLY = (0.40, 0.42, 0.45)
+WOOD = (0.78, 0.55, 0.34)
+TAN = (0.70, 0.60, 0.44)
+OD = (0.38, 0.44, 0.32)
+BLUED = (0.30, 0.34, 0.42)
+CHROME = (0.88, 0.90, 0.92)
+
+PALETTES = {
+    'black':  dict(metal=DARK, furn=POLY, accent=STEEL),
+    'blued':  dict(metal=BLUED, furn=POLY, accent=STEEL),
+    'steel':  dict(metal=STEEL, furn=POLY, accent=DARK),
+    'tan':    dict(metal=DARK, furn=TAN, accent=STEEL),
+    'od':     dict(metal=DARK, furn=OD, accent=STEEL),
+    'wood':   dict(metal=BLUED, furn=WOOD, accent=STEEL),
+    'chrome': dict(metal=CHROME, furn=POLY, accent=DARK),
+}
+
+
+def _seed(name):
+    h = hashlib.md5(name.encode('utf-8')).digest()
+    return int.from_bytes(h[:4], 'little')
+
+
+class Gun:
+    """Triangle accumulator with a running bounding box."""
+    def __init__(self):
+        self.body = []     # 'tex/metal.etx' bank (metal + polymer via vertex colour)
+        self.small = []    # 'tex/metal_etx' hardware bank
+        self.zmin = 1e9
+        self.zmax = -1e9
+        self.ymin = 1e9
+        self.ymax = -1e9
+
+    def _track(self, tris):
+        for p, n, uv, c in tris:
+            self.zmin = min(self.zmin, p[2]); self.zmax = max(self.zmax, p[2])
+            self.ymin = min(self.ymin, p[1]); self.ymax = max(self.ymax, p[1])
+
+    def box(self, c, s, col, bevel=0.004, bank=None, taper=0.0):
+        t = mg.bevel_box(c, s, bevel, col, 2.2, taper)
+        self._track(t)
+        (self.body if bank is None else bank).extend(t)
+
+    def prof(self, pts_zy, x0, x1, col, bevel=0.0, bank=None):
+        """Extrude an outline given in the (z, y) plane from x0 to x1."""
+        # extrude_2d works in XY extruded along Z: remap (z,y) -> (x=z, y=y), extrude along z = x
+        t = mg.extrude_2d([(p[0], p[1]) for p in pts_zy], x0, x1, col)
+        # remap axes: (px, py, pz) -> (pz, py, px): swap X and Z
+        out = []
+        for p, n, uv, c in t:
+            out.append(((p[2], p[1], p[0]), (n[2], n[1], n[0]), uv, c))
+        self._track(out)
+        (self.body if bank is None else bank).extend(out)
+
+    def lathe(self, profile, cx, cy, col, segs=14, bank=None, caps=True):
+        t = mg.lathe(profile, 'z', (cx, cy, 0.0), segs, col, 2.2, caps, caps)
+        self._track(t)
+        (self.body if bank is None else bank).extend(t)
+
+    def rod(self, z0, z1, r0, r1, cy, cx=0.0, col=DARK, segs=12, bank=None):
+        t = mg.cyl((cx, cy, z0), (cx, cy, z1), r0, r1, segs, col, 2.2)
+        self._track(t)
+        (self.body if bank is None else bank).extend(t)
+
+    def emd(self):
+        return mg and None
+
+
+def _san(v):
+    return v
+
+
+# ---------------------------------------------------------------- part builders
+def _barrel(g, pal, z0, length, r, muzzle='brake', cx=0.0, cy=0.012):
+    """Barrel from z0 (breech side, nearer 0) forward (-Z) with a muzzle device."""
+    zb = z0 - length
+    g.rod(z0, zb, r * 1.25, r, cy, cx, pal['metal'], 14)
+    if muzzle == 'brake':
+        g.rod(zb + 0.02, zb - 0.055, r * 1.9, r * 1.9, cy, cx, pal['accent'], 12)
+        for k in range(3):
+            g.box((cx, cy, zb - 0.012 - k * 0.016), (r * 3.6, r * 0.9, 0.008), pal['metal'], 0.002, g.small)
+    elif muzzle == 'suppressor':
+        g.rod(zb + 0.03, zb - 0.16, r * 2.6, r * 2.5, cy, cx, pal['metal'], 16)
+        g.rod(zb - 0.16, zb - 0.175, r * 2.2, r * 2.0, cy, cx, pal['accent'], 16)
+    elif muzzle == 'flash':
+        g.rod(zb + 0.015, zb - 0.05, r * 1.6, r * 2.2, cy, cx, pal['metal'], 12)
+        for k in range(4):
+            a = k / 4.0 * math.pi * 2
+            g.box((cx + math.cos(a) * r * 1.6, cy + math.sin(a) * r * 1.6, zb - 0.055),
+                  (r * 0.9, r * 0.9, 0.022), pal['metal'], 0.002, g.small)
+    elif muzzle == 'none':
+        g.rod(zb + 0.002, zb - 0.012, r * 1.3, r * 1.3, cy, cx, pal['metal'], 12)
+    else:  # 'port' compensator
+        g.rod(zb + 0.015, zb - 0.05, r * 1.8, r * 1.8, cy, cx, pal['metal'], 12)
+        for k in range(2):
+            g.box((cx, cy + r * 0.9, zb - 0.02 - k * 0.018), (r * 2.4, 0.006, 0.010), pal['accent'], 0.001, g.small)
+    tip = {'brake': zb - 0.055, 'suppressor': zb - 0.175, 'flash': zb - 0.066,
+           'none': zb - 0.012, 'port': zb - 0.05}.get(muzzle, zb)
+    return zb, tip
+
+
+def _handguard(g, pal, z0, length, r, style, cy=0.012):
+    zh = z0 - length
+    hw = r * 2.6
+    if style == 'wood':
+        pts = [(-z0, cy - hw * 0.75), (zh, cy - hw * 0.62), (zh, cy + hw * 0.68), (-z0, cy + hw * 0.82)]
+        g.prof(pts, -hw, hw, pal['furn'])
+        for k in range(3):
+            g.box((0, cy - hw * 0.78, z0 - 0.05 - k * 0.07), (hw * 1.5, 0.006, 0.01), pal['metal'], 0.001, g.small)
+    elif style == 'quad':
+        g.box((0, cy, (z0 + zh) * 0.5), (hw * 2.1, hw * 2.1, length), pal['metal'], hw * 0.35)
+        for k in range(int(max(1, length / 0.045))):
+            zz = z0 - 0.03 - k * 0.045
+            if zz < zh + 0.02:
+                break
+            g.box((0, cy + hw * 1.06, zz), (hw * 1.5, 0.007, 0.018), pal['accent'], 0.001, g.small)
+            g.box((0, cy - hw * 1.06, zz), (hw * 1.5, 0.007, 0.018), pal['accent'], 0.001, g.small)
+    elif style == 'mlok':
+        pts = [(-z0, cy - hw * 0.95), (zh, cy - hw * 0.85), (zh, cy + hw * 0.95), (-z0, cy + hw * 1.0)]
+        g.prof(pts, -hw * 0.92, hw * 0.92, pal['furn'])
+        for k in range(int(max(1, length / 0.06))):
+            zz = z0 - 0.04 - k * 0.06
+            if zz < zh + 0.02:
+                break
+            for sx in (-1, 1):
+                g.box((sx * hw * 0.94, cy - hw * 0.15, zz), (0.005, hw * 0.55, 0.028), pal['accent'], 0.001, g.small)
+            g.box((0, cy + hw * 1.01, zz), (hw * 1.1, 0.006, 0.02), pal['accent'], 0.001, g.small)
+    elif style == 'short':
+        g.box((0, cy - 0.002, (z0 + zh) * 0.5), (hw * 2.0, hw * 1.8, length), pal['furn'], hw * 0.4)
+    else:  # 'tube' - shotgun style
+        g.rod(z0, zh, r * 2.0, r * 2.0, cy - r * 2.4, 0, pal['furn'], 12)
+        return zh, cy - r * 4.4
+    return zh, cy - hw * 1.02
+
+
+def _stock(g, pal, z0, style, cy=0.006, r=0.012, comb_top=0.020):
+    """Stock behind the receiver. `comb_top` is the highest point the stock may reach: it
+    must stay below the rail/optic line or the shooter sees timber instead of sights."""
+    if style == 'none':
+        return z0
+    lo = cy - 0.058
+    hi = min(comb_top, cy + 0.030)
+
+    def clamp(pts):
+        return [(z, max(lo, min(hi, y))) for z, y in pts]
+
+    def butt(zc, w=0.046):
+        g.box((0, (lo + hi) * 0.5 - 0.004, zc), (w, (hi - lo) + 0.004, 0.020), pal['metal'], 0.006)
+
+    if style == 'skeleton':
+        z1 = z0 + 0.05
+        g.box((0, cy + 0.010, z1), (r * 2.4, 0.016, 0.05), pal['furn'], 0.004)
+        g.box((0, cy - 0.030, z1 + 0.14), (r * 2.0, 0.012, 0.26), pal['furn'], 0.004)
+        g.box((0, cy + 0.008, z1 + 0.27), (r * 2.2, 0.018, 0.14), pal['furn'], 0.004)
+        butt(z1 + 0.30, r * 3.4)
+        return z1 + 0.30
+    if style == 'collapsible':
+        z1 = z0 + 0.03
+        g.rod(z1, z1 + 0.16, r * 1.3, r * 1.3, cy + 0.004, 0, pal['metal'], 10)
+        g.box((0, (lo + hi) * 0.5, z1 + 0.22), (r * 3.0, (hi - lo) * 0.92, 0.16), pal['furn'], 0.008)
+        butt(z1 + 0.305, r * 3.2)
+        g.box((0, hi - 0.006, z1 + 0.20), (r * 2.0, 0.014, 0.13), pal['furn'], 0.004)
+        return z1 + 0.31
+    if style == 'wood':
+        g.prof(clamp([(z0, cy - 0.038), (z0 + 0.30, cy - 0.062), (z0 + 0.32, cy - 0.058),
+                      (z0 + 0.34, cy + 0.050), (z0 + 0.06, cy + 0.040), (z0, cy + 0.026)]),
+               -0.021, 0.021, pal['furn'])
+        butt(z0 + 0.345, 0.048)
+        return z0 + 0.35
+    if style == 'solid':
+        g.prof(clamp([(z0, cy - 0.034), (z0 + 0.24, cy - 0.040), (z0 + 0.26, cy - 0.040),
+                      (z0 + 0.26, cy + 0.040), (z0 + 0.05, cy + 0.046), (z0, cy + 0.030)]),
+               -0.019, 0.019, pal['furn'])
+        butt(z0 + 0.268, 0.044)
+        g.box((0, hi - 0.004, z0 + 0.10), (0.030, 0.014, 0.10), pal['furn'], 0.004)
+        return z0 + 0.28
+    if style == 'sniper':
+        g.prof(clamp([(z0, cy - 0.030), (z0 + 0.26, cy - 0.046), (z0 + 0.30, cy - 0.044),
+                      (z0 + 0.31, cy + 0.034), (z0 + 0.10, cy + 0.052), (z0, cy + 0.022)]),
+               -0.020, 0.020, pal['furn'])
+        g.box((0, hi - 0.008, z0 + 0.12), (0.032, 0.022, 0.14), pal['metal'], 0.006)  # cheek pad
+        butt(z0 + 0.318, 0.046)
+        return z0 + 0.33
+    if style == 'lmg':
+        g.prof(clamp([(z0, cy - 0.044), (z0 + 0.30, cy - 0.060), (z0 + 0.34, cy - 0.058),
+                      (z0 + 0.35, cy + 0.046), (z0 + 0.10, cy + 0.056), (z0, cy + 0.034)]),
+               -0.024, 0.024, pal['furn'])
+        g.box((0, hi - 0.008, z0 + 0.14), (0.036, 0.022, 0.13), pal['metal'], 0.006)
+        butt(z0 + 0.355, 0.052)
+        return z0 + 0.37
+    return z0
+
+
+def _magazine(g, pal, z0, style, cy=-0.005, drop=0.10):
+    if style == 'none':
+        return
+    if style == 'curved':
+        # two segments angled forward for a banana magazine
+        pts = [(z0, cy), (z0 - 0.030, cy), (z0 - 0.048, cy - drop * 0.55), (z0 - 0.075, cy - drop * 0.55),
+               (z0 - 0.056, cy - drop), (z0 - 0.012, cy - drop), (z0 + 0.014, cy - drop * 0.55),
+               (z0 + 0.008, cy - drop * 0.55)]
+        g.prof(pts, -0.013, 0.013, pal['metal'])
+        g.box((0, cy - drop - 0.006, z0 - 0.034), (0.032, 0.012, 0.062), pal['furn'], 0.003)
+    elif style == 'drum':
+        g.rod(0.10, 0.10, 0.072, 0.072, cy - drop * 0.55, 0.0, pal['metal'], 18)
+        t = mg.cyl((-0.040, cy - drop * 0.55, z0 - 0.012), (0.040, cy - drop * 0.55, z0 - 0.012),
+                   0.075, 0.075, 18, pal['metal'], 2.2)
+        g._track(t); g.body.extend(t)
+        g.box((0, cy - 0.01, z0 - 0.01), (0.052, 0.05, 0.05), pal['metal'], 0.008)
+    elif style == 'straight':
+        g.box((0, cy - drop * 0.5, z0), (0.026, drop, 0.050), pal['metal'], 0.005)
+        g.box((0, cy - drop - 0.004, z0), (0.032, 0.012, 0.058), pal['furn'], 0.003)
+    elif style == 'short':
+        g.box((0, cy - drop * 0.30, z0), (0.026, drop * 0.6, 0.044), pal['metal'], 0.005)
+        g.box((0, cy - drop * 0.60 - 0.003, z0), (0.030, 0.010, 0.05), pal['furn'], 0.003)
+    elif style == 'side':
+        g.box((0.055, cy - drop * 0.30, z0 + 0.01), (0.05, drop * 0.75, 0.105), pal['metal'], 0.008)
+        g.box((0.058, cy - drop * 0.30, z0 + 0.01), (0.054, drop * 0.45, 0.07), pal['furn'], 0.006)
+    elif style == 'tube':
+        pass  # shotgun: tube magazine already part of the barrel group
+    elif style == 'box':
+        g.box((0, cy - drop * 0.35, z0), (0.060, drop * 0.72, 0.10), pal['metal'], 0.008)
+        g.box((0, cy - drop * 0.35, z0 + 0.055), (0.064, drop * 0.4, 0.02), pal['furn'], 0.004)
+
+
+def _grip(g, pal, z0, style, cy=-0.02):
+    if style == 'wood':
+        g.prof([(z0 + 0.02, cy), (z0 - 0.012, cy), (z0 - 0.030, cy - 0.105), (z0 + 0.008, cy - 0.110),
+                (z0 + 0.034, cy - 0.045)], -0.017, 0.017, pal['furn'])
+    elif style == 'straight':
+        g.box((0, cy - 0.055, z0 + 0.004), (0.032, 0.115, 0.046), pal['furn'], 0.005)
+    else:
+        g.prof([(z0 + 0.016, cy), (z0 - 0.012, cy), (z0 - 0.030, cy - 0.100), (z0 + 0.002, cy - 0.104),
+                (z0 + 0.030, cy - 0.040)], -0.016, 0.016, pal['furn'])
+    # trigger guard
+    g.box((0, cy - 0.048, z0 + 0.040), (0.010, 0.036, 0.052), pal['metal'], 0.002, g.small)
+    g.box((0, cy - 0.066, z0 + 0.014), (0.010, 0.010, 0.084), pal['metal'], 0.002, g.small)
+    g.box((0, cy - 0.040, z0 + 0.024), (0.007, 0.026, 0.008), pal['accent'], 0.001, g.small)   # trigger
+
+
+def _sights(g, pal, z_front, z_rear, top_y, style='irons', tall=0.014):
+    if style == 'none':
+        return
+    # front post in a protective ring
+    g.box((0, top_y + tall * 0.5, z_front), (0.010, tall, 0.010), pal['metal'], 0.002, g.small)
+    for sx in (-1, 1):
+        g.box((sx * 0.011, top_y + tall * 0.6, z_front), (0.005, tall * 1.15, 0.012), pal['metal'], 0.002, g.small)
+    # rear notch
+    g.box((0, top_y + tall * 0.35, z_rear), (0.030, tall * 0.6, 0.012), pal['metal'], 0.002, g.small)
+    for sx in (-1, 1):
+        g.box((sx * 0.010, top_y + tall * 0.75, z_rear), (0.008, tall * 0.9, 0.012), pal['metal'], 0.002, g.small)
+
+
+def _top_rail(g, pal, z0, z1, y, w=0.021):
+    g.box((0, y, (z0 + z1) * 0.5), (w, 0.007, abs(z1 - z0)), pal['metal'], 0.003)
+    n = int(abs(z1 - z0) / 0.022)
+    for k in range(n):
+        zz = min(z0, z1) + 0.011 + k * 0.022
+        g.box((0, y + 0.0055, zz), (w * 0.92, 0.0045, 0.010), pal['metal'], 0.001, g.small)
+
+
+# ---------------------------------------------------------------- per-weapon specs
+# Class defaults; a stable hash of the weapon name perturbs each knob so no two guns in a
+# class share a silhouette. Explicit overrides keep the iconic ones recognisable.
+SPECIAL = {
+    # name: partial spec override
+    'AK-M82':      dict(palette='wood', stock='wood', mag='curved', handguard='wood', muzzle='port', sight='irons'),
+    'M4-V3':       dict(palette='black', stock='collapsible', mag='straight', handguard='mlok', muzzle='flash', sight='irons'),
+    'SCAR-K':      dict(palette='tan', stock='collapsible', mag='straight', handguard='quad', muzzle='brake'),
+    'FN FL-82':    dict(palette='black', stock='collapsible', mag='straight', handguard='quad', muzzle='flash'),
+    'HK G36V':     dict(palette='black', stock='collapsible', mag='curved', handguard='quad', muzzle='flash'),
+    'AUG-A3':      dict(palette='od', bullpup=True, mag='straight', handguard='short'),
+    'Typ-95':      dict(palette='black', bullpup=True, mag='curved', handguard='mlok'),
+    'QBZ-83':      dict(palette='black', bullpup=True, mag='curved', handguard='mlok'),
+    'Galil-V':     dict(palette='blued', stock='solid', mag='curved', handguard='quad'),
+    'M870-B':      dict(palette='wood', stock='wood', mag='tube', handguard='tube', pump=True, no_mag=True),
+    'SPAS-17':     dict(palette='black', stock='skeleton', mag='tube', handguard='tube', pump=True, no_mag=True),
+    'Bnli M4':     dict(palette='black', stock='solid', mag='tube', handguard='tube', no_mag=True),
+    'AA-12V':      dict(palette='black', stock='solid', mag='drum', no_mag=False),
+    'Siga-12':     dict(palette='black', stock='collapsible', mag='box', handguard='short'),
+    'USAS-12X':    dict(palette='black', stock='solid', mag='drum'),
+    'KS-23M':      dict(palette='blued', stock='wood', mag='tube', handguard='tube', pump=True, bulky=True, no_mag=True),
+    'Msy 500':     dict(palette='black', stock='skeleton', mag='tube', handguard='tube', pump=True, no_mag=True),
+    'RPG-8V':      dict(launcher='rpg'),
+    'AT5-CS':      dict(launcher='tube'),
+    'M203-40':     dict(launcher='gl'),
+    'M136-V':      dict(launcher='tube'),
+    'Javelin-J2':  dict(launcher='clu'),
+    'CG-84V':      dict(launcher='rpg'),
+    'SPG-9M':      dict(launcher='tripod'),
+    'XM-25V':      dict(launcher='gl'),
+    'PDR-9':       dict(palette='black', bullpup=True, mag='straight', handguard='short'),
+    'MP7-V2':      dict(palette='black', stock='collapsible', mag='straight', handguard='short'),
+    'VMF-45':      dict(palette='black', stock='collapsible', mag='straight', handguard='short'),
+    'PDW-2082':    dict(palette='tan', stock='collapsible', mag='straight', handguard='mlok'),
+    'FJ P96':      dict(machine_pistol=True, mag='straight', stock='skeleton'),
+    'Skorpion-82': dict(machine_pistol=True, mag='straight', stock='skeleton'),
+    'Apex .50':    dict(palette='chrome', big_pistol=True, mag='straight'),
+    'Lynx .357':   dict(palette='blued', big_pistol=True, revolver=True),
+    'Falcon 1911': dict(palette='blued', mag='straight'),
+    'Brtt M82X':   dict(palette='tan', stock='sniper', mag='straight', heavy_barrel=True, bipod=True),
+    'Chy M200':    dict(palette='od', stock='sniper', mag='short', heavy_barrel=True),
+    'M24-V2':      dict(palette='od', stock='sniper', mag='short', heavy_barrel=True),
+    'AWM-V':       dict(palette='od', stock='sniper', mag='short', heavy_barrel=True),
+    'SVDM-82':     dict(palette='wood', stock='sniper', mag='curved', handguard='wood'),
+    'PSG-82':      dict(palette='black', stock='sniper', mag='short', heavy_barrel=True),
+    'L96-V1':      dict(palette='od', stock='sniper', mag='short', heavy_barrel=True),
+    'M110-SV':     dict(palette='black', stock='sniper', mag='straight', handguard='mlok'),
+    'M249-SV':     dict(palette='black', stock='lmg', mag='box', ammo_box=True, bipod=True),
+    'PKM-82':      dict(palette='wood', stock='lmg', mag='box', ammo_box=True, bipod=True),
+    'M60-V4':      dict(palette='black', stock='solid', mag='box', ammo_box=True, bipod=True),
+    'MG-42V':      dict(palette='black', stock='solid', mag='box', ammo_box=True, bipod=True),
+    'RPD-74':      dict(palette='wood', stock='wood', mag='drum', bipod=True),
+    'Ngev-7':      dict(palette='black', stock='lmg', mag='box', ammo_box=True, bipod=True),
+    'L86-V2':      dict(palette='od', bullpup=True, mag='straight', bipod=True),
+    'Ameli-9':     dict(palette='blued', stock='solid', mag='box', ammo_box=True, bipod=True),
+}
+
+
+def _spec(name, cls, row):
+    rnd = random.Random(_seed(name))
+    cal, rpm, mag = row[2], row[9], row[5]
+    sp = dict(palette=rnd.choice(['black', 'black', 'blued', 'steel', 'tan', 'od']),
+              stock=rnd.choice(['solid', 'collapsible', 'skeleton']),
+              mag=rnd.choice(['straight', 'curved', 'short']),
+              handguard=rnd.choice(['short', 'mlok', 'quad', 'mlok']),
+              muzzle=rnd.choice(['flash', 'brake', 'port']),
+              sight='irons', bullpup=False, no_mag=False, pump=False, bipod=False,
+              ammo_box=False, heavy_barrel=False, big_pistol=False, revolver=False,
+              machine_pistol=False, bulky=False, launcher=None)
+    if cls == 'pistol':
+        sp.update(stock='none', handguard='short', muzzle='none', sight='irons')
+        sp['mag'] = rnd.choice(['straight', 'short'])
+    elif cls == 'machine_pistol':
+        sp.update(machine_pistol=True, stock=rnd.choice(['skeleton', 'collapsible']),
+                  handguard='short', muzzle=rnd.choice(['none', 'port']))
+    elif cls == 'pdw':
+        sp.update(stock=rnd.choice(['collapsible', 'skeleton']), handguard=rnd.choice(['short', 'mlok']),
+                  muzzle=rnd.choice(['flash', 'brake']))
+    elif cls == 'assault_rifle':
+        sp.update(stock=rnd.choice(['collapsible', 'solid', 'collapsible']),
+                  handguard=rnd.choice(['mlok', 'quad', 'mlok']),
+                  muzzle=rnd.choice(['flash', 'brake', 'port']))
+    elif cls == 'shotgun':
+        sp.update(muzzle='none', no_mag=True, mag='tube')
+        if 'tube' not in sp['handguard'] and rnd.random() < 0.6:
+            sp['handguard'] = 'tube'
+    elif cls == 'sniper':
+        sp.update(stock=rnd.choice(['sniper', 'solid', 'sniper']), heavy_barrel=True,
+                  muzzle=rnd.choice(['brake', 'suppressor', 'brake']),
+                  handguard=rnd.choice(['shot_dummy', 'mlok', 'quad']))
+        if sp['handguard'] == 'shot_dummy':
+            sp['handguard'] = 'quad'
+        sp['mag'] = rnd.choice(['short', 'short', 'straight'])
+    elif cls == 'lmg':
+        sp.update(stock=rnd.choice(['lmg', 'solid']), bipod=True, mag='box', ammo_box=True,
+                  handguard=rnd.choice(['quad', 'mlok']), muzzle=rnd.choice(['flash', 'brake']))
+    elif cls == 'launcher':
+        sp.update(launcher=rnd.choice(['rpg', 'tube', 'gl']))
+    if name in SPECIAL:
+        sp.update(SPECIAL[name])
+    if mag <= 1 and cls != 'launcher':
+        sp['mag'] = 'short'
+    if cal >= 10.4 and cls in ('pistol', 'machine_pistol'):
+        sp['big_pistol'] = True
+    return sp
+
+
+def build_weapon(name, cls, row):
+    """Returns (emd_bytes, anchors dict)."""
+    sp = _spec(name, cls, row)
+    pal = PALETTES[sp['palette']]
+    g = Gun()
+    rnd = random.Random(_seed(name) ^ 0x5fc3)
+
+    # Overall size knobs from the row: heavier calibre -> chunkier, higher RPM -> shorter.
+    cal = float(row[2])
+    rpm = float(row[9])
+    heavy = min(1.0, cal / 12.0)
+    compact = max(0.0, min(1.0, (rpm - 500.0) / 500.0))
+    r = 0.0085 + heavy * 0.0045
+    rw = r * (1.55 + heavy * 0.35)          # receiver half-width
+    rh = r * (2.0 + heavy * 0.55)           # receiver half-height
+    bore = 0.010 + heavy * 0.003
+
+    if cls == 'launcher':
+        return build_launcher(name, sp, pal, cal, row)
+
+    if sp['launcher'] == 'gl' and cls == 'launcher':
+        pass
+
+    # ---------------- receiver length by class
+    if cls == 'pistol':
+        recv_len = 0.150 + heavy * 0.03 + rnd.uniform(-0.008, 0.008)
+    elif cls == 'machine_pistol':
+        recv_len = 0.20 + heavy * 0.03
+    elif cls == 'pdw':
+        recv_len = 0.26 + heavy * 0.02
+    elif cls == 'shotgun':
+        recv_len = 0.30 + heavy * 0.02
+    elif cls == 'sniper':
+        recv_len = 0.40 + heavy * 0.04
+    elif cls == 'lmg':
+        recv_len = 0.46 + heavy * 0.03
+    else:  # assault rifle
+        recv_len = 0.34 + heavy * 0.03 + rnd.uniform(-0.015, 0.015)
+
+    bullpup = sp['bullpup']
+    if bullpup:
+        recv_len += 0.10
+
+    recv_z0 = -recv_len * 0.42
+    recv_z1 = recv_z0 + recv_len
+
+    # ---------------- receiver body (extruded silhouette with a sloped top rear)
+    rear_slope = rnd.uniform(0.010, 0.022)
+    top_h = rh * (1.15 if cls in ('sniper', 'lmg') else 1.0)
+    outline = [
+        (recv_z1, -rh * 0.95),
+        (recv_z1 - rear_slope, -rh * 1.05),
+        (recv_z1 - 0.01, top_h * 0.55),
+        (recv_z1 - 0.05, top_h),
+        (recv_z0 + 0.03, top_h),
+        (recv_z0, top_h * 0.72),
+        (recv_z0 + 0.01, -rh * 0.85),
+    ]
+    g.prof(outline, -rw, rw, pal['metal'])
+    # lower receiver (slimmer, darker)
+    g.box((0, -rh * 1.02, (recv_z0 + recv_z1) * 0.5 + 0.01), (rw * 1.45, rh * 0.55, recv_len * 0.72), pal['furn'], 0.005)
+    # ejection port + charging handle detail
+    g.box((rw * 1.02, rh * 0.45, recv_z0 + recv_len * 0.28), (0.004, rh * 0.42, recv_len * 0.20), pal['accent'], 0.001, g.small)
+    g.box((0, rh * 0.20, recv_z1 - 0.035), (0.010, 0.008, 0.05), pal['metal'], 0.002, g.small)
+    g.box((-rw * 1.05, 0, recv_z0 + recv_len * 0.36), (0.008, 0.014, 0.05), pal['metal'], 0.003, g.small)  # bolt handle
+
+    # ---------------- barrel + handguard
+    if cls == 'pistol' or cls == 'machine_pistol':
+        barrel_len = 0.05 + heavy * 0.05 + rnd.uniform(-0.006, 0.01)
+        hg_len = 0.0
+    elif cls == 'pdw':
+        barrel_len = 0.15 + rnd.uniform(-0.02, 0.04)
+        hg_len = 0.11
+    elif cls == 'shotgun':
+        barrel_len = 0.48 + rnd.uniform(-0.05, 0.06)
+        hg_len = 0.20
+    elif cls == 'sniper':
+        barrel_len = 0.58 + rnd.uniform(-0.05, 0.08) + heavy * 0.04
+        hg_len = 0.22
+    elif cls == 'lmg':
+        barrel_len = 0.46 + rnd.uniform(-0.04, 0.06)
+        hg_len = 0.24
+    else:
+        barrel_len = 0.28 + rnd.uniform(-0.03, 0.06)
+        hg_len = 0.20 + rnd.uniform(-0.02, 0.03)
+
+    if bullpup:
+        # bullpup: trigger/grip forward of the magazine; barrel still exits the front
+        hg_len = 0.14
+    z_front = recv_z0
+    barrel_r = r * (1.35 if sp['heavy_barrel'] else 1.0)
+    zb, muzzle_tip = _barrel(g, pal, z_front + 0.01, barrel_len, barrel_r, sp['muzzle'], cy=bore)
+    hg_bottom = bore - rh * 0.95
+    if hg_len > 0.001:
+        _hg_end, hg_bottom = _handguard(g, pal, z_front + 0.005, hg_len, barrel_r, sp['handguard'], cy=bore)
+    if cls == 'shotgun' and sp['mag'] == 'tube':
+        # magazine tube under the barrel + pump fore-end
+        g.rod(z_front, zb + 0.06, barrel_r * 2.05, barrel_r * 2.05, bore - barrel_r * 2.5, 0, pal['metal'], 12)
+        if sp['pump']:
+            g.box((0, bore - barrel_r * 2.5, z_front - hg_len * 0.55), (barrel_r * 5.6, barrel_r * 4.4, 0.16),
+                  pal['furn'], barrel_r * 1.4)
+            for k in range(6):
+                g.box((0, bore - barrel_r * 2.5, z_front - hg_len * 0.55 - 0.06 + k * 0.024),
+                      (barrel_r * 5.9, barrel_r * 4.6, 0.008), pal['metal'], 0.001, g.small)
+        else:
+            g.box((0, bore - barrel_r * 2.4, z_front - 0.10), (barrel_r * 5.0, barrel_r * 4.0, 0.13), pal['furn'], 0.008)
+
+    # ---------------- top rail / sights / (integral scope for snipers)
+    top_y = top_h
+    rail_z1 = recv_z1 - 0.055
+    rail_z0 = z_front + (0.0 if cls in ('pistol', 'machine_pistol') else 0.02)
+    if cls not in ('pistol', 'machine_pistol'):
+        _top_rail(g, pal, rail_z0, rail_z1, top_y + 0.004)
+    if cls == 'sniper':
+        # Long Picatinny rail only: the scope is a real 3-D attachment model (prism_4x /
+        # hyb_1x4 / therm_*) that the player fits, so an integral tube would collide with it.
+        _top_rail(g, pal, rail_z0, rail_z1, top_y + 0.004)
+        for zz in (recv_z0 + 0.10, recv_z1 - 0.16):
+            g.box((0, top_y + 0.018, zz), (0.030, 0.010, 0.040), pal['metal'], 0.003, g.small)
+    else:
+        _sights(g, pal, z_front + 0.045, recv_z1 - 0.06, top_y + 0.008, 'irons', tall=0.013)
+
+    # ---------------- grip + trigger group
+    grip_z = recv_z1 - (0.13 if not bullpup else 0.06)
+    if cls in ('pistol', 'machine_pistol'):
+        grip_z = recv_z1 - 0.06
+    _grip(g, pal, grip_z, 'wood' if sp['palette'] == 'wood' else ('straight' if rnd.random() < 0.3 else 'angled'),
+          cy=-rh * 0.9)
+
+    # ---------------- magazine
+    if sp['mag'] == 'tube' or sp['no_mag']:
+        pass
+    elif cls in ('pistol', 'machine_pistol'):
+        mag_z = grip_z + 0.028
+        if sp['revolver']:
+            # revolver cylinder
+            t = mg.cyl((-0.030, -rh * 0.2, recv_z0 + recv_len * 0.35), (0.030, -rh * 0.2, recv_z0 + recv_len * 0.35),
+                       0.038, 0.038, 16, pal['metal'], 2.2)
+            g._track(t); g.body.extend(t)
+        else:
+            _magazine(g, pal, mag_z, 'straight' if sp['mag'] == 'straight' else 'short', cy=-rh * 0.95,
+                      drop=0.10 + heavy * 0.03)
+    else:
+        if bullpup:
+            mag_z = recv_z1 - 0.075
+        else:
+            mag_z = recv_z0 + recv_len * 0.30
+        mag_drop = 0.115 + heavy * 0.05
+        if sp['mag'] == 'drum':
+            _magazine(g, pal, mag_z, 'drum', cy=-rh * 0.95, drop=mag_drop * 1.2)
+        elif sp['mag'] == 'box' and sp['ammo_box']:
+            g.box((0.058, -rh * 1.7, mag_z + 0.03), (0.062, 0.10, 0.14), pal['metal'], 0.008)
+            g.box((0.060, -rh * 1.7, mag_z + 0.03), (0.066, 0.05, 0.09), pal['furn'], 0.006)
+            g.box((0.0, -rh * 0.95, mag_z + 0.01), (0.05, 0.04, 0.05), pal['metal'], 0.006)
+        else:
+            _magazine(g, pal, mag_z, sp['mag'], cy=-rh * 0.95, drop=mag_drop)
+
+    # ---------------- stock
+    stock_z = recv_z1
+    z_rear = _stock(g, pal, stock_z, sp['stock'], cy=bore - 0.002, r=barrel_r * 1.1, comb_top=top_h - 0.003)
+
+    # ---------------- extras
+    if sp['bipod']:
+        for sx in (-1, 1):
+            g.rod(z_front - hg_len * 0.6, z_front - hg_len * 0.9, 0.006, 0.005, bore - rh * 1.3 - 0.02,
+                  0.018 * sx, pal['metal'], 8)
+            g.box((0.018 * sx, bore - rh * 1.3 - 0.03, z_front - hg_len * 0.95), (0.02, 0.012, 0.03),
+                  pal['metal'], 0.003, g.small)
+    if sp['bulky']:
+        g.box((0, bore - rh * 0.2, recv_z0 + recv_len * 0.5), (rw * 2.4, rh * 1.5, recv_len * 0.5), pal['furn'], 0.008)
+
+    # ---------------- anchors (unique per weapon; derived from the actual geometry)
+    pistol = cls in ('pistol', 'machine_pistol')
+    if pistol:
+        top_anchor = top_y + 0.012
+        fore_z = recv_z0 + recv_len * 0.22
+        fore_y = -rh * 0.98
+        under_z = recv_z0 + recv_len * 0.34
+        grip_mount_z = recv_z0 + recv_len * 0.10
+        grip_mount_y = -rh * 1.0
+        mag_anchor_z = recv_z1 - 0.062
+        mag_anchor_y = -rh * 0.96
+    else:
+        top_anchor = top_y + 0.010
+        fore_z = z_front - (hg_len * 0.62 if hg_len > 0.02 else 0.06)
+        fore_y = hg_bottom - 0.002
+        under_z = z_front - (hg_len * 0.34 if hg_len > 0.02 else 0.03)
+        grip_mount_z = fore_z
+        grip_mount_y = fore_y
+        if bullpup:
+            mag_anchor_z = recv_z1 - 0.075
+        else:
+            mag_anchor_z = recv_z0 + recv_len * 0.30
+        mag_anchor_y = -rh * 0.96
+    anchors = {
+        'muzzle': (0.0, bore, muzzle_tip + 0.02),
+        'optic': (0.0, top_anchor, recv_z0 + recv_len * 0.34),
+        'mag': (0.0, mag_anchor_y, mag_anchor_z),
+        'grip': (0.0, grip_mount_y, grip_mount_z),
+        'underbarrel': (0.0, fore_y, under_z),
+    }
+    return g, anchors, z_rear
+
+
+def build_launcher(name, sp, pal, cal, row):
+    g = Gun()
+    kind = sp.get('launcher') or 'tube'
+    rnd = random.Random(_seed(name) ^ 0x77)
+    if kind == 'rpg':
+        # rocket launcher: fat tube, flared muzzle, shoulder rest
+        rr = 0.045 + (cal / 100.0) * 0.02
+        g.rod(0.34, -0.42, rr, rr, 0.02, 0, pal['furn'], 18)
+        g.rod(-0.42, -0.50, rr * 1.0, rr * 1.35, 0.02, 0, pal['metal'], 18)
+        g.rod(0.34, 0.44, rr * 1.25, rr * 1.15, 0.02, 0, pal['metal'], 18)
+        g.box((0, 0.02 + rr + 0.012, -0.10), (0.03, 0.024, 0.24), pal['metal'], 0.005)   # sight rail
+        g.box((0, 0.02 + rr + 0.038, -0.12), (0.026, 0.030, 0.08), pal['furn'], 0.006)   # optic block
+        g.box((0, 0.02 + rr + 0.036, 0.10), (0.020, 0.026, 0.03), pal['metal'], 0.004, g.small)
+        # pistol grip + trigger guard
+        g.prof([(0.12, 0.02 - rr), (0.09, 0.02 - rr), (0.06, 0.02 - rr - 0.11), (0.10, 0.02 - rr - 0.115),
+                (0.135, 0.02 - rr - 0.045)], -0.017, 0.017, pal['furn'])
+        g.box((0, 0.02 - rr - 0.055, 0.155), (0.010, 0.036, 0.06), pal['metal'], 0.002, g.small)
+        g.box((0, 0.02 - rr - 0.072, 0.125), (0.010, 0.010, 0.09), pal['metal'], 0.002, g.small)
+        # fore grip + shoulder rest
+        g.box((0, 0.02 - rr - 0.045, -0.20), (0.032, 0.09, 0.055), pal['furn'], 0.006)
+        g.box((0, 0.02 - rr - 0.030, 0.255), (0.05, 0.11, 0.06), pal['furn'], 0.008)
+        anchors = {
+            'muzzle': (0.0, 0.02, -0.50),
+            'optic': (0.0, 0.02 + rr + 0.052, -0.12),
+            'mag': (0.0, 0.02 - rr - 0.02, 0.10),
+            'grip': (0.0, 0.02 - rr - 0.05, -0.22),
+            'underbarrel': (0.0, 0.02 - rr - 0.05, -0.14),
+        }
+        return g, anchors, 0.34
+    if kind == 'clu':
+        # Javelin-style CLU: box launcher on a pivot
+        g.box((0, 0.03, 0.0), (0.13, 0.13, 0.92), pal['furn'], 0.02)
+        g.box((0, 0.03, -0.48), (0.145, 0.145, 0.06), pal['metal'], 0.018)
+        g.box((0, 0.03, 0.48), (0.145, 0.145, 0.05), pal['metal'], 0.018)
+        g.box((0, 0.03 + 0.082, 0.02), (0.05, 0.036, 0.42), pal['metal'], 0.008)   # top rail/CLU
+        g.box((0, 0.03 + 0.112, -0.06), (0.07, 0.06, 0.20), pal['furn'], 0.010)    # sight unit
+        g.box((0, 0.03 + 0.118, -0.16), (0.05, 0.05, 0.02), pal['accent'], 0.004, g.small)
+        g.prof([(0.16, -0.05), (0.12, -0.05), (0.09, -0.17), (0.13, -0.175), (0.175, -0.10)], -0.019, 0.019, pal['furn'])
+        g.box((0, -0.03, -0.02), (0.032, 0.10, 0.06), pal['furn'], 0.006)          # fore grip
+        anchors = {'muzzle': (0.0, 0.03, -0.52), 'optic': (0.0, 0.03 + 0.10, -0.06),
+                   'mag': (0.0, -0.03, 0.05), 'grip': (0.0, -0.02, -0.04), 'underbarrel': (0.0, -0.04, 0.02)}
+        return g, anchors, 0.48
+    if kind == 'tripod':
+        # SPG-9 style: long thin tube with a tripod yoke
+        rr = 0.032
+        g.rod(0.30, -0.62, rr, rr, 0.02, 0, pal['metal'], 16)
+        g.rod(-0.62, -0.70, rr, rr * 1.3, 0.02, 0, pal['metal'], 16)
+        g.rod(0.30, 0.40, rr * 1.2, rr * 1.05, 0.02, 0, pal['metal'], 16)
+        g.box((0, 0.02 - rr - 0.03, 0.02), (0.05, 0.07, 0.10), pal['furn'], 0.008)   # yoke
+        g.prof([(0.22, 0.02 - rr), (0.185, 0.02 - rr), (0.155, 0.02 - rr - 0.10), (0.195, 0.02 - rr - 0.105),
+                (0.235, 0.02 - rr - 0.04)], -0.016, 0.016, pal['furn'])
+        g.box((0, 0.02 + rr + 0.012, -0.16), (0.028, 0.022, 0.22), pal['metal'], 0.004)
+        for sd in (-1, 1):
+            g.rod(0.0, -0.16 + sd * 0.0, 0.006, 0.006, -0.20, sd * 0.16, pal['metal'], 6)
+        anchors = {'muzzle': (0.0, 0.02, -0.70), 'optic': (0.0, 0.02 + rr + 0.026, -0.16),
+                   'mag': (0.0, -0.06, 0.05), 'grip': (0.0, -0.08, -0.10), 'underbarrel': (0.0, -0.06, 0.02)}
+        return g, anchors, 0.40
+    # 'gl' / 'tube' default: underbarrel-style tube launcher as a standalone weapon
+    rr = 0.028
+    g.rod(0.20, -0.34, rr, rr, 0.02, 0, pal['metal'], 16)
+    g.rod(-0.34, -0.40, rr * 1.05, rr * 1.25, 0.02, 0, pal['metal'], 16)
+    g.box((0, 0.02 + rr + 0.006, -0.02), (0.03, 0.018, 0.30), pal['metal'], 0.004)
+    g.prof([(0.14, -0.01), (0.10, -0.01), (0.075, -0.13), (0.115, -0.135), (0.155, -0.06)], -0.017, 0.017, pal['furn'])
+    g.box((0, -0.035, -0.06), (0.034, 0.085, 0.06), pal['furn'], 0.006)
+    g.prof([(0.20, 0.0), (0.26, -0.02), (0.27, 0.05), (0.21, 0.06)], -0.020, 0.020, pal['furn'])  # small stock
+    anchors = {'muzzle': (0.0, 0.02, -0.40), 'optic': (0.0, 0.02 + rr + 0.022, -0.02),
+               'mag': (0.0, -0.02, 0.05), 'grip': (0.0, -0.05, -0.09), 'underbarrel': (0.0, -0.04, 0.0)}
+    return g, anchors, 0.26
+
+
+def _finish(g):
+    return [(g.body + g.small, 'tex/metal.etx')]
+
+
+def weapon_emd(name, cls, row):
+    g, anchors, z_rear = build_weapon(name, cls, row)
+    return _finish(g), anchors
+
+
+ANCHOR_ORDER = ('muzzle', 'optic', 'mag', 'grip', 'underbarrel')
+
+
+def anchors_str(name, cls, row):
+    """Serialised per-weapon mount points for the Lua weapon definition."""
+    _g, anchors, _z = build_weapon(name, cls, row)
+    return '|'.join('%s:%.4f,%.4f,%.4f' % ((k,) + tuple(anchors[k])) for k in ANCHOR_ORDER)
+
+
+# ---------------------------------------------------------------- attachments
+def attach_emd(name, category, underbarrel=''):
+    """Real 3-D models for every attachment slot (was a single 4 cm box for all 38)."""
+    rnd = random.Random(_seed(name))
+    pal = PALETTES[rnd.choice(['black', 'black', 'blued', 'tan', 'od'])]
+    g = Gun()
+
+    if category == 'suppressor':
+        rr = 0.016 + rnd.uniform(0.0, 0.006)
+        ln = 0.15 + rnd.uniform(0.0, 0.07)
+        g.rod(0.02, -ln, rr, rr, 0.0, 0, pal['metal'], 16)
+        g.rod(-ln, -ln - 0.012, rr * 0.86, rr * 0.80, 0.0, 0, pal['accent'], 16)
+        g.rod(0.02, 0.035, rr * 0.85, rr * 0.85, 0.0, 0, pal['metal'], 14)
+        for k in range(int(4 + rnd.randint(0, 3))):
+            zz = -0.02 - k * (ln * 0.18)
+            t = mg.cyl((0, 0, zz), (0, 0, zz - 0.004), rr * 1.08, rr * 1.08, 16, pal['accent'], 2.2, caps=False)
+            g._track(t); g.body.extend(t)
+        if 'thermal' in name:
+            t = mg.cyl((0, 0, -ln * 0.5), (0, 0, -ln * 0.5 - 0.05), rr * 1.22, rr * 1.22, 16, TAN, 2.2)
+            g._track(t); g.body.extend(t)
+    elif category == 'flash_hider':
+        rr = 0.013 + rnd.uniform(0, 0.004)
+        g.rod(0.02, 0.012, rr, rr, 0, 0, pal['metal'], 14)
+        g.rod(0.012, -0.030, rr * 1.15, rr * 1.5, 0, 0, pal['metal'], 14)
+        n = 4 + rnd.randint(0, 2)
+        for k in range(n):
+            a = k / float(n) * math.pi * 2
+            g.box((math.cos(a) * rr * 1.7, math.sin(a) * rr * 1.7, -0.034),
+                  (rr * 0.9, rr * 0.9, 0.030), pal['accent'], 0.002, g.small)
+    elif category == 'compensator':
+        rr = 0.014 + rnd.uniform(0, 0.004)
+        g.rod(0.02, 0.010, rr, rr, 0, 0, pal['metal'], 14)
+        g.box((0, 0, -0.022), (rr * 2.4, rr * 1.9, 0.056), pal['metal'], 0.003)
+        for k in range(3):
+            g.box((0, rr * 0.85, -0.006 - k * 0.016), (rr * 2.0, 0.006, 0.010), pal['furn'], 0.001, g.small)
+        g.box((0, -rr * 0.9, -0.030), (rr * 2.2, 0.006, 0.016), pal['metal'], 0.001, g.small)
+    elif category in ('red_dot', 'holo'):
+        # real 3-D reflex / holographic sight: base, hood frame, glass, emitter
+        hood_w = 0.030 if category == 'red_dot' else 0.040
+        hood_h = 0.030 if category == 'red_dot' else 0.042
+        g.box((0, 0.006, 0), (0.034, 0.012, 0.062), pal['metal'], 0.004)           # mount base
+        g.box((0, 0.014, 0.010), (0.030, 0.010, 0.030), pal['furn'], 0.003)        # battery housing
+        if category == 'holo':
+            g.box((0, 0.020 + hood_h * 0.5, -0.022), (hood_w, hood_h, 0.036), pal['furn'], 0.006)
+            g.box((0, 0.020 + hood_h * 0.5, -0.041), (hood_w * 0.86, hood_h * 0.80, 0.006), pal['metal'], 0.002)
+            g.box((0, 0.020 + hood_h * 0.5, -0.043), (hood_w * 0.70, hood_h * 0.64, 0.003), (0.35, 0.60, 0.75), 0.0, g.small)
+        else:
+            # open top frame: thin arch with a slanted glass window
+            g.box((0, 0.024 + hood_h * 0.5, -0.020), (0.006, hood_h, 0.026), pal['metal'], 0.002, g.small)
+            for sx in (-1, 1):
+                g.box((sx * hood_w * 0.5, 0.024 + hood_h * 0.45, -0.020), (0.006, hood_h * 0.95, 0.026),
+                      pal['metal'], 0.002, g.small)
+            g.box((0, 0.024 + hood_h * 0.88, -0.020), (hood_w, 0.006, 0.026), pal['metal'], 0.002, g.small)
+            g.box((0, 0.024 + hood_h * 0.42, -0.029), (hood_w * 0.86, hood_h * 0.78, 0.003), (0.35, 0.60, 0.75), 0.0, g.small)
+        # knobs
+        for sx in (-1, 1):
+            g.box((sx * 0.018, 0.012, 0.010), (0.006, 0.010, 0.010), pal['accent'], 0.002, g.small)
+    elif category in ('prismatic', 'hybrid'):
+        # magnified prism scope: tube with objective bell, eyepiece, turrets, mount rings
+        rr = 0.019
+        ln = 0.16 if category == 'prismatic' else 0.13
+        g.rod(0.02, -ln, rr, rr, 0.028, 0, pal['metal'], 16)
+        g.rod(0.02, 0.055, rr * 1.18, rr * 1.18, 0.028, 0, pal['metal'], 16)
+        g.rod(-ln, -ln - 0.045, rr * 1.32, rr * 1.42, 0.028, 0, pal['metal'], 16)
+        # lens glass
+        t = mg.cyl((0, 0.028, -ln - 0.048), (0, 0.028, -ln - 0.046), rr * 1.25, rr * 1.25, 16, (0.10, 0.30, 0.42), 2.2)
+        g._track(t); g.small.extend(t)
+        # turrets
+        g.box((0, 0.028 + rr + 0.010, 0.0), (0.014, 0.018, 0.018), pal['accent'], 0.003, g.small)
+        g.box((rr + 0.008, 0.028, 0.0), (0.018, 0.014, 0.018), pal['accent'], 0.003, g.small)
+        # rings
+        for zz in (0.01, -ln + 0.02):
+            g.box((0, 0.010, zz), (0.030, 0.028, 0.018), pal['metal'], 0.004)
+        if category == 'hybrid':
+            # piggyback micro red dot on top
+            g.box((0, 0.028 + rr + 0.030, 0.0), (0.022, 0.010, 0.030), pal['metal'], 0.003)
+            for sx in (-1, 1):
+                g.box((sx * 0.11 * 0.5, 0.028 + rr + 0.044, 0.0), (0.004, 0.018, 0.020), pal['metal'], 0.001, g.small)
+            g.box((0, 0.028 + rr + 0.052, 0.0), (0.022, 0.004, 0.020), pal['metal'], 0.001, g.small)
+    elif category == 'thermal':
+        # thermal sight: chunky housing, big objective lens, eyepiece cup, battery pack
+        g.box((0, 0.030, -0.020), (0.058, 0.060, 0.13), pal['furn'], 0.008)
+        g.box((0, 0.030, 0.045), (0.046, 0.048, 0.035), pal['metal'], 0.006)
+        g.rod(-0.085, -0.105, 0.026, 0.028, 0.030, 0, pal['metal'], 16)
+        t = mg.cyl((0, 0.030, -0.106), (0, 0.030, -0.108), 0.024, 0.024, 16, (0.08, 0.42, 0.38), 2.2)
+        g._track(t); g.small.extend(t)
+        g.box((0, 0.008, 0.0), (0.034, 0.014, 0.07), pal['metal'], 0.004)      # mount
+        g.box((0.032, 0.030, 0.010), (0.014, 0.030, 0.040), pal['furn'], 0.004)  # battery
+        for k in range(3):
+            g.box((0, 0.056, -0.05 + k * 0.016), (0.022, 0.006, 0.010), pal['accent'], 0.001, g.small)
+    elif category == 'ext_mag':
+        if 'drum' in name:
+            t = mg.cyl((-0.045, 0, 0.02), (0.045, 0, 0.02), 0.060, 0.060, 18, pal['metal'], 2.2)
+            g._track(t); g.body.extend(t)
+            g.box((0, 0.052, 0.02), (0.05, 0.03, 0.05), pal['metal'], 0.006)
+        else:
+            ln = 0.20 if name == 'ext_1' else 0.26
+            g.box((0, -ln * 0.5, 0), (0.026, ln, 0.052), pal['metal'], 0.005)
+            g.box((0, -ln + 0.010, 0), (0.032, 0.014, 0.060), pal['furn'], 0.003)
+            for k in range(int(ln / 0.05)):
+                g.box((0.014, -0.03 - k * 0.05, 0), (0.004, 0.012, 0.040), pal['furn'], 0.001, g.small)
+    elif category == 'grip':
+        if 'vert' in name:
+            g.rod(0.02, -0.10, 0.017, 0.015, 0.0, 0, pal['furn'], 14)
+            g.box((0, -0.108, 0), (0.040, 0.016, 0.046), pal['metal'], 0.004)
+            for k in range(4):
+                t = mg.cyl((0, 0, -0.02 - k * 0.022), (0, 0, -0.024 - k * 0.022), 0.019, 0.019, 14, pal['metal'], 2.2, caps=False)
+                g._track(t); g.body.extend(t)
+            g.box((0, 0.026, 0), (0.030, 0.016, 0.060), pal['metal'], 0.004)   # rail clamp
+        else:
+            # angled foregrip
+            g.prof([(0.04, 0.020), (0.04, -0.012), (-0.02, -0.060), (-0.055, -0.045), (-0.01, 0.010)],
+                   -0.016, 0.016, pal['furn'])
+            g.box((0, 0.022, 0.012), (0.030, 0.016, 0.050), pal['metal'], 0.004)
+    elif category == 'underbarrel':
+        if underbarrel == 'shotgun':
+            rr = 0.017
+            g.rod(0.02, -0.30, rr, rr, -0.015, 0, pal['metal'], 14)
+            g.rod(0.02, 0.05, rr * 1.1, rr * 1.1, -0.015, 0, pal['metal'], 14)
+            g.box((0, 0.020, 0.0), (0.028, 0.016, 0.30), pal['furn'], 0.004)      # pump/handguard
+            for k in range(7):
+                g.box((0, 0.020 + 0.008, 0.12 - k * 0.03), (0.030, 0.006, 0.014), pal['metal'], 0.001, g.small)
+            g.box((0, 0.030, 0.06), (0.022, 0.022, 0.06), pal['metal'], 0.004)    # rail clamp
+            g.box((0, 0.030, -0.14), (0.022, 0.020, 0.05), pal['metal'], 0.004)
+        elif underbarrel == 'grenade':
+            rr = 0.020
+            g.rod(0.02, -0.26, rr, rr, -0.020, 0, pal['metal'], 16)
+            g.rod(-0.26, -0.29, rr, rr * 1.25, -0.020, 0, pal['metal'], 16)
+            g.rod(0.02, 0.045, rr * 1.05, rr * 1.05, -0.020, 0, pal['metal'], 16)
+            g.box((0, 0.014, 0.02), (0.030, 0.020, 0.22), pal['furn'], 0.005)     # frame
+            g.box((0, 0.002, -0.03), (0.026, 0.026, 0.05), pal['metal'], 0.004)   # ladder sight block
+            # trigger + guard under the frame
+            g.box((0, -0.048, 0.055), (0.010, 0.030, 0.012), pal['accent'], 0.002, g.small)
+            g.box((0, -0.064, 0.045), (0.010, 0.010, 0.040), pal['metal'], 0.002, g.small)
+            if '20' in name:
+                g.rod(-0.29, -0.33, rr * 0.8, rr * 0.9, -0.020, 0, pal['metal'], 14)
+        elif underbarrel == 'flamethrower':
+            g.rod(0.02, -0.20, 0.018, 0.014, -0.018, 0, pal['metal'], 14)
+            g.rod(-0.20, -0.25, 0.014, 0.022, -0.018, 0, pal['metal'], 14)
+            g.box((0, -0.018, -0.262), (0.028, 0.028, 0.010), pal['furn'], 0.003)  # nozzle
+            g.rod(0.06, -0.02, 0.030, 0.030, -0.058, 0, TAN, 14)                    # fuel tank
+            g.box((0, 0.020, 0.0), (0.028, 0.016, 0.22), pal['metal'], 0.004)
+            g.box((0, -0.036, 0.02), (0.022, 0.070, 0.03), pal['metal'], 0.004)
+            g.box((0.040, -0.030, 0.02), (0.010, 0.012, 0.05), pal['accent'], 0.002, g.small)
+        else:
+            g.box((0, 0, -0.05), (0.04, 0.04, 0.20), pal['metal'], 0.006)
+    else:
+        g.box((0, 0, 0), (0.04, 0.04, 0.12), pal['metal'], 0.006)
+
+    return _finish(g)

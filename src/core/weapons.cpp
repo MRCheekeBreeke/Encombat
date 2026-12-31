@@ -117,6 +117,23 @@ void WeaponLibrary::init(const std::map<std::string, std::string>& wdefs,
         w.allowedMag = getList(kv, "ext_mag");
         w.allowedGrip = getList(kv, "grip");
         w.allowedUnderbarrel = getList(kv, "underbarrel");
+        // mounts=muzzle:x,y,z|optic:x,y,z|mag:...|grip:...|underbarrel:...
+        if (kv.count("mounts")) {
+            for (auto& part : split(kv["mounts"], '|')) {
+                auto colon = part.find(':');
+                if (colon == std::string::npos) continue;
+                std::string key = lower(trim(part.substr(0, colon)));
+                std::string val = trim(part.substr(colon + 1));
+                float xyz[3] = {0, 0, 0};
+                int idx = 0;
+                for (auto& num : split(val, ',')) {
+                    if (idx > 2) break;
+                    try { xyz[idx] = std::stof(num); } catch (...) {}
+                    ++idx;
+                }
+                if (idx == 3) w.mounts[key] = Vec3(xyz[0], xyz[1], xyz[2]);
+            }
+        }
         weapons_[name] = w;
     }
 }

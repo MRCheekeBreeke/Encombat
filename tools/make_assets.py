@@ -11,6 +11,7 @@ import os, sys, math, zlib, struct, json, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pngutil import read_png, resize_rgba, write_png
 import meshgen as mg
+import gunmodels as gm
 import gen_tex
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -518,6 +519,9 @@ def _catalog():
                                               ('click', 0.16, 0.75, 1300.0, 2.4, 0.030, 0.008, 450.0)])
     c['pin_pull'] = lambda: _mech(208, [('ring', 0.00, 0.35, (3100.0, 4700.0, 6300.0), 0.20, (0.030, 0.018, 0.010)),
                                          ('slide', 0.01, 0.55, 0.05, 2200.0, 5200.0, 0.004, 0.012)])
+    c['weapon_drop'] = lambda: _mech(211, [('thud', 0.00, 0.9, 150.0, 70.0, 0.10, 0.030, 0.004),
+                                           ('ring', 0.01, 0.28, (1500.0, 2400.0, 3600.0), 0.20, (0.040, 0.024, 0.014)),
+                                           ('click', 0.055, 0.5, 1300.0, 3.0, 0.050, 0.010, 400.0)])
     c['pickup'] = lambda: _mech(210, [('ring', 0.00, 0.30, (1750.0, 2650.0, 3900.0), 0.18, (0.030, 0.020, 0.012)),
                                        ('slide', 0.01, 0.5, 0.10, 700.0, 2200.0, 0.012, 0.035),
                                        ('click', 0.09, 0.7, 1500.0, 2.4, 0.030, 0.007, 500.0),
@@ -926,6 +930,93 @@ def weapon_model(cls):
         add((0, -0.004, 0.36), (0.060, 0.10, 0.12), dark, 0.010)                    # butt pad
     return make_emd([(body, 'tex/metal.etx'), (parts, 'tex/metal.etx')])
 
+WEAPON_ROWS = [
+        # 12 pistols
+        ('MK-9 Sidewinder','pistol',9,420,3.8,12,0.009,0.002,0.018,480,False),
+        ('Kestrel .45','pistol',11.4,260,5.4,8,0.011,0.003,0.022,430,False),
+        ('Viper-11','pistol',9,380,4.0,15,0.010,0.002,0.019,460,False),
+        ('Kobra 9','pistol',9,360,4.1,17,0.009,0.002,0.017,450,False),
+        ('Falcon 1911','pistol',11.4,280,5.2,7,0.010,0.003,0.024,420,False),
+        ('Lynx .357','pistol',9.1,440,6.5,6,0.012,0.002,0.032,400,False),
+        ('Mantis-7','pistol',7.65,340,3.2,13,0.008,0.002,0.015,470,False),
+        ('Wraith 9','pistol',9,400,3.9,16,0.009,0.002,0.018,480,False),
+        ('Scorpion-X','pistol',10,350,4.5,11,0.011,0.003,0.020,440,False),
+        ('Raven .40','pistol',10.2,300,4.8,10,0.010,0.003,0.021,430,False),
+        ('Nemesis-5','pistol',5.7,520,2.1,20,0.007,0.0015,0.013,550,False),
+        ('Apex .50','pistol',12.7,250,8.0,7,0.013,0.003,0.035,380,False),
+        # 8 machine pistols
+        ('FJ P96','machine_pistol',5.7,700,2.3,50,0.011,0.003,0.022,1000,True),
+        ('Skorpion-82','machine_pistol',7.65,550,3.0,20,0.013,0.004,0.025,850,True),
+        ('MP-9K','machine_pistol',9,600,3.6,30,0.014,0.004,0.026,900,True),
+        ('Viper SM','machine_pistol',9,650,3.4,25,0.013,0.004,0.024,920,True),
+        ('Vektor-45','machine_pistol',11.4,500,4.7,19,0.015,0.004,0.027,780,True),
+        ('Raptor-2','machine_pistol',9,720,3.2,32,0.012,0.0035,0.023,950,True),
+        ('Kriss-V','machine_pistol',11.4,640,4.3,28,0.014,0.004,0.025,860,True),
+        ('Husk-30','machine_pistol',10,680,3.5,30,0.013,0.0035,0.023,900,True),
+        # 10 PDW
+        ('PDR-9','pdw',9,650,3.5,30,0.011,0.003,0.020,950,True),
+        ('MP7-V2','pdw',4.6,750,2.0,40,0.009,0.0025,0.016,1050,True),
+        ('VMF-45','pdw',11.4,550,4.6,25,0.012,0.003,0.021,880,True),
+        ('Vechtor-9','pdw',9,900,3.3,30,0.011,0.003,0.018,980,True),
+        ('AUG-PD','pdw',5.56,720,3.0,30,0.009,0.0025,0.017,1000,True),
+        ('Kompakt-5','pdw',9,700,3.5,30,0.012,0.003,0.020,940,True),
+        ('ERO-9','pdw',9,800,3.2,35,0.010,0.0025,0.018,970,True),
+        ('Tavr-PD','pdw',5.56,780,2.9,30,0.010,0.0025,0.017,1010,True),
+        ('Rugged-9','pdw',9,680,3.6,32,0.011,0.003,0.019,930,True),
+        ('PDW-2082','pdw',6.8,820,2.6,36,0.009,0.0022,0.016,1060,True),
+        # 14 assault rifles
+        ('AK-M82','assault_rifle',5.45,850,3.6,30,0.008,0.002,0.023,720,True),
+        ('M4-V3','assault_rifle',5.56,900,4.0,30,0.0065,0.0018,0.018,780,True),
+        ('SCAR-K','assault_rifle',7.62,780,5.2,20,0.0075,0.002,0.022,700,True),
+        ('FN FL-82','assault_rifle',7.62,820,5.0,20,0.008,0.002,0.024,690,True),
+        ('HK G36V','assault_rifle',5.56,920,3.8,30,0.0065,0.0018,0.017,790,True),
+        ('Tavr-21','assault_rifle',5.56,880,4.0,30,0.007,0.002,0.019,760,True),
+        ('AUG-A3','assault_rifle',5.56,900,3.9,30,0.0068,0.0018,0.018,780,True),
+        ('Styr ACR','assault_rifle',5.56,910,3.7,30,0.0065,0.0018,0.017,790,True),
+        ('AR-17','assault_rifle',5.56,880,4.0,30,0.007,0.002,0.018,770,True),
+        ('Typ-95','assault_rifle',5.8,930,3.9,30,0.0068,0.0018,0.018,800,True),
+        ('Galil-V','assault_rifle',5.56,890,4.1,35,0.0072,0.002,0.020,760,True),
+        ('Brt ARX-160','assault_rifle',5.56,900,3.8,30,0.0066,0.0018,0.018,780,True),
+        ('CZ-815','assault_rifle',5.56,860,4.0,30,0.007,0.002,0.019,770,True),
+        ('QBZ-83','assault_rifle',5.8,900,3.8,30,0.0068,0.0018,0.018,790,True),
+        # 8 shotguns
+        ('M870-B','shotgun',12,400,9.0,8,0.032,0.022,0.055,320,False),
+        ('AA-12V','shotgun',12,380,8.0,20,0.035,0.024,0.052,300,True),
+        ('SPAS-17','shotgun',12,390,8.5,8,0.032,0.022,0.052,320,False),
+        ('Bnli M4','shotgun',12,410,8.8,7,0.030,0.020,0.050,330,False),
+        ('Siga-12','shotgun',12,400,8.2,10,0.034,0.022,0.053,310,True),
+        ('KS-23M','shotgun',23,330,18.0,4,0.045,0.030,0.075,260,False),
+        ('Msy 500','shotgun',12,390,8.5,6,0.032,0.022,0.052,320,False),
+        ('USAS-12X','shotgun',12,370,8.4,12,0.036,0.024,0.055,300,True),
+        # 8 sniper rifles
+        ('M24-V2','sniper',7.62,850,9.5,5,0.006,0.0004,0.045,650,False),
+        ('Brtt M82X','sniper',12.7,950,42.0,10,0.005,0.0003,0.080,500,False),
+        ('Chy M200','sniper',10.4,980,32.0,7,0.0045,0.0003,0.070,550,False),
+        ('M110-SV','sniper',7.62,860,9.8,10,0.0055,0.0004,0.040,680,True),
+        ('SVDM-82','sniper',7.62,830,9.2,10,0.006,0.0005,0.042,640,True),
+        ('AWM-V','sniper',8.6,920,15.0,5,0.005,0.0003,0.060,600,False),
+        ('PSG-82','sniper',7.62,880,9.6,5,0.0055,0.0004,0.038,680,False),
+        ('L96-V1','sniper',7.62,900,10.0,5,0.005,0.0003,0.042,660,False),
+        # 8 LMG
+        ('M249-SV','lmg',5.56,920,4.1,100,0.009,0.0025,0.026,750,True),
+        ('PKM-82','lmg',7.62,820,5.5,100,0.010,0.0028,0.030,700,True),
+        ('M60-V4','lmg',7.62,810,5.8,100,0.011,0.003,0.032,690,True),
+        ('MG-42V','lmg',7.62,900,5.2,100,0.010,0.0028,0.028,730,True),
+        ('RPD-74','lmg',5.45,850,3.9,100,0.009,0.0025,0.025,760,True),
+        ('Ngev-7','lmg',5.56,900,4.0,120,0.010,0.0028,0.027,750,True),
+        ('L86-V2','lmg',5.56,900,4.0,30,0.008,0.002,0.023,770,True),
+        ('Ameli-9','lmg',5.56,850,4.1,100,0.010,0.0028,0.027,740,True),
+        # 8 launchers
+        ('RPG-8V','launcher',40,120,0,1,0.004,0.001,0.010,0,False,True,4.5),
+        ('AT5-CS','launcher',84,220,0,1,0.003,0.001,0.010,0,False,True,5.0),
+        ('M203-40','launcher',40,95,0,1,0.004,0.001,0.010,0,False,True,4.0),
+        ('M136-V','launcher',84,210,0,1,0.003,0.001,0.010,0,False,True,5.0),
+        ('Javelin-J2','launcher',127,180,0,1,0.003,0.001,0.012,0,False,True,6.0),
+        ('CG-84V','launcher',84,240,0,1,0.003,0.001,0.010,0,False,True,5.5),
+        ('SPG-9M','launcher',73,250,0,1,0.003,0.001,0.012,0,False,True,5.0),
+        ('XM-25V','launcher',25,180,0,6,0.004,0.001,0.012,0,False,True,3.5),
+]
+
 def crate_model():
     """Wooden supply crate: planked body, steel corner straps, a lid seam and stencil."""
     tris = mg.bevel_box((0, 0, 0), (1.0, 1.0, 1.0), 0.035, (0.92, 0.88, 0.80), 1.0)
@@ -1215,9 +1306,7 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     return bytes(b)
 
 # ------------------------------------------------------------------ Lua definitions
-def write_lua():
-    os.makedirs(os.path.join(DATA, 'scripts'), exist_ok=True)
-    attach = [
+ATTACH_ROWS = [
         # suppressor (8)
         ('sup_tac1','suppressor','Muzzle',0.85,0.95,1.0,0.98,1,1,1,0,''),
         ('sup_tac2','suppressor','Muzzle',0.82,0.92,1.05,0.98,1,1,1,0,''),
@@ -1267,7 +1356,12 @@ def write_lua():
         ('ub_gl40','underbarrel','Underbarrel',1,1,1.10,1,1,1,1,0,'grenade'),
         ('ub_gl20','underbarrel','Underbarrel',1,1,1.08,1,1,1,1,0,'grenade'),
         ('ub_flamer','underbarrel','Underbarrel',1,1,1.10,1,1,1,1,0,'flamethrower'),
-    ]
+]
+
+
+def write_lua():
+    os.makedirs(os.path.join(DATA, 'scripts'), exist_ok=True)
+    attach = ATTACH_ROWS
 
     with open(os.path.join(DATA,'scripts','attachments.lua'),'w') as f:
         f.write('-- Encombat attachment catalog (moddable)\n')
@@ -1277,7 +1371,8 @@ def write_lua():
             zoom = zoomval if cat in ('prismatic', 'hybrid', 'thermal', 'red_dot', 'holo') else 1
             suppressed = 1 if cat == 'suppressor' else 0
             thermal = 1 if cat == 'thermal' else 0
-            f.write(f'define_attach("{name}", "category={cat};slot={slot};spread={spread};recoil={recoil};ads_time={ads};velocity={vel};mag={mag};zoom={zoom};thermal={thermal};suppressed={suppressed};underbarrel={ub};model=models/attach.emd;texture=tex/metal.etx")\n')
+            aslug = name.lower().replace(' ', '_').replace('.', '')
+            f.write(f'define_attach("{name}", "category={cat};slot={slot};spread={spread};recoil={recoil};ads_time={ads};velocity={vel};mag={mag};zoom={zoom};thermal={thermal};suppressed={suppressed};underbarrel={ub};model=models/attach_{aslug}.emd;texture=tex/metal.etx")\n')
 
     muzzles = 'sup_tac1,sup_tac2,sup_long,sup_heavy,sup_sub,sup_silence,fh_a2,fh_vortex,fh_phantom,comp_flat,comp_metro,comp_dark'
     optics = 'rd_eotech,rd_aimpoint,rd_micro,holo_x,holo_sight,prism_4x,prism_6x,hyb_1x4,therm_t1,therm_t2'
@@ -1285,92 +1380,7 @@ def write_lua():
     grips = 'grip_vert,grip_horiz'
     ubs = 'ub_shotgun,ub_gl40,ub_flamer'
 
-    weapons = [
-        # 12 pistols
-        ('MK-9 Sidewinder','pistol',9,420,3.8,12,0.009,0.002,0.018,480,False),
-        ('Kestrel .45','pistol',11.4,260,5.4,8,0.011,0.003,0.022,430,False),
-        ('Viper-11','pistol',9,380,4.0,15,0.010,0.002,0.019,460,False),
-        ('Kobra 9','pistol',9,360,4.1,17,0.009,0.002,0.017,450,False),
-        ('Falcon 1911','pistol',11.4,280,5.2,7,0.010,0.003,0.024,420,False),
-        ('Lynx .357','pistol',9.1,440,6.5,6,0.012,0.002,0.032,400,False),
-        ('Mantis-7','pistol',7.65,340,3.2,13,0.008,0.002,0.015,470,False),
-        ('Wraith 9','pistol',9,400,3.9,16,0.009,0.002,0.018,480,False),
-        ('Scorpion-X','pistol',10,350,4.5,11,0.011,0.003,0.020,440,False),
-        ('Raven .40','pistol',10.2,300,4.8,10,0.010,0.003,0.021,430,False),
-        ('Nemesis-5','pistol',5.7,520,2.1,20,0.007,0.0015,0.013,550,False),
-        ('Apex .50','pistol',12.7,250,8.0,7,0.013,0.003,0.035,380,False),
-        # 8 machine pistols
-        ('FJ P96','machine_pistol',5.7,700,2.3,50,0.011,0.003,0.022,1000,True),
-        ('Skorpion-82','machine_pistol',7.65,550,3.0,20,0.013,0.004,0.025,850,True),
-        ('MP-9K','machine_pistol',9,600,3.6,30,0.014,0.004,0.026,900,True),
-        ('Viper SM','machine_pistol',9,650,3.4,25,0.013,0.004,0.024,920,True),
-        ('Vektor-45','machine_pistol',11.4,500,4.7,19,0.015,0.004,0.027,780,True),
-        ('Raptor-2','machine_pistol',9,720,3.2,32,0.012,0.0035,0.023,950,True),
-        ('Kriss-V','machine_pistol',11.4,640,4.3,28,0.014,0.004,0.025,860,True),
-        ('Husk-30','machine_pistol',10,680,3.5,30,0.013,0.0035,0.023,900,True),
-        # 10 PDW
-        ('PDR-9','pdw',9,650,3.5,30,0.011,0.003,0.020,950,True),
-        ('MP7-V2','pdw',4.6,750,2.0,40,0.009,0.0025,0.016,1050,True),
-        ('VMF-45','pdw',11.4,550,4.6,25,0.012,0.003,0.021,880,True),
-        ('Vechtor-9','pdw',9,900,3.3,30,0.011,0.003,0.018,980,True),
-        ('AUG-PD','pdw',5.56,720,3.0,30,0.009,0.0025,0.017,1000,True),
-        ('Kompakt-5','pdw',9,700,3.5,30,0.012,0.003,0.020,940,True),
-        ('ERO-9','pdw',9,800,3.2,35,0.010,0.0025,0.018,970,True),
-        ('Tavr-PD','pdw',5.56,780,2.9,30,0.010,0.0025,0.017,1010,True),
-        ('Rugged-9','pdw',9,680,3.6,32,0.011,0.003,0.019,930,True),
-        ('PDW-2082','pdw',6.8,820,2.6,36,0.009,0.0022,0.016,1060,True),
-        # 14 assault rifles
-        ('AK-M82','assault_rifle',5.45,850,3.6,30,0.008,0.002,0.023,720,True),
-        ('M4-V3','assault_rifle',5.56,900,4.0,30,0.0065,0.0018,0.018,780,True),
-        ('SCAR-K','assault_rifle',7.62,780,5.2,20,0.0075,0.002,0.022,700,True),
-        ('FN FL-82','assault_rifle',7.62,820,5.0,20,0.008,0.002,0.024,690,True),
-        ('HK G36V','assault_rifle',5.56,920,3.8,30,0.0065,0.0018,0.017,790,True),
-        ('Tavr-21','assault_rifle',5.56,880,4.0,30,0.007,0.002,0.019,760,True),
-        ('AUG-A3','assault_rifle',5.56,900,3.9,30,0.0068,0.0018,0.018,780,True),
-        ('Styr ACR','assault_rifle',5.56,910,3.7,30,0.0065,0.0018,0.017,790,True),
-        ('AR-17','assault_rifle',5.56,880,4.0,30,0.007,0.002,0.018,770,True),
-        ('Typ-95','assault_rifle',5.8,930,3.9,30,0.0068,0.0018,0.018,800,True),
-        ('Galil-V','assault_rifle',5.56,890,4.1,35,0.0072,0.002,0.020,760,True),
-        ('Brt ARX-160','assault_rifle',5.56,900,3.8,30,0.0066,0.0018,0.018,780,True),
-        ('CZ-815','assault_rifle',5.56,860,4.0,30,0.007,0.002,0.019,770,True),
-        ('QBZ-83','assault_rifle',5.8,900,3.8,30,0.0068,0.0018,0.018,790,True),
-        # 8 shotguns
-        ('M870-B','shotgun',12,400,9.0,8,0.032,0.022,0.055,320,False),
-        ('AA-12V','shotgun',12,380,8.0,20,0.035,0.024,0.052,300,True),
-        ('SPAS-17','shotgun',12,390,8.5,8,0.032,0.022,0.052,320,False),
-        ('Bnli M4','shotgun',12,410,8.8,7,0.030,0.020,0.050,330,False),
-        ('Siga-12','shotgun',12,400,8.2,10,0.034,0.022,0.053,310,True),
-        ('KS-23M','shotgun',23,330,18.0,4,0.045,0.030,0.075,260,False),
-        ('Msy 500','shotgun',12,390,8.5,6,0.032,0.022,0.052,320,False),
-        ('USAS-12X','shotgun',12,370,8.4,12,0.036,0.024,0.055,300,True),
-        # 8 sniper rifles
-        ('M24-V2','sniper',7.62,850,9.5,5,0.006,0.0004,0.045,650,False),
-        ('Brtt M82X','sniper',12.7,950,42.0,10,0.005,0.0003,0.080,500,False),
-        ('Chy M200','sniper',10.4,980,32.0,7,0.0045,0.0003,0.070,550,False),
-        ('M110-SV','sniper',7.62,860,9.8,10,0.0055,0.0004,0.040,680,True),
-        ('SVDM-82','sniper',7.62,830,9.2,10,0.006,0.0005,0.042,640,True),
-        ('AWM-V','sniper',8.6,920,15.0,5,0.005,0.0003,0.060,600,False),
-        ('PSG-82','sniper',7.62,880,9.6,5,0.0055,0.0004,0.038,680,False),
-        ('L96-V1','sniper',7.62,900,10.0,5,0.005,0.0003,0.042,660,False),
-        # 8 LMG
-        ('M249-SV','lmg',5.56,920,4.1,100,0.009,0.0025,0.026,750,True),
-        ('PKM-82','lmg',7.62,820,5.5,100,0.010,0.0028,0.030,700,True),
-        ('M60-V4','lmg',7.62,810,5.8,100,0.011,0.003,0.032,690,True),
-        ('MG-42V','lmg',7.62,900,5.2,100,0.010,0.0028,0.028,730,True),
-        ('RPD-74','lmg',5.45,850,3.9,100,0.009,0.0025,0.025,760,True),
-        ('Ngev-7','lmg',5.56,900,4.0,120,0.010,0.0028,0.027,750,True),
-        ('L86-V2','lmg',5.56,900,4.0,30,0.008,0.002,0.023,770,True),
-        ('Ameli-9','lmg',5.56,850,4.1,100,0.010,0.0028,0.027,740,True),
-        # 8 launchers
-        ('RPG-8V','launcher',40,120,0,1,0.004,0.001,0.010,0,False,True,4.5),
-        ('AT5-CS','launcher',84,220,0,1,0.003,0.001,0.010,0,False,True,5.0),
-        ('M203-40','launcher',40,95,0,1,0.004,0.001,0.010,0,False,True,4.0),
-        ('M136-V','launcher',84,210,0,1,0.003,0.001,0.010,0,False,True,5.0),
-        ('Javelin-J2','launcher',127,180,0,1,0.003,0.001,0.012,0,False,True,6.0),
-        ('CG-84V','launcher',84,240,0,1,0.003,0.001,0.010,0,False,True,5.5),
-        ('SPG-9M','launcher',73,250,0,1,0.003,0.001,0.012,0,False,True,5.0),
-        ('XM-25V','launcher',25,180,0,6,0.004,0.001,0.012,0,False,True,3.5),
-    ]
+    weapons = WEAPON_ROWS
     # Launcher catalogue: ballistic ordnance, not bullets. Each entry drives fire_mode (how
     # the trigger launches the round), the template weapon whose ammo/velocity/mass is used,
     # the warhead radius and the launch sound. `weapon_class` stays launcher for all of them.
@@ -1412,6 +1422,9 @@ def write_lua():
             name, cls, cal, vel, mass, mag, spread, ads, recoil, rpm, auto = row[:11]
             explosive = len(row) > 11 and row[11]
             radius = row[12] if len(row) > 12 else 0
+            slug = name.lower().replace(' ', '_').replace('.', '')
+            wmodel = 'models/weapon_' + slug + '.emd'
+            mounts = gm.anchors_str(name, cls, row)
             ammo = {'pistol':'9x19','machine_pistol':'9x19','pdw':'4.6x30','assault_rifle':'5.56x45',
                     'shotgun':'12ga','sniper':'7.62x51','lmg':'5.56x45','launcher':'40mm'}[cls]
             if name == 'AK-M82': ammo = '5.45x39'
@@ -1431,14 +1444,14 @@ def write_lua():
                      f'pellets=0;damage={dmg};ammo={ammo};reload={lc["reload"]};'
                      f'fire_mode={lc["mode"]};template={lc["template"]};explosive=1;radius={lc["radius"]};'
                      f'muzzle={muzzles};optic={optics};ext_mag={mags};grip={grips};underbarrel={ubs};'
-                     f'sound={lc["sound"]};model=models/weapon_{cls}.emd;texture=tex/metal.etx')
+                     f'sound={lc["sound"]};model={wmodel};texture=tex/metal.etx;mounts={mounts}')
             else:
                 snd = weapon_sound(cls, name)
                 d = (f'class={cls};caliber={cal};velocity={vel};mass={mass};mag={mag};spread={spread};'
                      f'ads_spread={ads};recoil={recoil};rpm={rpm};auto={1 if auto else 0};'
                      f'pellets={pellets};damage={dmg};ammo={ammo};reload={1.8 if cls!="sniper" else 2.6};'
                      f'muzzle={muzzles};optic={optics};ext_mag={mags};grip={grips};underbarrel={ubs};'
-                     f'sound={snd};model=models/weapon_{cls}.emd;texture=tex/metal.etx')
+                     f'sound={snd};model={wmodel};texture=tex/metal.etx;mounts={mounts}')
                 if explosive: d += f';explosive=1;radius={radius}'
             f.write(f'define_weapon("{name}", "{d}")\n')
 
@@ -1474,6 +1487,32 @@ def deco_model(x, y, z, scale=1.0, model='models/tree_conifer.emd', yaw=0.0):
 
 def add_deco(x, y, z, scale=1.0, model='models/tree_conifer.emd', yaw=0.0):
     DECOS.append(([(x, y, z), scale, model, yaw]))
+
+
+def backdrop_mountains(rnd, radius, count, hmin, hmax, scale=(1.6, 3.4), y=-12.0, skip=None):
+    """A ring of real mountain-ridge models on the horizon. Scales are big (2-4x the 70 m
+    base mesh = 140-280 m across, 80-230 m tall) so the skyline reads as a mountain range."""
+    mdls = ('models/mountain_a.emd', 'models/mountain_b.emd', 'models/mountain_snow.emd')
+    for i in range(count):
+        ang = (i + rnd.uniform(-0.3, 0.3)) / count * math.pi * 2
+        r = radius + rnd.uniform(-0.08, 0.10) * radius
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        if skip and skip(x, z): continue
+        h = rnd.uniform(hmin, hmax)
+        sc = scale[1] if h > (hmin + hmax) * 0.5 else scale[0]
+        add_deco(x, y, z, sc, mdls[0] if h > (hmin + hmax) * 0.62 else mdls[i % 3], rnd.uniform(0, 6.28))
+
+
+def backdrop_forest(rnd, radius, count, scale=(1.4, 2.6), y=-0.4, skip=None, species=4):
+    """Dense tree line on the horizon ring (real tree models)."""
+    mdls = ('models/tree_conifer.emd', 'models/tree_conifer_b.emd',
+            'models/tree_broadleaf.emd', 'models/tree_broadleaf_b.emd')[:species]
+    for i in range(count):
+        ang = (i + rnd.uniform(-0.5, 0.5)) / count * math.pi * 2
+        r = radius + rnd.uniform(-0.12, 0.18) * radius
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        if skip and skip(x, z): continue
+        add_deco(x, y, z, rnd.uniform(scale[0], scale[1]), mdls[rnd.randrange(len(mdls))], rnd.uniform(0, 6.28))
 
 
 # ------------------------------------------------------------------ world extents (v2 levels)
@@ -1718,6 +1757,21 @@ def level_proving_ground():
         ang = i / 12.0 * math.pi * 2 + 0.26
         add_deco(math.sin(ang) * 44.0, 0.0, math.cos(44.0 * ang / ang) if False else math.cos(ang) * 44.0,
                  1.0, 'models/street_lamp.emd', ang + math.pi)
+    # Far backdrop: a range of mountain ridges on the horizon behind the camp, a forested
+    # foothill belt in front of them and the towers of a distant town — the training camp
+    # sits in a valley, not in an empty void.
+    def in_camp(x, z):
+        return abs(x) < 120 and abs(z) < 120
+    backdrop_mountains(rnd, 330, 22, 90, 170, scale=(2.0, 3.4), y=-16.0, skip=in_camp)
+    backdrop_mountains(rnd, 250, 16, 55, 100, scale=(1.3, 2.1), y=-10.0, skip=in_camp)
+    backdrop_forest(rnd, 150, 180, scale=(1.5, 2.8), skip=in_camp)
+    # industrial silhouettes scattered between the camp buildings and the hills
+    for (x, z, w, h, d) in [(-150, 30, 9, 26, 9), (140, -120, 12, 34, 12), (60, 165, 8, 22, 8),
+                            (-60, -160, 14, 18, 14), (175, 60, 10, 30, 10)]:
+        camp.append(deco(x, h * 0.5 - 2.0, z, w, h, d, 'tex/concrete.etx', (0.52, 0.54, 0.56), top='tex/roof_metal.etx'))
+        camp.append(deco(x, h - 1.4, z, w * 0.5, 2.4, d * 0.5, 'tex/roof_metal.etx', (0.44, 0.46, 0.48)))
+    for (x, z) in [(-150, 30), (140, -120), (60, 165)]:
+        camp.append(deco(x + 4.0, 21.0, z + 1.0, 1.4, 18.0, 1.4, 'tex/rust.etx', (0.50, 0.44, 0.40)))
     bounds = ((-40.0, -50.0, -40.0), (40.0, 240.0, 40.0))
     boxes, props, weapons, spawns, targets = wrap_level(boxes, props, weapons, spawns, targets, bounds, extra_boxes=camp)
     return boxes, props, weapons, spawns, targets
@@ -1785,6 +1839,24 @@ def level_city_block():
     skyline_ring(96, 26, 18, 64)
     skyline_ring(150, 30, 30, 110)
     skyline_ring(215, 26, 40, 150)
+    # outer industrial belt: low warehouse slabs, tank farms, chimneys and radio masts that
+    # fill the gaps between the towers, then a mountain range on the far horizon
+    for i in range(40):
+        ang = (i + rnd.uniform(-0.4, 0.4)) / 40.0 * math.pi * 2
+        r = 128 + rnd.uniform(-14, 22)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        w = rnd.uniform(14, 28); d = rnd.uniform(12, 24); h = rnd.uniform(5, 11)
+        shade = 0.50 + rnd.uniform(0, 0.12)
+        decor.append(deco(x, h * 0.5, z, w, h, d, 'tex/concrete_panel.etx' if rnd.random() < 0.5 else 'tex/facade_panel.etx',
+                          (shade, shade + 0.01, shade + 0.03), top='tex/roof_metal.etx'))
+        if rnd.random() < 0.45:
+            decor.append(deco(x + rnd.uniform(-4, 4), h + 8.0, z + rnd.uniform(-4, 4), 1.8, 16.0, 1.8,
+                              'tex/rust.etx', (0.48, 0.43, 0.40)))
+        if rnd.random() < 0.35:
+            decor.append(deco(x + rnd.uniform(-4, 4), h + 2.0, z + rnd.uniform(-4, 4), 2.0, 4.0, 2.0,
+                              'tex/roof_metal.etx', (0.42, 0.44, 0.46)))
+    # distant ridges behind the city (silhouette only, heavily fogged)
+    backdrop_mountains(random.Random(912), 300, 20, 120, 210, scale=(2.6, 4.2), y=-18.0)
     # street lamps around the block: real lamp models with a warm emissive head
     for i in range(16):
         ang = i / 16.0 * math.pi * 2
@@ -1878,6 +1950,11 @@ def level_forest_mountain():
     for i in range(12):
         x = -170 + i * 28 + rnd.uniform(-6, 6)
         peak(x, 146 + rnd.uniform(0, 30), 26 + rnd.randint(0, 30), rnd.uniform(0.85, 1.35))
+    # second, higher rank behind the first: big ridge meshes (2-3.2x) so the range has depth
+    backdrop_mountains(rnd, 250, 22, 60, 110, scale=(1.8, 3.2), y=-14.0)
+    # far forest belt all around the valley (ring beyond the playable apron)
+    backdrop_forest(rnd, 175, 240, scale=(1.5, 2.9), y=-1.0)
+    backdrop_forest(rnd, 215, 160, scale=(1.9, 3.2), y=-1.6)
 
     # forest: conifers and broadleaf trees as real models (trunk + cone tiers / blob crown
     # + alpha foliage cards), randomly rotated and scaled; denser on the slopes, clearing
@@ -1965,6 +2042,10 @@ def level_winter_base():
         x = math.sin(ang) * r; z = math.cos(ang) * r
         sc = rnd.uniform(1.3, 2.0)
         add_deco(x, -8.0, z, sc, 'models/mountain_snow.emd' if i % 3 else 'models/mountain_a.emd', rnd.uniform(0, 6.28))
+    # third, far rank: very large snow peaks fading into the fog
+    backdrop_mountains(random.Random(31337), 420, 20, 150, 260, scale=(2.8, 4.4), y=-22.0)
+    # pine belt on the outer slopes (snow-dusted conifers read as a winter tree line)
+    backdrop_forest(rnd, 190, 150, scale=(1.2, 2.2), y=-3.0, species=2)
     # distant fuel tanks / antenna masts on the periphery (decor)
     for (x, z) in [(-78, -20), (-78, 26), (78, -30), (76, 18), (10, 84)]:
         boxes.append(deco(x, 3.5, z, 7, 7, 7, 'tex/roof_metal.etx', (0.62, 0.68, 0.74), top='tex/snow.etx'))
@@ -2148,16 +2229,20 @@ def make_fx_sprites(src_dir):
                 i = (y*N+x)*4
                 buf[i:i+4] = bytes((int(max(0,min(255,r))),int(max(0,min(255,g))),int(max(0,min(255,b))),int(max(0,min(255,a)))))
         write_png(p, N, N, buf)
-    emit('smoke.png', lambda u,v,x,y: (
-        190,190,195, 255 * max(0, 1-(u*u+v*v))**1.6 * (0.78+0.22*math.sin(x*0.45)*math.cos(y*0.37))))
-    emit('fire.png', lambda u,v,x,y: (
-        255, 80+170*max(0,1-(u*u+v*v)), 20, 255*max(0,1-(u*u+v*v))**1.2))
-    emit('flash.png', lambda u,v,x,y: (
-        255, 250, 210, 255*max(0,1-(u*u+v*v))**0.7))
-    emit('spark.png', lambda u,v,x,y: (
-        255, 230, 140, 255*max(0,1-math.sqrt(u*u+v*v))**2.5))
-    emit('blood.png', lambda u,v,x,y: (
-        130, 8, 8, 255*max(0,1-(u*u+v*v)*1.4)**1.3*(0.7+0.3*math.sin(x*0.7+y*0.5))))
+    # Effect sprites: fractal smoke/fire/dust/blood/debris shapes generated by gen_tex (the
+    # old radial-blob sprites read as "circles" in game, so they are replaced here).
+    def emit_img(name, img):
+        write_png(os.path.join(src_dir, name), img.w, img.h, img.rgba())
+    emit_img('smoke.png', gen_tex.tex_smoke(101, 128))
+    emit_img('smoke_atlas.png', gen_tex.tex_smoke_atlas(256, 101))
+    emit_img('fire.png', gen_tex.tex_fire(202, 128))
+    emit_img('fire_atlas.png', gen_tex.tex_fire_atlas(256, 202))
+    emit_img('dust.png', gen_tex.tex_dust(606, 128))
+    emit_img('dust_atlas.png', gen_tex.tex_dust_atlas(256, 606))
+    emit_img('flash.png', gen_tex.tex_flash(303, 128))
+    emit_img('spark.png', gen_tex.tex_spark(404, 64))
+    emit_img('blood.png', gen_tex.tex_blood(505, 128))
+    emit_img('debris.png', gen_tex.tex_debris(707, 64))
     def target_fn(u,v,x,y):
         d = math.sqrt(u*u+v*v)
         if abs(d-0.92) < 0.04 or abs(d-0.62) < 0.035 or abs(d-0.32) < 0.03 or d < 0.12:
@@ -2229,6 +2314,8 @@ def main():
         'tex/plaster.etx':'plaster.png',
         'tex/target.etx':'target.png', 'tex/smoke.etx':'smoke.png', 'tex/fire.etx':'fire.png',
         'tex/flash.etx':'flash.png', 'tex/spark.etx':'spark.png', 'tex/blood.etx':'blood.png',
+        'tex/smoke_atlas.etx':'smoke_atlas.png', 'tex/fire_atlas.etx':'fire_atlas.png',
+        'tex/dust.etx':'dust.png', 'tex/dust_atlas.etx':'dust_atlas.png', 'tex/debris.etx':'debris.png',
         'tex/decal_hole.etx':'decal_hole.png', 'tex/decal_concrete.etx':'decal_concrete.png',
         'tex/decal_metal.etx':'decal_metal.png', 'tex/decal_wood.etx':'decal_wood.png',
         'tex/gravel.etx':'gravel.png', 'tex/rust.etx':'rust.png',
@@ -2305,19 +2392,51 @@ def main():
         sky = gen_tex.tex_sky(kind, 768, 384, seed=sd)
         assets['tex/' + nm + '.etx'] = make_etx(sky.w, sky.h, sky.rgba())
 
-    # sounds (.ews offline synthesis): the whole catalogue is built by the multi-stage DSP
-    # toolkit above (see _catalog); every entry is its own .ews resource.
+    # sounds (.ews): every sound is cut from real CC0 field/foley recordings (see
+    # tools/sound_src.py, which documents the source packs and their licences).  The
+    # older DSP synthesiser below is kept only as a fallback for names the real
+    # catalogue does not cover - it is not used for any shipped sound.
     cat = _catalog()
+    real = None
+    try:
+        import sound_src
+        real = sound_src.build_catalog()
+    except Exception as e:
+        print('sound_src unavailable (%s); falling back to synthesized sounds' % (e,))
+    n_real = 0
     for k in sorted(cat.keys()):
-        assets['snd/' + k + '.ews'] = make_ews(cat[k]())
-    print('sounds synthesized:', len(cat))
+        if real is not None and k in real:
+            samples_f = real[k]()
+            assets['snd/' + k + '.ews'] = sound_src.make_ews(samples_f)
+            n_real += 1
+        else:
+            assets['snd/' + k + '.ews'] = make_ews(cat[k]())
+    print('sounds built from recordings: %d / %d' % (n_real, len(cat)))
 
     # models (.emd offline-built)
+    # 76 weapons: each gets its own mesh (no shared class placeholder) plus per-weapon
+    # attachment anchors, so modules sit where they were authored for that gun.
+    attach_anchors = {}
+    for row in WEAPON_ROWS:
+        wname, wcls = row[0], row[1]
+        subs, anch = gm.weapon_emd(wname, wcls, row)
+        slug = wname.lower().replace(' ', '_').replace('.', '')
+        assets['models/weapon_' + slug + '.emd'] = make_emd(subs)
+        attach_anchors[wname] = anch
+    # keep the old class names as aliases so older maps/saves still resolve
     for cls in ('pistol','machine_pistol','pdw','assault_rifle','shotgun','sniper','lmg','launcher'):
-        assets['models/weapon_'+cls+'.emd'] = weapon_model(cls)
+        assets.setdefault('models/weapon_'+cls+'.emd', weapon_model(cls))
     assets['models/crate.emd'] = crate_model()
     assets['models/barrel.emd'] = barrel_model()
     assets['models/soldier.emd'] = soldier_model()
+    # 38 attachment models: real 3-D parts (suppressors, optics with lenses, mags, grips,
+    # underbarrel modules) instead of the single 4 cm box that served every slot.
+    attach_models = {}
+    for _row in ATTACH_ROWS:
+        aname, acat, aub = _row[0], _row[1], _row[11]
+        aslug = aname.lower().replace(' ', '_').replace('.', '')
+        assets['models/attach_' + aslug + '.emd'] = make_emd(gm.attach_emd(aname, acat, aub))
+        attach_models[aname] = 'models/attach_' + aslug + '.emd'
     assets['models/attach.emd'] = make_emd([(box_tris((0,0,0),(0.04,0.04,0.12)), 'tex/metal.etx')])
     # world props: trees, scrub, boulders, vehicles, street lights, watchtower
     assets['models/tree_conifer.emd'] = tree_conifer_model(1, 6.6)

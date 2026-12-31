@@ -187,15 +187,21 @@ void Game::registerCommands() {
         w->attachments.erase(it);
         return "detached " + a[0];
     });
-    C("module", "module — переключить триггер на подствольный модуль (клавиша 3)", [&](auto&) {
+    C("module", "module [reload] — переключить триггер на подствольный модуль (клавиша 3) / перезарядить его", [&](auto& a) -> std::string {
         const AttachmentDef* m = player_.underbarrelModule(weaponLib_);
         if (!m) return std::string("no underbarrel module fitted on the active weapon");
+        if (!a.empty() && lower(a[0]) == "reload") {
+            bool ok = player_.reloadModule(weaponLib_, audio_);
+            return ok ? std::string("module reloading...") : std::string("module magazine already full or no reserve ammo");
+        }
         player_.toggleUnderbarrel(weaponLib_);
-        return std::string("underbarrel ") + (player_.underbarrelActive ? "ACTIVE: " : "off (host weapon): ") + m->name;
+        return std::string("underbarrel ") + (player_.underbarrelActive ? "ACTIVE: " : "off (host weapon): ") + m->name +
+               "  [" + std::to_string(player_.wModuleAmmo) + "/" + std::to_string(player_.moduleCap) + "]";
     });
-    C("ammo", "ammo [count] — боезапас", [&](auto& a) {
+    C("ammo", "ammo [count] — боезапас (включая отдельные пулы подствольных модулей)", [&](auto& a) {
         int n = argI(a, 0, 120);
-        for (auto& [k, v] : player_.reserve) v = n;
+        for (auto& [k, v] : player_.reserve)
+            v = (k == "flamer") ? n * 10 : ((k == "12ga" || k == "40mm") ? n : n);
         if (auto* w = player_.active()) w->magAmmo = weaponLib_.effective(*w).magSize;
         return "ammo set to " + std::to_string(n);
     });
@@ -208,9 +214,25 @@ void Game::registerCommands() {
         player_.reserve[a[0]] = n;
         return a[0] + " reserve = " + std::to_string(n);
     });
-    C("switch", "switch — сменить оружие (как клавиши 1 и 2)", [&](auto&) {
-        player_.switchWeapon();
-        return "active slot " + std::to_string(player_.activeSlot);
+    C("switch", "switch — выбросить текущее оружие и взять другое (как клавиши 1 и 2)", [&](auto&) {
+        dropAndSwitchWeapon();
+        return "active slot " + std::to_string(player_.activeSlot) +
+               " ground=" + std::to_string(groundWeapons_.size());
+    });
+    C("drop", "drop — бросить оружие на пол (физическое тело)", [&](auto&) -> std::string {
+        auto* w = player_.active();
+        if (!w) return "no active weapon";
+        WeaponInstance old = *w;
+        Camera c = player_.camera();
+        Vec3 right = c.right();
+        Vec3 p = player_.pos + Vec3(0, 0.95f, 0) + c.forward() * 0.45f + right * 0.28f;
+        Vec3 v = player_.vel * 0.85f + Vec3(0, 0.6f, 0) + right * 0.35f;
+        player_.hasWeapon[player_.activeSlot] = false;
+        if (player_.hasWeapon[1 - player_.activeSlot]) player_.switchWeapon();
+        size_t idx = dropWeapon(old, p, v);
+        audio_.play("snd/weapon_drop.ews", 0.55f);
+        return "dropped " + old.defName + " as ground#" + std::to_string(idx) +
+               " body=" + std::to_string(groundWeapons_[idx].bodyId);
     });
     C("reload", "reload — перезарядка", [&](auto&) {
         return player_.reload(weaponLib_) ? "reloading" : "cannot reload";

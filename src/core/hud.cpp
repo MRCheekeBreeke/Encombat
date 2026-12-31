@@ -1,4 +1,5 @@
 #include "hud.hpp"
+#include "game.hpp"
 #include "renderer.hpp"
 #include "text.hpp"
 #include "texture.hpp"
@@ -176,8 +177,10 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
         r.drawRect2D(q.x - 2.5f*s, q.y - 2.5f*s, 5*s, 5*s, c);
         r.drawRect2D(q.x - 1*s, q.y - 1*s, 2*s, 2*s, Color(0.05f,0.06f,0.06f,0.9f));
     }
-    struct GroundWeaponView { WeaponInstance weapon; bool active; float bob; };
-    extern std::vector<GroundWeaponView>* g_groundWeapons;
+    // Game declares g_groundWeapons as std::vector<GroundWeapon>* (game.hpp). This used to be
+    // a locally re-declared look-alike struct with a different object layout; adding fields
+    // to GroundWeapon made the two definitions diverge and walking the vector crashed.
+    extern std::vector<GroundWeapon>* g_groundWeapons;
     if (g_groundWeapons) {
         for (auto& gw : *g_groundWeapons) {
             if (!gw.active) continue;
@@ -399,15 +402,27 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
             text.draw(r, blkX + 9*s, byy + 5*s, on ? "3  MODULE [ACTIVE]" : "3  MODULE", 9*s, on ? accent : dim, false);
             text.drawRight(r, rx - 10*s, byy + 5*s, kind, 9*s, on ? white : dim);
             int cap = p.moduleCap > 0 ? p.moduleCap : (mod->underbarrel == "shotgun" ? 4 :
-                      (mod->underbarrel == "grenade" ? 2 : 4));
-            // Ammo pips sit inside the module strip's own band (left half), clear of text.
-            for (int i = 0; i < cap; ++i) {
-                float frac = clampf(float(p.wModuleAmmo - i), 0.0f, 1.0f);
+                      (mod->underbarrel == "grenade" ? 2 : 100));
+            const char* resNm = mod->underbarrel == "shotgun" ? "12ga" :
+                                (mod->underbarrel == "grenade" ? "40mm" : "flamer");
+            auto rit = p.reserve.find(resNm);
+            int pool = rit != p.reserve.end() ? rit->second : 0;
+            // Module magazine: numeric rounds on the right, pip bar (max 12 pips) inside the band.
+            int pips = cap > 12 ? 12 : cap;
+            float fill = cap > 0 ? float(p.wModuleAmmo) / float(cap) : 0.0f;
+            for (int i = 0; i < pips; ++i) {
+                float frac = clampf(fill * float(pips) - float(i), 0.0f, 1.0f);
                 Color pc(0.28f, 0.32f, 0.30f, 0.9f);
                 Color on2 = on ? accent : Color(0.72f, 0.78f, 0.74f, 0.95f);
-                r.drawRect2D(blkX + 9*s + i * 12*s + 96*s, byy + 16*s, 10*s, 3*s, pc);
-                if (frac > 0.01f) r.drawRect2D(blkX + 9*s + i * 12*s + 96*s, byy + 16*s, 10*s * frac, 3*s, on2);
+                if (p.moduleReloading) on2 = Color(1.0f, 0.82f, 0.35f, 0.95f);
+                r.drawRect2D(blkX + 9*s + i * 9*s + 96*s, byy + 16*s, 7*s, 3*s, pc);
+                if (frac > 0.01f) r.drawRect2D(blkX + 9*s + i * 9*s + 96*s, byy + 16*s, 7*s * frac, 3*s, on2);
             }
+            std::string mtxt = std::to_string(p.wModuleAmmo) + " / " + std::to_string(pool);
+            if (p.moduleReloading) mtxt = "RELOADING";
+            text.drawRight(r, rx - 10*s, byy + 13*s, mtxt, 9*s,
+                           p.moduleReloading ? Color(1.0f, 0.82f, 0.35f) :
+                           (p.wModuleAmmo <= 0 ? Color(1, 0.45f, 0.3f) : (on ? white : dim)));
         }
     } else {
         text.drawRight(r, rx - 12*s, by - 40*s, "NO WEAPON", 18*s, dim);
