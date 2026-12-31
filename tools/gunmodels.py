@@ -875,79 +875,192 @@ def _q_mul(a, b):
             aw*bw - ax*bx - ay*by - az*bz)
 
 
-def _vmodel_anims(pivot, bolt_z, bolt_y, mag_y, slide_len=0.045, has_slide=False, has_bolt=True):
-    """Animation clips for the view model.  Keys only move the parts that exist."""
+def _vmodel_anims(pivot, bolt_z, bolt_y, mag_y, slide_len=0.045, has_slide=False, has_bolt=True,
+                  prof=None):
+    """Animation clips for one view model.  Keys only move the parts that exist.
+
+    Every gun gets its OWN clips: `prof` (built per weapon by _anim_profile) carries the
+    character of this piece - weight, class, caliber, cyclic rate, magazine size, barrel
+    length, break-action / bolt-action / pump / auto - and drives the durations, amplitudes
+    and phases of idle, fire, reload, draw, melee and inspect.  A 7.62 LMG sways heavy and
+    slow, a PDW flicks quick and tight, a break-open shotgun swings its barrel up, a
+    bolt rifle works the handle, and every weapon's inspect has its own roll/tilt/roll-back
+    angles and beat timing."""
+    if prof is None:
+        prof = dict(heavy=0.4, cls='assault_rifle', rpm=650.0, mag=30, caliber=5.56, length=0.8,
+                    phase=0.0, brk=False, bolt_act=False, pump=False, auto=True,
+                    sway=1.0, kick=1.0, roll=1.0, tilt=1.0, inspect_dur=2.0, draw_dur=0.55,
+                    reload_dur=2.0, melee_dur=0.50, magdrop=1.0, seed=0.0)
+    heavy = prof['heavy']
+    sway = prof['sway']; kick = prof['kick']; roll = prof['roll']; tilt = prof['tilt']
+    ph = prof['phase']
+    def jit(k, a):                      # per-weapon jitter keyed on a stable seed
+        return _math.sin(prof['seed'] * (k * 1.73 + 0.37) + k) * a
     anims = []
     # --- idle: subtle breathing sway of the whole gun (loops) -------------------------
-    anims.append(dict(name='idle', dur=4.0, loop=True,
+    idle_dur = 3.2 + 1.6 * (1.0 - min(1.0, prof['rpm'] / 900.0)) + jit(1, 0.25)
+    aidle = 0.0016 * sway * (1.0 + 0.9 * heavy)
+    an = (0.0005 * sway) * (1.0 + 0.6 * heavy)
+    anims.append(dict(name='idle', dur=idle_dur, loop=True,
                       tracks=[(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                                    (1.0, (0.0006, 0.0018, 0.0), _q_axis('x', 0.35)),
-                                    (2.0, (0.0, 0.0, 0.0008), (0, 0, 0, 1)),
-                                    (3.0, (-0.0006, -0.0018, 0.0), _q_axis('x', -0.35)),
-                                    (4.0, (0, 0, 0), (0, 0, 0, 1))])]))
+                                    (idle_dur * 0.25, (0.0004 * sway, aidle, 0.0), _q_axis('x', 0.35 * tilt + jit(2, 0.06))),
+                                    (idle_dur * 0.50, (0.0, 0.0, an + jit(3, 0.0003)), _q_axis('z', jit(4, 0.25))),
+                                    (idle_dur * 0.75, (-0.0004 * sway, -aidle, 0.0), _q_axis('x', -0.35 * tilt + jit(2, 0.06))),
+                                    (idle_dur, (0, 0, 0), (0, 0, 0, 1))])]))
     # --- fire: short sharp kick + bolt/slide travel then return ------------------------
+    # Cyclic-rate aware kick: 500 rpm guns punch slow and hard, 900+ rpm guns snap quick.
+    # 900+ rpm: quick snap (~0.11 s) .. 45 rpm bolt guns / launchers: heavy lurch (~0.21 s).
+    f_dur = max(0.09, min(0.24, 0.105 + 0.07 * (1.0 - min(1.0, prof['rpm'] / 1000.0))
+                                           + 0.055 * heavy + jit(17, 0.012)))
+    kz = (0.016 + 0.006 * heavy) * kick
+    ky = (0.0028 + 0.0022 * heavy) * kick
+    ka = (2.1 + 1.6 * heavy + 0.7 * roll) * kick
     tr = [(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                (0.030, (0.0, 0.0035, 0.020), _q_axis('x', 2.6)),
-                (0.075, (0.0, 0.001, 0.008), _q_axis('x', 0.8)),
-                (0.16, (0, 0, 0), (0, 0, 0, 1))])]
+                (0.030 * (0.85 + 0.3 * heavy), (0.0, ky, kz), _q_axis('x', ka)),
+                (0.075 * (0.85 + 0.3 * heavy), (0.0, ky * 0.28, kz * 0.40), _q_axis('x', ka * 0.30)),
+                (f_dur, (0, 0, 0), (0, 0, 0, 1))])]
     if has_slide:
+        sl = slide_len * (1.0 + 0.25 * heavy + jit(5, 0.08))
         tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
-                         (0.020, (0, bolt_y, bolt_z + slide_len), (0, 0, 0, 1)),
-                         (0.060, (0, bolt_y, bolt_z + slide_len * 0.90), (0, 0, 0, 1)),
+                         (0.020, (0, bolt_y, bolt_z + sl), (0, 0, 0, 1)),
+                         (0.060, (0, bolt_y, bolt_z + sl * 0.90), (0, 0, 0, 1)),
                          (0.090, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
     elif has_bolt:
+        bh = 0.022 + 0.018 * heavy + jit(6, 0.006)
         tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
-                         (0.016, (0, bolt_y, bolt_z + 0.030), (0, 0, 0, 1)),
-                         (0.050, (0, bolt_y, bolt_z + 0.030), (0, 0, 0, 1)),
+                         (0.016, (0, bolt_y, bolt_z + bh), (0, 0, 0, 1)),
+                         (0.050, (0, bolt_y, bolt_z + bh), (0, 0, 0, 1)),
                          (0.080, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
+    pull = 12.0 + 8.0 * heavy
     tr.append((VTR, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                     (0.012, (0, 0, 0), _q_axis('x', 16.0)),
+                     (0.012, (0, 0, 0), _q_axis('x', pull)),
                      (0.060, (0, 0, 0), (0, 0, 0, 1))]))
-    anims.append(dict(name='fire', dur=0.16, loop=False, tracks=tr))
+    anims.append(dict(name='fire', dur=f_dur, loop=False, tracks=tr))
     # --- reload: gun dips, magazine drops, bolt is racked, gun returns ----------------
-    tr = [(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                (0.25, (0.0, -0.035, 0.012), _q_axis('x', -12.0)),
-                (1.35, (0.0, -0.040, 0.016), _q_axis('x', -14.0)),
-                (1.65, (0.0, -0.030, 0.010), _q_axis('x', -8.0)),
-                (2.00, (0, 0, 0), (0, 0, 0, 1))])]
-    tr.append((VMG, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                     (0.20, (0, 0, 0), (0, 0, 0, 1)),
-                     (0.42, (0, -0.16, 0.01), _q_axis('x', 14.0)),
-                     (0.95, (0, -0.16, 0.01), _q_axis('x', 10.0)),
-                     (1.22, (0, 0.012, 0), _q_axis('x', 0.0)),
-                     (1.32, (0, 0, 0), (0, 0, 0, 1)),
-                     (2.0, (0, 0, 0), (0, 0, 0, 1))]))
-    if has_slide:
+    dipY = -(0.026 + 0.020 * heavy + jit(7, 0.005))
+    dipZ = 0.010 + 0.008 * heavy
+    dipA = -(9.0 + 9.0 * heavy + 3.0 * tilt)
+    if prof['brk']:
+        # Break-open shotgun / grenade tube: the barrel block hinges down, no magazine.
+        tr = [(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
+                    (0.25, (0.0, dipY, dipZ), _q_axis('x', dipA)),
+                    (1.35, (0.0, dipY * 1.15, dipZ * 1.1), _q_axis('x', dipA * 1.15)),
+                    (1.65, (0.0, dipY * 0.75, dipZ), _q_axis('x', dipA * 0.6)),
+                    (2.00, (0, 0, 0), (0, 0, 0, 1))])]
+        tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (0.30, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (0.55, (0, bolt_y - 0.02, bolt_z + 0.01), _q_axis('x', 26.0)),
+                         (1.15, (0, bolt_y - 0.02, bolt_z + 0.01), _q_axis('x', 26.0)),
+                         (1.35, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (2.0, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
+    elif prof['bolt_act']:
+        # Bolt-action rifle: the bolt handle is lifted, drawn back and pushed home.
+        tr = [(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
+                    (0.22, (0.0, dipY * 0.6, dipZ), _q_axis('x', dipA * 0.5)),
+                    (0.55, (0.0, dipY * 0.8, dipZ), _q_mul(_q_axis('x', dipA * 0.6), _q_axis('y', 10.0 + 6.0 * roll))),
+                    (1.30, (0.0, dipY * 0.8, dipZ), _q_mul(_q_axis('x', dipA * 0.6), _q_axis('y', 8.0 + 4.0 * roll))),
+                    (1.70, (0.0, dipY * 0.3, dipZ * 0.8), _q_axis('x', dipA * 0.3)),
+                    (2.00, (0, 0, 0), (0, 0, 0, 1))])]
+        tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (0.30, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (0.45, (0, bolt_y + 0.02, bolt_z), _q_axis('y', -40.0)),
+                         (0.75, (0, bolt_y + 0.02, bolt_z + 0.075 + 0.02 * heavy), _q_axis('y', -40.0)),
+                         (1.10, (0, bolt_y + 0.02, bolt_z + 0.075 + 0.02 * heavy), _q_axis('y', -40.0)),
+                         (1.35, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
+                         (2.0, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
+    else:
+        tr = [(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
+                    (0.25, (0.0, dipY, dipZ), _q_axis('x', dipA)),
+                    (1.35, (0.0, dipY * 1.12, dipZ * 1.1), _q_axis('x', dipA * 1.15)),
+                    (1.65, (0.0, dipY * 0.75, dipZ), _q_axis('x', dipA * 0.55)),
+                    (2.00, (0, 0, 0), (0, 0, 0, 1))])]
+        mg_drop = -(0.13 + 0.06 * heavy) * prof['magdrop'] + jit(8, 0.012)
+        mg_up = 0.006 + 0.010 * prof['magdrop']
+        tr.append((VMG, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
+                         (0.20, (0, 0, 0), (0, 0, 0, 1)),
+                         (0.42, (0, mg_drop, 0.01), _q_axis('x', 12.0 + 6.0 * heavy)),
+                         (0.95, (0, mg_drop, 0.01), _q_axis('x', 8.0 + 4.0 * heavy)),
+                         (1.22, (0, mg_up, 0), _q_axis('x', 0.0)),
+                         (1.32, (0, 0, 0), (0, 0, 0, 1)),
+                         (2.0, (0, 0, 0), (0, 0, 0, 1))]))
+    if has_slide and not prof['brk']:
         tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
                          (1.50, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
                          (1.60, (0, bolt_y, bolt_z + slide_len), (0, 0, 0, 1)),
                          (1.72, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
                          (2.0, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
-    elif has_bolt:
+    elif has_bolt and not prof['brk'] and not prof['bolt_act']:
+        rk = 0.026 + 0.022 * heavy + jit(9, 0.004)
         tr.append((VBO, [(0.0, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
                          (1.50, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
-                         (1.58, (0, bolt_y, bolt_z + 0.035), (0, 0, 0, 1)),
+                         (1.58, (0, bolt_y, bolt_z + rk), (0, 0, 0, 1)),
                          (1.68, (0, bolt_y, bolt_z), (0, 0, 0, 1)),
                          (2.0, (0, bolt_y, bolt_z), (0, 0, 0, 1))]))
     anims.append(dict(name='reload', dur=2.0, loop=False, tracks=tr))
     # --- draw / equip: gun swings up from below ---------------------------------------
-    anims.append(dict(name='draw', dur=0.55, loop=False,
-                      tracks=[(VP, [(0.0, (0.01, -0.14, 0.02), _q_axis('x', -38.0)),
-                                    (0.30, (0.0, -0.03, 0.005), _q_axis('x', -8.0)),
-                                    (0.55, (0, 0, 0), (0, 0, 0, 1))])]))
+    dr_dur = prof['draw_dur']
+    dr_y = -(0.11 + 0.06 * heavy + jit(10, 0.01))
+    dr_a = -(30.0 + 16.0 * heavy)
+    anims.append(dict(name='draw', dur=dr_dur, loop=False,
+                      tracks=[(VP, [(0.0, (0.01 * prof['magdrop'], dr_y, 0.02), _q_axis('x', dr_a)),
+                                    (dr_dur * 0.55, (0.0, dr_y * 0.22, 0.005), _q_axis('x', dr_a * 0.2)),
+                                    (dr_dur, (0, 0, 0), (0, 0, 0, 1))])]))
     # --- melee: butt-stroke swipe ------------------------------------------------------
-    anims.append(dict(name='melee', dur=0.50, loop=False,
+    me_dur = prof['melee_dur']
+    sw = 1.0 + 0.55 * heavy + jit(11, 0.12)
+    anims.append(dict(name='melee', dur=me_dur, loop=False,
                       tracks=[(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                                    (0.14, (-0.03, 0.02, -0.05), _q_mul(_q_axis('y', 20.0), _q_axis('x', 12.0))),
-                                    (0.30, (0.05, -0.01, 0.07), _q_mul(_q_axis('y', -28.0), _q_axis('x', -14.0))),
-                                    (0.50, (0, 0, 0), (0, 0, 0, 1))])]))
+                                    (me_dur * 0.28, (-0.03 * sw, 0.02 * sw, -0.05 * sw),
+                                     _q_mul(_q_axis('y', 20.0 * sw), _q_axis('x', 12.0 * sw))),
+                                    (me_dur * 0.60, (0.05 * sw, -0.01 * sw, 0.07 * sw),
+                                     _q_mul(_q_axis('y', -28.0 * sw), _q_axis('x', -14.0 * sw))),
+                                    (me_dur, (0, 0, 0), (0, 0, 0, 1))])]))
     # --- inspect: roll the gun to show the left side ----------------------------------
-    anims.append(dict(name='inspect', dur=2.0, loop=False,
+    in_dur = prof['inspect_dur']
+    y1 = (20.0 + 12.0 * roll + jit(12, 5.0))
+    z1 = (14.0 + 14.0 * tilt * (1.0 + 0.5 * heavy) + jit(13, 4.0))
+    y2 = -(10.0 + 12.0 * roll + jit(14, 5.0))
+    z2 = -(8.0 + 14.0 * tilt * (1.0 + 0.5 * heavy) + jit(15, 4.0))
+    lift = 0.008 + 0.014 * heavy + jit(16, 0.003)
+    pull = 0.012 + 0.016 * heavy
+    anims.append(dict(name='inspect', dur=in_dur, loop=False,
                       tracks=[(VP, [(0.0, (0, 0, 0), (0, 0, 0, 1)),
-                                    (0.6, (0.0, 0.01, 0.02), _q_mul(_q_axis('y', 24.0), _q_axis('z', 18.0))),
-                                    (1.4, (0.0, 0.01, 0.02), _q_mul(_q_axis('y', -16.0), _q_axis('z', -14.0))),
-                                    (2.0, (0, 0, 0), (0, 0, 0, 1))])]))
+                                    (in_dur * 0.30, (0.0, lift, pull), _q_mul(_q_axis('y', y1), _q_axis('z', z1))),
+                                    (in_dur * 0.70, (0.0, lift * 0.8, pull * 0.85), _q_mul(_q_axis('y', y2), _q_axis('z', z2))),
+                                    (in_dur, (0, 0, 0), (0, 0, 0, 1))])]))
     return anims
+
+
+def _anim_profile(name, cls, row, sp, rest):
+    """Per-weapon animation character for _vmodel_anims.  Everything that makes one gun
+    move differently from another lives here: weight (caliber + class), cyclic rate,
+    magazine size (how far the mag has to drop), barrel/overall length, action type
+    (break-open, bolt-action, pump, auto) and a stable per-name seed so every weapon's
+    idle / fire / reload / draw / melee / inspect clips are their OWN, not a shared copy."""
+    cal = float(row[2]); rpm = float(row[9]); mag = int(row[5])
+    heavy = min(1.0, cal / 12.0)
+    rnd = random.Random(_seed(name) ^ 0x2b1f)
+    length = max(0.30, rest['butt'][2] - rest['hand_l'][2])
+    brk = cls == 'shotgun' and sp.get('mag') == 'tube' and not sp.get('pump') or sp.get('revolver', False)
+    bolt_act = cls == 'sniper'
+    pump = bool(sp.get('pump', False))
+    auto = bool(row[10]) if len(row) > 10 else True
+    # Uniqueness knobs: bounded random multipliers keyed on the weapon name.
+    prof = dict(
+        heavy=heavy, cls=cls, rpm=rpm, mag=mag, caliber=cal, length=length,
+        phase=rnd.uniform(0.0, 6.283), brk=brk and not pump, bolt_act=bolt_act, pump=pump,
+        auto=auto,
+        sway=rnd.uniform(0.82, 1.22) * (0.85 + 0.5 * heavy),
+        kick=rnd.uniform(0.86, 1.18),
+        roll=rnd.uniform(0.75, 1.35),
+        tilt=rnd.uniform(0.78, 1.30),
+        magdrop=rnd.uniform(0.88, 1.14) * (0.8 + 0.35 * min(1.0, mag / 30.0)),
+        draw_dur=round(rnd.uniform(0.42, 0.66) + 0.10 * heavy, 3),
+        inspect_dur=round(rnd.uniform(1.7, 2.45) + 0.12 * heavy, 3),
+        melee_dur=round(rnd.uniform(0.40, 0.58) + 0.10 * heavy, 3),
+        seed=rnd.uniform(0.0, 100.0),
+    )
+    return prof
 
 
 def _vmodel_rig(bones_rest):
@@ -1196,8 +1309,10 @@ def build_vmodel(name, cls, row, lod=False):
         'hand_l': (0.0, fore_y, fore_z),
     }
     rig = _vmodel_rig(rest)
+    prof = _anim_profile(name, cls, row, sp, rest)
     rig['anims'] = _vmodel_anims((0, 0, 0), bolt_z, bolt_y, -rh * 0.95,
-                                 slide_len=slide_len, has_slide=has_slide, has_bolt=has_bolt)
+                                 slide_len=slide_len, has_slide=has_slide, has_bolt=has_bolt,
+                                 prof=prof)
     return m, anchors, rig, dict(z_rear=z_rear, recv_z0=recv_z0, recv_z1=recv_z1,
                                  bore=bore, top_h=top_h, rw=rw, rh=rh, grip_z=grip_z,
                                  fore_z=fore_z, fore_y=fore_y, heavy=heavy,
@@ -1217,7 +1332,11 @@ def build_vlauncher(name, sp, cal, row):
             'bolt': (0.0, 0.0, 0.0), 'trigger': (0.0, -0.06, 0.10),
             'mag': (0.0, -0.06, 0.0), 'hand_r': (0.0, -0.08, 0.06), 'hand_l': (0.0, -0.07, -0.18)}
     rig = _vmodel_rig(rest)
-    rig['anims'] = _vmodel_anims((0, 0, 0), 0.0, 0.0, 0.0, has_slide=False, has_bolt=False)
+    prof = _anim_profile(name, 'launcher', row, sp, rest)
+    prof.update(brk=True, bolt_act=False, sway=1.35, roll=0.7, tilt=1.25, draw_dur=0.72,
+                inspect_dur=2.3, melee_dur=0.62, magdrop=1.0)
+    rig['anims'] = _vmodel_anims((0, 0, 0), 0.0, 0.0, 0.0, has_slide=False, has_bolt=False,
+                                 prof=prof)
     return m, anchors, rig, dict(z_rear=z_rear, recv_z0=-0.1, recv_z1=0.2, bore=0.02, top_h=0.08,
                                  rw=0.05, rh=0.05, grip_z=0.1, fore_z=-0.2, fore_y=-0.06,
                                  heavy=0.5, has_slide=False, has_bolt=False, slide_len=0.0,
