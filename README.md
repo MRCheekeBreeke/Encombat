@@ -32,7 +32,9 @@ encombat.exe --data data [--software|--gl] [--windowed|--fullscreen|--borderless
 ```
 
 По умолчанию — полноэкранный режим. Настройки: `data/config.ini`
-(`[video] software/mode/width/height`, `[input] sensitivity`).
+(`[video] renderer = auto|gl|software`, `mode`, `width`, `height`; `[input] sensitivity`).
+Рендерер по умолчанию — аппаратный OpenGL 3.3; если драйвер его не запускает, игра
+автоматически переходит на программный рендерер (причина пишется в `data/encombat.log`).
 
 ## Управление
 

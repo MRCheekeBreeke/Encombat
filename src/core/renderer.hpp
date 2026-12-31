@@ -17,6 +17,12 @@ public:
     // Software (headless) renderer: auxiliary RGBA surfaces addressed by opaque ids.
     // Text atlas glyphs are A8 masks and are registered with format=1.
     unsigned registerSoftSurface(int w, int h, const uint8_t* rgba, bool alphaMask = false);
+    // GL mode: wraps a driver texture name so drawImage2D()/drawMesh() can address it with
+    // the same opaque id namespace the software path uses for its CPU surfaces.
+    unsigned registerRawGLTexture(unsigned glId);
+    // Resolves a draw-time texture handle (manager index, raw GL handle or CPU surface id)
+    // into the actual GL texture name (0 when the texture has no GL object).
+    unsigned glTexture(unsigned texId) const;
     void setCurrentTexture(unsigned texId) { cpuTexId_ = texId; }
     void resize(int w, int h);
     void beginFrame(const Color& clear);
@@ -82,6 +88,8 @@ private:
     std::vector<uint8_t> fb_;
     struct SoftSurface { int w = 0, h = 0; bool alphaMask = false; std::vector<uint8_t> px; };
     std::map<unsigned, SoftSurface> softSurfaces_;
+    std::map<unsigned, unsigned> rawGL_;
+    unsigned nextRawId_ = 0x90000000u;
     unsigned cpuTexId_ = 0;
     unsigned nextSoftId_ = 0x80000000u;
     bool setupShaders();

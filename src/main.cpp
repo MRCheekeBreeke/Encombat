@@ -8,6 +8,7 @@
 #include "core/config.hpp"
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 namespace enc {
@@ -37,8 +38,8 @@ static void printHelp() {
         "ENCOMBAT // 2082\n"
         "Usage: encombat [options]\n"
         "  --data <dir>        data directory (default \"data\")\n"
-        "  --software          force the CPU renderer (default)\n"
-        "  --gl                use the OpenGL 3.3 renderer (falls back to software if unavailable)\n"
+        "  --gl                use the OpenGL 3.3 hardware renderer (default; falls back to CPU)\n"
+        "  --software          force the CPU renderer (slower; for machines without GL 3.3)\n"
         "  --fullscreen        start fullscreen (default from config.ini [video] mode)\n"
         "  --windowed          start windowed\n"
         "  --borderless        start borderless window\n"
@@ -52,8 +53,19 @@ volatile int g_keepMainCppLink = 0;
 int runClientApp(const LaunchArgs& a) {
     if (a.showHelp) { printHelp(); return 0; }
     Config cfg; cfg.load(a.dataDir + "/config.ini");
-    bool software = a.useGL ? false : (a.useSoftware || cfg.getBool("video", "software", true));
-    if (a.useGL) software = false;
+    // Renderer selection. The hardware OpenGL path is preferred (the CPU rasteriser is the
+    // slow fallback): --software forces the CPU, --gl forces hardware, otherwise the config
+    // [video] renderer = auto|gl|software decides (default auto = try OpenGL, and if the
+    // driver cannot start it, fall back to the CPU renderer automatically).
+    // NOTE: the old key `software=true` is ignored on purpose: earlier builds wrote it on
+    // every settings save and would have pinned every existing install to the slow path.
+    bool software;
+    if (a.useSoftware) software = true;
+    else if (a.useGL) software = false;
+    else {
+        std::string sel = lower(cfg.get("video", "renderer", "auto"));
+        software = (sel == "software");
+    }
     int width = a.width > 0 ? a.width : cfg.getInt("video", "width", 1280);
     int height = a.height > 0 ? a.height : cfg.getInt("video", "height", 720);
     if (width < 320) width = 320;
@@ -71,45 +83,65 @@ int runClientApp(const LaunchArgs& a) {
     else if (a.forceFullscreen) mode = DisplayMode::Fullscreen;
     else if (a.forceBorderless) mode = DisplayMode::Borderless;
 
+    // Open the session log before any window/GL work: the OpenGL context and shader errors
+    // happen inside window creation / renderer init and must be in encombat.log even when
+    // the game then falls back to the CPU renderer. Game::init() re-opens the same file in
+    // append mode (Log::init detects it is the same path), so nothing is rotated away.
+    Log::init(a.dataDir + "/encombat.log", "client start (renderer: " + std::string(software ? "software" : "opengl") + ")");
+
     Window win;
-    if (!win.create(width, height, title, mode, software, a.dataDir + "/art/icon.png")) {
-        if (software) {
-            LOGE("software window creation failed");
-            return 1;
-        }
-        LOGE("OpenGL window/context creation failed - falling back to the software renderer");
-        software = true;
+    std::unique_ptr<Game> game;
+    // One full start-up attempt with the requested renderer. If the OpenGL window, context
+    // or shader pipeline cannot start, the caller retries with the CPU renderer: the game
+    // still launches instead of dying with "game init failed".
+    auto attempt = [&](bool useSoftware) -> bool {
         win.destroy();
         win = Window();
-        if (!win.create(width, height, title, mode, true, a.dataDir + "/art/icon.png")) {
-            LOGE("software window creation failed");
-            return 1;
+        if (!win.create(width, height, title, mode, useSoftware, a.dataDir + "/art/icon.png")) {
+            LOGE(std::string("window creation failed (") + (useSoftware ? "software" : "opengl") + ")");
+            return false;
         }
+        g_window = &win;
+        auto g = std::make_unique<Game>();
+        if (!g->init(a.dataDir, false, useSoftware)) {
+            if (!useSoftware) LOGE("OpenGL renderer init failed");
+            g->shutdown();
+            g_window = nullptr;
+            win.destroy();
+            return false;
+        }
+        game = std::move(g);
+        return true;
+    };
+    if (!attempt(software) && !software) {
+        LOGE("falling back to the software renderer (CPU) - performance will be lower");
+        software = true;
+        if (!attempt(true)) { LOGE("software window creation failed"); Log::shutdown(); return 1; }
+    } else if (!game) {
+        Log::shutdown();
+        return 1;
     }
-    g_window = &win;
-    Game game;
-    if (!game.init(a.dataDir, false, software)) { LOGE("game init failed"); return 1; }
     g_onWindowResize = [&](int nw, int nh) {
-        game.onWindowResize(nw, nh);
+        game->onWindowResize(nw, nh);
     };
     if (g_renderer) g_renderer->resize(win.width(), win.height());
-    game.showMenu(MenuScreen::Splash);
+    game->showMenu(MenuScreen::Splash);
     if (mode != DisplayMode::Windowed && win.width() > 0) {
         // The window may have been resized by the fullscreen switch.
         if (g_renderer) g_renderer->resize(win.width(), win.height());
     }
-    if (!a.execCmd.empty()) game.console().execute(a.execCmd);
-    LOGI("main loop starting (" + std::to_string(win.width()) + "x" + std::to_string(win.height()) + ")",
-         "core");
+    if (!a.execCmd.empty()) game->console().execute(a.execCmd);
+    LOGI("main loop starting (" + std::to_string(win.width()) + "x" + std::to_string(win.height()) +
+         ", " + (software ? "software" : "opengl") + " renderer)", "core");
 
     auto last = std::chrono::steady_clock::now();
-    while (!game.wantsQuit() && win.pollEvents()) {
+    while (!game->wantsQuit() && win.pollEvents()) {
         auto now = std::chrono::steady_clock::now();
         float dt = std::min(0.05f, std::chrono::duration<float>(now - last).count());
         last = now;
-        game.handleInput(win.input());
-        game.tick(dt);
-        game.render();
+        game->handleInput(win.input());
+        game->tick(dt);
+        game->render();
         if (software && g_renderer) {
             const uint8_t* fb = g_renderer->framebufferRGBA();
             if (fb) win.presentSoftware(g_renderer->width(), g_renderer->height(), fb);
@@ -120,9 +152,11 @@ int runClientApp(const LaunchArgs& a) {
     }
     LOGI("main loop exited", "core");
     g_onWindowResize = nullptr;
-    game.shutdown();
+    game->shutdown();
+    game.reset();
     win.destroy();
     g_window = nullptr;
+    Log::shutdown();
     return 0;
 }
 
@@ -151,6 +185,7 @@ int runDedicatedServer(const LaunchArgs& a) {
         game.tick(0.001f);
     }
     game.shutdown();
+    Log::shutdown();
     return 0;
 }
 

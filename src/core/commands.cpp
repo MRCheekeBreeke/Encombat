@@ -9,6 +9,7 @@
 #include "audio.hpp"
 #include "log.hpp"
 #include "window.hpp"
+#include "config.hpp"
 #include <filesystem>
 
 namespace enc {
@@ -134,7 +135,13 @@ void Game::registerCommands() {
         return "stance " + a[0];
     });
     C("god", "god — бессмертие", [&](auto&) { god_ = !god_; return god_ ? "god ON" : "god OFF"; });
-    C("noclip", "noclip — полёт", [&](auto&) { noclip_ = !noclip_; return noclip_ ? "noclip ON" : "noclip OFF"; });
+    C("noclip", "noclip — полёт (W/S — по взгляду, Space — вверх, Ctrl — вниз, Shift — ускорение)",
+      [&](auto&) {
+          noclip_ = !noclip_;
+          player_.noclip = noclip_;
+          if (noclip_) { player_.vel = Vec3(0); player_.stance = Stance::Stand; }
+          return noclip_ ? "noclip ON" : "noclip OFF";
+      });
     C("pos", "pos — координаты игрока", [&](auto&) {
         return "pos " + std::to_string(player_.pos.x) + " " + std::to_string(player_.pos.y) + " " + std::to_string(player_.pos.z);
     });
@@ -229,6 +236,17 @@ void Game::registerCommands() {
         saveSettings();
         return "windowed requested";
     });
+    C("renderer", "renderer [auto|gl|software] — выбрать рендерер (вступает в силу после перезапуска)",
+      [&](const std::vector<std::string>& a) -> std::string {
+          std::string cur = g_renderer ? (g_renderer->softwareMode() ? "software" : "gl") : "?";
+          if (a.empty()) return "renderer = " + cur + " (config [video] renderer)";
+          std::string n = lower(a[0]);
+          if (n != "auto" && n != "gl" && n != "software") return "usage: renderer [auto|gl|software]";
+          Config cfg; cfg.load(dataDir_ + "/config.ini");
+          cfg.set("video", "renderer", n);
+          if (!cfg.save(dataDir_ + "/config.ini")) return "could not save config.ini";
+          return "renderer set to " + n + " (current session: " + cur + ", restart to apply)";
+      });
     C("r_apply", "r_apply — применить настройки видео", [&](auto&) {
         applyWindowSettings();
         return "video settings applied";

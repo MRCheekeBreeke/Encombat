@@ -77,7 +77,6 @@ private:
     struct Settings {
         float sensitivity = 1.0f;
         bool fullscreen = false;
-        bool useGL = false;
     } settings_;
     std::string configPath_;
     void saveSettings();

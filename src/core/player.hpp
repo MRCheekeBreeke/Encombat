@@ -36,6 +36,8 @@ struct Player {
     float health = 100.0f, maxHealth = 100.0f;   // never shown on HUD
     float lastDamageTime = -100.0f;
     bool onGround = false;
+    bool noclip = false;          // free flight: no gravity, no capsule collision
+    float noclipSpeed = 1.0f;     // Shift doubles, Ctrl halves
     Stance stance = Stance::Stand;
     bool sprinting = false, ads = false, reloading = false;
     float reloadTimer = 0, fireCooldown = 0, recoilPitch = 0, recoilYaw = 0;

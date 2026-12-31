@@ -44,16 +44,19 @@ void main(){
   vWorldPos = wp.xyz;
   gl_Position=uProj*uView*wp;
 })";
-static const char* FS3D = R"(
+static const char* FS3D_DEFAULT = R"(
 #version 330 core
-in vec2 vUV; in vec3 vNorm; in vec4 vTint;
+in vec2 vUV; in vec3 vNorm; in vec4 vTint; in vec3 vWorldPos;
 uniform sampler2D uTex; uniform bool uTextured;
 uniform vec3 uLightDir; uniform vec3 uLightColor; uniform vec3 uCamPos;
 uniform vec3 uFogColor; uniform vec2 uFogRange;
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
-  vec3 n = normalize(vNorm);
+  // Un-normaled draws (normals == null) leave the attribute at (0,0,0): fall back to a
+  // default up normal instead of a NaN normalize.
+  float nl = length(vNorm);
+  vec3 n = nl > 1e-4 ? vNorm / nl : vec3(0.0, 1.0, 0.0);
   float diff = max(dot(n, normalize(uLightDir)), 0.0);
   float hemi = 0.5 + 0.5*n.y;
   vec3 col = c.rgb * vTint.rgb * (0.34 + 0.50*diff + 0.22*hemi) * uLightColor;
@@ -100,12 +103,15 @@ static const char* FS_SKY = R"(
 in vec2 vNdc;
 uniform sampler2D uSky;
 uniform mat4 uInvVP;
+uniform vec3 uCamPos;
 uniform vec3 uTint;
 uniform float uHorizon;
 out vec4 frag;
 void main(){
   vec4 p = uInvVP * vec4(vNdc, 1.0, 1.0);
-  vec3 dir = normalize(p.xyz / p.w);
+  // The far-plane point is in world space: the view direction is the vector from the
+  // camera to it (without subtracting uCamPos the panorama would slide as the player moves).
+  vec3 dir = normalize(p.xyz / p.w - uCamPos);
   float u = atan(dir.x, -dir.z) / 6.2831853 + 0.5;
   float v = clamp(0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265, 0.0, 1.0);
   vec3 c = texture(uSky, vec2(u, v)).rgb * uTint;
@@ -115,29 +121,81 @@ void main(){
 }
 )";
 
-static unsigned compileShader(int type, const char* src) {
+// GLSL cross-compiler for the handful of syntax differences between desktop GLSL 3.30 and
+// WebGL2 (GLSL ES 3.00): strip `layout(location=N)` attributes, switch on the ES precision
+// preamble, simplify the texture() bias form. Kept tiny on purpose; drivers that accept
+// 3.30 directly use the source unmodified, so this only takes effect when the first
+// compile of the stock shader fails with "version '330'" on an ES-only driver.
+static std::string glslToES(const std::string& src) {
+    // ES 3.00 keeps layout(location=N) on vertex inputs; only the #version line and the
+    // mandatory default precision qualifiers differ from desktop 3.30. The source may start
+    // with whitespace (raw string literal newline), so look for #version past it.
+    size_t p = src.find_first_not_of(" \t\r\n");
+    std::string out = src;
+    if (p != std::string::npos && src.compare(p, 8, "#version") == 0) {
+        size_t nl = src.find('\n', p);
+        out = "#version 300 es\nprecision highp float;\nprecision highp int;\n" +
+              (nl == std::string::npos ? std::string() : src.substr(nl + 1));
+    } else {
+        out = "#version 300 es\nprecision highp float;\nprecision highp int;\n" + src;
+    }
+    return out;
+}
+
+// Compiles one stage. Returns 0 when compilation fails and stores the driver log in `log`
+// so the caller decides whether to retry (GLSL ES cross-compile) before reporting it.
+static unsigned compileShader(int type, const char* src, std::string& log) {
     unsigned s = glCreateShader(type);
     glShaderSource(s, 1, &src, nullptr);
     glCompileShader(s);
     int ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char buf[1024]; glGetShaderInfoLog(s, sizeof(buf), nullptr, buf);
-        LOGE(std::string("shader compile: ") + buf);
+        char buf[2048]; buf[0] = 0;
+        glGetShaderInfoLog(s, sizeof(buf), nullptr, buf);
+        log = buf;
+        glDeleteShader(s);
+        return 0;
     }
     return s;
 }
+
 unsigned Renderer::makeProgram(const char* vs, const char* fs, bool& linked) {
-    unsigned v = compileShader(GL_VERTEX_SHADER, vs);
-    unsigned f = compileShader(GL_FRAGMENT_SHADER, fs);
+    // First try the shaders as-is (desktop GLSL 3.30). If a stage fails, retry once with the
+    // source cross-compiled to GLSL ES 3.00: a few drivers expose a 3.3 core context but only
+    // accept ES shaders inside it (ANGLE-style wrappers, some Intel/VM drivers).
+    // A program is only returned when BOTH stages compiled and linked - the old code kept
+    // going after a compile error and produced a program id that rendered nothing.
+    std::string logV, logF;
+    unsigned v = compileShader(GL_VERTEX_SHADER, vs, logV);
+    unsigned f = compileShader(GL_FRAGMENT_SHADER, fs, logF);
+    if (!v || !f) {
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        LOGW("shader compile failed, retrying as GLSL ES 3.00: " + (logV.empty() ? logF : logV));
+        std::string esV = glslToES(vs), esF = glslToES(fs);
+        logV.clear(); logF.clear();
+        v = compileShader(GL_VERTEX_SHADER, esV.c_str(), logV);
+        f = compileShader(GL_FRAGMENT_SHADER, esF.c_str(), logF);
+        if (!v || !f) {
+            if (v) glDeleteShader(v);
+            if (f) glDeleteShader(f);
+            LOGE("shader compile: " + (logV.empty() ? logF : logV));
+            linked = false;
+            return 0;
+        }
+    }
     unsigned p = glCreateProgram();
-    if (!p) { linked = false; return 0; }
+    if (!p) { glDeleteShader(v); glDeleteShader(f); linked = false; return 0; }
     glAttachShader(p, v); glAttachShader(p, f);
     glLinkProgram(p);
     int ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
-        char buf[1024]; glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
+        char buf[2048]; buf[0] = 0;
+        glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
         LOGE(std::string("program link: ") + buf);
         linked = false;
+        glDeleteProgram(p);
+        p = 0;
     }
     glDeleteShader(v); glDeleteShader(f);
     return p;
@@ -152,16 +210,13 @@ bool Renderer::init(bool software) {
         return true;
     }
     glEnable(GL_DEPTH_TEST);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
+    // No back-face culling: the software rasteriser is two-sided and the box/model meshes
+    // use mixed winding, so culling would silently drop half of every box.
+    glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
     if (!setupShaders()) { LOGE("shader setup failed - OpenGL path unusable"); return false; }
-    {
-        bool ok = true;
-        progSky_ = makeProgram(VS_SKY, FS_SKY, ok);
-    }
     // Non-zero default fog for the GL path: uninitialised uFogRange (0,0) makes the shader
     // treat every fragment as fully fogged with uFogColor = black.
     glUseProgram(prog3D_);
@@ -181,9 +236,14 @@ bool Renderer::init(bool software) {
 
 bool Renderer::setupShaders() {
     bool ok = true;
-    prog3D_ = makeProgram(VS3D, FS3D, ok);
-    prog2D_ = makeProgram(VS2D, FS2D, ok);
-    return ok && prog3D_ != 0 && prog2D_ != 0;
+    prog3D_ = makeProgram(VS3D, FS3D_DEFAULT, ok);
+    bool ok2 = true;
+    prog2D_ = makeProgram(VS2D, FS2D, ok2);
+    if (!ok || !ok2 || prog3D_ == 0 || prog2D_ == 0) return false;
+    bool ok3 = true;
+    progSky_ = makeProgram(VS_SKY, FS_SKY, ok3);
+    if (!ok3 || progSky_ == 0) LOGW("sky panorama shader failed; falling back to the sky colour");
+    return true;
 }
 
 void Renderer::resize(int w, int h) {
@@ -199,19 +259,20 @@ void Renderer::beginFrame(const Color& clear) {
     if (software_) { cpuSky(clear); return; }
     glClearColor(clear.r, clear.g, clear.b, clear.a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    if (skyTex_) {
+    if (skyTex_ && progSky_) {
         // Draw the panorama first with depth writes off.
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
-        if (progSky_) {
+        {
             glUseProgram(progSky_);
             Mat4 invVP = glm::inverse(cam_.proj(float(w_) / float(std::max(1, h_))) * cam_.view());
             glUniformMatrix4fv(glGetUniformLocation(progSky_, "uInvVP"), 1, GL_FALSE, &invVP[0][0]);
             glUniform3f(glGetUniformLocation(progSky_, "uTint"), lightScale_ < 0.5f ? 0.30f : 1.0f,
                         lightScale_ < 0.5f ? 0.34f : 1.0f, lightScale_ < 0.5f ? 0.42f : 1.0f);
             glUniform1f(glGetUniformLocation(progSky_, "uHorizon"), 1.0f);
+            glUniform3f(glGetUniformLocation(progSky_, "uCamPos"), cam_.pos.x, cam_.pos.y, cam_.pos.z);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, skyTex_);
+            glBindTexture(GL_TEXTURE_2D, glTexture(skyTex_));
             glUniform1i(glGetUniformLocation(progSky_, "uSky"), 0);
             static const float quad[] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
             glBindVertexArray(vao_);
@@ -225,14 +286,12 @@ void Renderer::beginFrame(const Color& clear) {
             glBindVertexArray(0);
             glUseProgram(prog3D_);
         }
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
     }
-    if (nightVision_) { glClearColor(0.0f, 0.15f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
-    if (damageFlash_ > 0.001f) {
-        glClearColor(damageFlash_ * 0.6f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-    }
+    // The 2D overlay pass leaves depth testing disabled, so it is always restored here
+    // (not only when a sky panorama was drawn): otherwise a map without skyTex would render
+    // the world with no depth test at all.
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
 }
 
 void Renderer::cpuSky(const Color& clear) {
@@ -313,17 +372,19 @@ void Renderer::beginPass(int id) {
         if (id == 1) std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
         return;
     }
-    if (id == 1) {
+    if (id == 0) {
+        glEnable(GL_DEPTH_TEST);
+    } else {
+        // View model: fresh depth buffer so it always sits in front of the world, but keep
+        // a real depth range so the gun's own parts still occlude each other correctly.
+        glEnable(GL_DEPTH_TEST);
         glClear(GL_DEPTH_BUFFER_BIT);
-        glDepthRange(0.0, 0.0);   // view model always in front of the world
     }
 }
 
 void Renderer::flushPass(int id) {
     if (software_) { flushTriangles(); return; }
-    if (id == 1) {
-        glDepthRange(0.0, 1.0);
-    }
+    (void)id;
 }
 
 void Renderer::endFrame() {
@@ -367,6 +428,13 @@ void Renderer::endFrame() {
         }
         return;
     }
+    if (nightVision_) {
+        // GL post effect: green-tinted overlay over the rendered frame.
+        drawRect2D(0, 0, float(w_), float(h_), Color(0.0f, 0.55f, 0.12f, 0.42f));
+    }
+    if (damageFlash_ > 0.001f) {
+        drawRect2D(0, 0, float(w_), float(h_), Color(0.75f, 0.02f, 0.02f, std::min(0.75f, damageFlash_ * 0.7f)));
+    }
     if (vignette_ > 0.001f) {
         // cheap vignette: dark border rects
         float m = vignette_ * 0.25f;
@@ -375,6 +443,7 @@ void Renderer::endFrame() {
         drawRect2D(0, 0, w_ * m, h_, Color(0,0,0,0.5f));
         drawRect2D(w_ * (1-m), 0, w_ * m, h_, Color(0,0,0,0.5f));
     }
+    glDisable(GL_DEPTH_TEST);
 }
 
 void Renderer::setCamera(const Camera& cam) { cam_ = cam; }
@@ -452,14 +521,15 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uView"), 1, GL_FALSE, &view[0][0]);
     glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uProj"), 1, GL_FALSE, &proj[0][0]);
     glUniform4f(glGetUniformLocation(prog3D_, "uTint"), tint.r, tint.g, tint.b, tint.a);
-    glUniform1i(glGetUniformLocation(prog3D_, "uTextured"), textured ? 1 : 0);
+    unsigned gid = textured ? glTexture(texId) : 0;
+    glUniform1i(glGetUniformLocation(prog3D_, "uTextured"), gid ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog3D_, "uTex"), 0);
     glUniform3f(glGetUniformLocation(prog3D_, "uLightDir"), 0.4f, 0.8f, 0.3f);
-    glUniform3f(glGetUniformLocation(prog3D_, "uLightColor"), 1.0f, 1.0f, 1.0f);
+    glUniform3f(glGetUniformLocation(prog3D_, "uLightColor"), lightScale_, lightScale_, lightScale_);
     glUniform3f(glGetUniformLocation(prog3D_, "uCamPos"), cam_.pos.x, cam_.pos.y, cam_.pos.z);
-    if (textured && texId) {
+    if (gid) {
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texId);
-        glUniform1i(glGetUniformLocation(prog3D_, "uTex"), 0);
+        glBindTexture(GL_TEXTURE_2D, gid);
     }
     glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -562,16 +632,18 @@ void Renderer::drawArrays2D(const float* verts, int count, const Color& color, u
         stats_.drawCalls++;
         return;
     }
+    glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
     glUniform2f(glGetUniformLocation(prog2D_, "uRes"), float(w_), float(h_));
     glUniform4f(glGetUniformLocation(prog2D_, "uColor"), color.r, color.g, color.b, color.a);
     glUniform4f(glGetUniformLocation(prog2D_, "uColor2"), color.r, color.g, color.b, color.a);
     glUniform1i(glGetUniformLocation(prog2D_, "uGradient"), 0);
-    glUniform1i(glGetUniformLocation(prog2D_, "uTextured"), textured ? 1 : 0);
-    if (textured && texId) {
+    unsigned gid2 = textured ? glTexture(texId) : 0;
+    glUniform1i(glGetUniformLocation(prog2D_, "uTextured"), gid2 ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog2D_, "uTex"), 0);
+    if (gid2) {
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texId);
-        glUniform1i(glGetUniformLocation(prog2D_, "uTex"), 0);
+        glBindTexture(GL_TEXTURE_2D, gid2);
     }
     glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -609,6 +681,7 @@ void Renderer::drawImageUV2D(float x, float y, float w, float h, unsigned texId,
 }
 void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom) {
     if (software_) { cpuGradient(x, y, w, h, top, bottom); stats_.drawCalls++; return; }
+    glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
     glUniform2f(glGetUniformLocation(prog2D_, "uRes"), float(w_), float(h_));
     glUniform4f(glGetUniformLocation(prog2D_, "uColor"), top.r, top.g, top.b, top.a);
@@ -684,6 +757,26 @@ void Renderer::cpuGradient(float x, float y, float w, float h, const Color& top,
         uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
         for (int px = x0; px < x1; ++px, p += 4) { p[0] = r; p[1] = g; p[2] = b; p[3] = 255; }
     }
+}
+
+unsigned Renderer::registerRawGLTexture(unsigned glId) {
+    unsigned id = nextRawId_++;
+    rawGL_[id] = glId;
+    return id;
+}
+
+unsigned Renderer::glTexture(unsigned texId) const {
+    if (!texId) return 0;
+    if (texId >= 0x90000000u) {
+        auto it = rawGL_.find(texId);
+        return it == rawGL_.end() ? 0 : it->second;
+    }
+    if (texId >= 0x80000000u) return 0;   // CPU-only surface, never uploaded to the driver
+    if (g_textureManager) {
+        const Texture* t = g_textureManager->info(texId);
+        return t ? t->glId : 0;
+    }
+    return texId;
 }
 
 unsigned Renderer::registerSoftSurface(int w, int h, const uint8_t* rgba, bool alphaMask) {

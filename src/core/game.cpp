@@ -100,7 +100,12 @@ void Game::shutdown() {
     delete g_renderer; g_renderer = nullptr;
     g_grenades = nullptr;
     LOGI("shutdown complete", "core");
-    Log::shutdown();
+    // Drop the console sink before the Game object dies: the window/renderer retry path
+    // logs (window creation) after a failed init, and a stale sink would call into a
+    // destroyed Game. Log::shutdown right here would also be premature: after a failed
+    // OpenGL attempt the fallback attempt calls Log::init again (appends to the same file).
+    Log::setSink(nullptr);
+    if (g_game == this) g_game = nullptr;
 }
 
 void Game::saveSettings() {
@@ -108,7 +113,6 @@ void Game::saveSettings() {
     Config cfg; cfg.load(configPath_);
     cfg.setFloat("input", "sensitivity", settings_.sensitivity);
     cfg.set("video", "mode", settings_.fullscreen ? "fullscreen" : "windowed");
-    cfg.setBool("video", "software", settings_.useGL ? false : true);
     if (!cfg.save(configPath_)) LOGW("could not save " + configPath_, "config");
     else LOGI("settings saved to " + configPath_, "config");
 }
@@ -152,6 +156,7 @@ bool Game::startMap(const std::string& name) {
     paused_ = false;
     menus_.show(MenuScreen::None);
     player_ = Player{};
+    player_.noclip = noclip_;                              // keep the console 'noclip' state across map loads
     player_.pos = world_.spawnPos(0) - Vec3(0, 1.7f, 0);   // spawn points are eye positions
     player_.eyeBlend = player_.eyeHeight();
     player_.yaw = world_.spawnYaw(0);

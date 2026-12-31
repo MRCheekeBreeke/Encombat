@@ -42,6 +42,7 @@ typedef float GLfloat; typedef double GLdouble; typedef char GLchar; typedef ptr
 #define GL_REPEAT 0x2901
 #define GL_UNPACK_ALIGNMENT 0x0CF5
 #define GL_RGBA 0x1908
+#define GL_RGBA8 0x8058
 #define GL_ALPHA 0x1906
 #define GL_UNSIGNED_BYTE 0x1401
 #define GL_TEXTURE_COMPONENTS 0x0D56

@@ -204,6 +204,55 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (stance != Stance::Stand && fitsAt(world, Stance::Stand)) blockedStand = false;
     sprinting = allowInput && input.down(Key::Shift) && !ads && stance == Stance::Stand && onGround;
 
+    // Noclip: free flight along the full look direction (including pitch), no gravity and
+    // no collision. Space rises, Ctrl sinks, Shift boosts. This is handled before the normal
+    // capsule integration so toggling noclip on/off never leaves stale velocity or stance.
+    if (noclip) {
+        Vec3 look = camera().forward();
+        Vec3 flat(-std::sin(yaw), 0, -std::cos(yaw));
+        Vec3 rgt(std::cos(yaw), 0, -std::sin(yaw));
+        Vec3 wish(0);
+        if (allowInput) {
+            if (input.down(Key::W)) wish += look;
+            if (input.down(Key::S)) wish -= look;
+            if (input.down(Key::D)) wish += rgt;
+            if (input.down(Key::A)) wish -= rgt;
+            if (input.down(Key::Space)) wish += Vec3(0, 1, 0);
+            if (input.down(Key::Ctrl) || input.down(Key::CtrlLeft) || input.down(Key::CtrlRight)) wish -= Vec3(0, 1, 0);
+        }
+        float sp = 14.0f * noclipSpeed * (input.down(Key::Shift) ? 2.5f : 1.0f);
+        if (glm::length(wish) > 0.001f) wish = glm::normalize(wish) * sp;
+        vel = glm::mix(vel, wish, std::min(1.0f, dt * 10.0f));
+        pos += vel * dt;
+        pos.y = clampf(pos.y, -80.0f, 500.0f);
+        if (pos.x > 4000.0f) pos.x = 4000.0f;  if (pos.x < -4000.0f) pos.x = -4000.0f;
+        if (pos.z > 4000.0f) pos.z = 4000.0f;  if (pos.z < -4000.0f) pos.z = -4000.0f;
+        onGround = false;
+        sprinting = false;
+        eyeBlend = lerpf(eyeBlend, eyeHeight(), std::min(1.0f, dt * 12.0f));
+        landDip = lerpf(landDip, 0.0f, std::min(1.0f, dt * 10.0f));
+        jumpBuffer = 0.0f;
+        // Actions still work while flying (fire, reload, grenades, melee, weapon switch).
+        if (allowInput) {
+            ads = input.mouseDown(MouseBtn::Right);
+            if (input.pressed(Key::Num1) || input.pressed(Key::Num2)) switchWeapon();
+            if (input.pressed(Key::R)) reload(lib);
+            if (input.pressed(Key::G)) throwGrenade(false, fx);
+            if (input.pressed(Key::Q)) throwGrenade(true, fx);
+            if (input.pressed(Key::E)) { meleeTimer = 0.35f; audio.play("snd/melee.ews", 0.9f); }
+            if (input.mouseDown(MouseBtn::Left) || input.mousePressed(MouseBtn::Left)) {
+                WeaponInstance* w = active();
+                if (w) {
+                    const WeaponDef* d = lib.get(w->defName);
+                    if (d && (d->automatic || input.mousePressed(MouseBtn::Left))) fire(lib, ball, fx, audio, now);
+                }
+            }
+        }
+        adsBlend = lerpf(adsBlend, ads ? 1.0f : 0.0f, std::min(1.0f, dt * 10.0f));
+        (void)flat;
+        return;
+    }
+
     // Movement
     float speed = stance == Stance::Prone ? 1.5f : (stance == Stance::Crouch ? 3.0f : (sprinting ? 7.2f : 4.8f));
     if (ads) speed *= 0.6f;

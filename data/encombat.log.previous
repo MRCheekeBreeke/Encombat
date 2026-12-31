@@ -1,0 +1,38 @@
+============================================================
+ ENCOMBAT // 2082 - session log
+ started: 2026-12-31 01:21:59
+ renderer: software
+============================================================
+2026-12-31 01:21:59.997 [INFO] [core] Encombat starting (dedicated=no, renderer=software)
+2026-12-31 01:21:59.997 [INFO] [input] sensitivity = 1.000000
+2026-12-31 01:21:59.997 [INFO] [video] window mode = windowed
+2026-12-31 01:21:59.998 [INFO] [core] [lua] Encombat Lua 5.4 ready // 2082 protocols loaded
+2026-12-31 01:21:59.998 [INFO] [weapons] arsenal: 76 weapons, 38 attachments
+2026-12-31 01:22:00.007 [INFO] [core] archive loaded: data/assets.epk (50 entries)
+2026-12-31 01:22:00.010 [INFO] [core] Renderer initialised (software framebuffer 1280x720)
+2026-12-31 01:22:00.032 [INFO] [core] font loaded: data/fonts/russo-one.ttf glyphs=354
+2026-12-31 01:22:00.055 [INFO] [core] font loaded: data/fonts/tektur-bold.ttf glyphs=354
+2026-12-31 01:22:00.068 [INFO] [core] font loaded: data/fonts/orbitron.ttf glyphs=354
+2026-12-31 01:22:00.147 [INFO] [core] init complete
+2026-12-31 01:22:00.179 [INFO] [world] loaded map 'Полигон' boxes=111 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:00.179 [INFO] [game] spawned on proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:00.179 [INFO] [world] loaded map 'Полигон' boxes=111 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:00.179 [INFO] [game] spawned on proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:00.179 [INFO] [game] scavenged 6 rounds of 5.56x45
+2026-12-31 01:22:00.179 [INFO] [world] loaded map 'Участок города' boxes=281 props=5 weapons=0 spawns=2 targets=0 bounds=-60.000000..60.000000 x -60.000000..60.000000
+2026-12-31 01:22:00.179 [INFO] [game] spawned on city_block at 0.000000,0.000000,50.000000
+2026-12-31 01:22:00.411 [INFO] [world] loaded map 'Лесной-горный ландшафт' boxes=534 props=3 weapons=0 spawns=2 targets=0 bounds=-77.000000..80.000000 x -68.000000..64.000000
+2026-12-31 01:22:00.411 [INFO] [game] spawned on forest_mountain at 0.000000,0.000000,55.000000
+2026-12-31 01:22:00.711 [INFO] [world] loaded map 'Ночной полигон' boxes=113 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:00.711 [INFO] [game] spawned on night_proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:00.893 [INFO] [world] loaded map 'Полигон' boxes=111 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:00.893 [INFO] [game] spawned on proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:01.073 [INFO] [world] loaded map 'Военная база' boxes=104 props=5 weapons=0 spawns=2 targets=0 bounds=-60.000000..60.000000 x -60.000000..60.000000
+2026-12-31 01:22:01.073 [INFO] [game] spawned on winter_base at 0.000000,0.000000,45.000000
+2026-12-31 01:22:01.849 [INFO] [world] loaded map 'Полигон' boxes=111 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:01.849 [INFO] [game] spawned on proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:02.186 [INFO] [world] loaded map 'Ночной полигон' boxes=113 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:02.186 [INFO] [game] spawned on night_proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:02.360 [INFO] [world] loaded map 'Полигон' boxes=111 props=7 weapons=76 spawns=2 targets=12 bounds=-40.500000..40.500000 x -40.500000..40.500000
+2026-12-31 01:22:02.360 [INFO] [game] spawned on proving_ground at 0.000000,0.000000,32.000000
+2026-12-31 01:22:02.365 [INFO] [core] shutdown complete

@@ -64,6 +64,9 @@
 #ifndef GL_CLAMP_TO_EDGE
   #define GL_CLAMP_TO_EDGE 0x812F
 #endif
+#ifndef GL_RGBA8
+  #define GL_RGBA8 0x8058
+#endif
 #ifndef GL_FRAMEBUFFER
   #define GL_FRAMEBUFFER 0x8D40
 #endif

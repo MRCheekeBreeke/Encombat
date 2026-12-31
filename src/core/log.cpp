@@ -29,6 +29,11 @@ namespace {
 std::mutex g_logMutex;
 FILE* g_logFile = nullptr;
 bool g_stdoutConsole = false;
+// Path this process already opened. A second Log::init() for the same file (renderer
+// fallback: OpenGL attempt fails -> software attempt re-inits the game) must APPEND to the
+// same session log instead of rotating it away, otherwise the reason for the fallback (the
+// shader/GL error) disappears from the file the player sends.
+std::string g_sessionPath;
 
 // Translate the process exit code into a human readable reason for crash reports.
 const char* exceptionReason(unsigned long code) {
@@ -144,18 +149,21 @@ std::string Log::levelName(Level l) {
 void Log::init(const std::string& path, const std::string& header) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (g_logFile) { std::fclose(g_logFile); g_logFile = nullptr; }
+    const bool sameSession = (path == g_sessionPath && !path.empty());
     path_ = path;
-    lines_.clear();
     level_ = Level::Debug;
     echo_ = true;
     fileEnabled_ = true;
-    sessionErrors_ = 0;
-    sessionWarnings_ = 0;
+    if (!sameSession) {
+        lines_.clear();
+        sessionErrors_ = 0;
+        sessionWarnings_ = 0;
+    }
     attachStdoutIfPossible();
     enableCrashHandlers();
     // Keep the previous session as encombat.previous.log so a crash log is not overwritten
-    // before the player sends it.
-    if (fileExists(path)) {
+    // before the player sends it. Skipped when this process already owns the file.
+    if (!sameSession && fileExists(path)) {
         std::string prev = path + ".previous";
         std::remove(prev.c_str());
         std::rename(path.c_str(), prev.c_str());
@@ -166,7 +174,7 @@ void Log::init(const std::string& path, const std::string& header) {
         std::string dir = path.substr(0, slash);
         if (!dir.empty() && !fileExists(dir)) ensureDir(dir);
     }
-    g_logFile = std::fopen(path.c_str(), "wb");
+    g_logFile = std::fopen(path.c_str(), sameSession ? "ab" : "wb");
     if (!g_logFile) {
         // Last resort: log next to the executable / in the working directory.
         size_t slash2 = path.find_last_of("/\\");
@@ -175,9 +183,11 @@ void Log::init(const std::string& path, const std::string& header) {
         g_logFile = std::fopen(path_.c_str(), "wb");
     }
     if (g_logFile) {
+        g_sessionPath = path;
         std::time_t t = std::time(nullptr);
         char ts[64] = {};
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+        if (sameSession) std::fprintf(g_logFile, "\n---- same-process re-init (renderer/fallback) ----\n");
         std::fprintf(g_logFile, "============================================================\n");
         std::fprintf(g_logFile, " ENCOMBAT // 2082 - session log\n");
         std::fprintf(g_logFile, " started: %s\n", ts);

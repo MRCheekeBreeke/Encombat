@@ -28,9 +28,9 @@ encombat_server.exe - dedicated server (UDP 27015, console on stdin)
 
 Usage:
   encombat.exe                     start in menu
-  encombat.exe --software          force CPU renderer (default)
-  encombat.exe --gl                hardware OpenGL 3.3 path (needs a GL 3.3 driver;
-                                   falls back to software automatically if unavailable)
+  encombat.exe --gl                hardware OpenGL 3.3 renderer (default; falls back to
+                                   the CPU renderer automatically if the driver cannot do 3.3)
+  encombat.exe --software          force the CPU renderer (much slower, for old PCs/VMs)
   encombat.exe --data <dir>        data directory (default "data")
   encombat.exe --exec "map city_block"  run console command at start
   encombat.exe --windowed | --fullscreen | --borderless
@@ -41,17 +41,18 @@ Keys:
   Mouse look / fire   RMB aim   R reload   E melee
   G frag   Q flashbang   F pickup / scavenge   N night vision (night maps)
   1 / 2 switch weapon   ~ console   F1 test maps   F3 FPS   Esc menu
+  Console: `noclip` = free flight (W/S along view, Space up, Ctrl down, Shift faster)
 
 Mouse: raw relative input (no Windows pointer acceleration). Sensitivity can be
 tuned in data/config.ini:
   [input]
   sensitivity = 1.0        (0.1 .. 5.0)
 
-Renderer notes: the default build renders with the built-in CPU rasteriser and
-presents frames through GDI, so it works on any Windows 10/11 machine without
-OpenGL 3.3 drivers or GPU. --gl uses the hardware renderer when the driver
-supports OpenGL 3.3, otherwise the game falls back to software (see
-data/encombat.log for the reason).
+Renderer notes: by default the game uses the hardware OpenGL 3.3 renderer. If the
+driver cannot start it (no GL 3.3, GDI Generic fallback, shader failure) the game
+automatically restarts the session on the built-in CPU rasteriser (GDI presentation)
+and logs the reason to data/encombat.log. Use --software to force the CPU path, or
+--gl to require the hardware path. data/config.ini [video] renderer = auto|gl|software.
 ''')
     # Windowless launchers: `start ""` detaches the GUI process, so no console window
     # is left hovering behind the game (the old run.bat kept a black cmd box open).
