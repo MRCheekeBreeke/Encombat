@@ -576,12 +576,34 @@ void Game::handleConsoleInput(Input& input) {
     if (wheel != 0.0f) console_.mouseWheel(wheel);
 
     // --- mouse: click to place caret, drag to select (input and transcript).
-    float mx = input.mouseX(), my = input.mouseY();
+    bool mouseUsed = false;
     if (console_.fullOpen) {
-        if (input.mousePressed(MouseBtn::Left)) console_.mousePress(mx, my);
-        else if (input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) console_.mouseDrag(mx, my);
-        else if (!input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) console_.mouseRelease();
+        float mx = input.mouseX(), my = input.mouseY();
+        if (input.mousePressed(MouseBtn::Left)) {
+            console_.mousePress(mx, my);
+            mouseUsed = true;
+        } else if (input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) {
+            console_.mouseDrag(mx, my);
+            mouseUsed = true;
+        } else if (input.mouseDown(MouseBtn::Left) && console_.hitsInput(mx, my)) {
+            // The press was consumed by the window (focus click / first click after capture):
+            // keep the caret under the pointer while the button is held.
+            console_.mousePress(mx, my);
+            mouseUsed = true;
+        } else if (!input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) {
+            console_.mouseRelease();
+        } else if (input.mousePressed(MouseBtn::Right)) {
+            // Right click with something selected copies it; otherwise selects the word under
+            // the cursor and copies it.
+            if (console_.hasOutputSelection() || console_.hasSelection()) {
+                if (console_.copySelection()) { input.requestCopy(console_.clipboard); console_.copyNotice = true; }
+            } else if (console_.selectWordAtPoint(mx, my)) {
+                if (console_.copySelection()) { input.requestCopy(console_.clipboard); console_.copyNotice = true; }
+            }
+            mouseUsed = true;
+        }
     }
+    if (mouseUsed) input.consumePresses();
 }
 
 void Game::handleInput(Input& input) {

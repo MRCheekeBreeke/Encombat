@@ -620,6 +620,15 @@ void Console::selectWordAt(int line, int col) {
     draggingOut = false;
 }
 
+bool Console::selectWordAtPoint(float x, float y) {
+    if (!lay.valid || shown_.empty()) return false;
+    int idx = outIdxAtY(y);
+    if (idx < 0) return false;
+    int col = colAtX(idx, x, lay.fontSize, lay.x);
+    selectWordAt(idx, col);
+    return hasOutputSelection();
+}
+
 bool Console::copySelection() {
     if (hasOutputSelection()) {
         clipboard = selectedOutputText();

@@ -129,6 +129,7 @@ public:
     void beginOutputSelect(int line, int col);
     void dragOutputSelect(int line, int col);
     void selectWordAt(int line, int col);
+    bool selectWordAtPoint(float x, float y);   // double-click / right-click helper
 
     // Mouse hit-testing uses the layout captured by the last render() call.
     void mousePress(float x, float y);
