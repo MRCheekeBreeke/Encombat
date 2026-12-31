@@ -238,7 +238,12 @@ void Game::registerCommands() {
         player_.reserve[a[0]] = n;
         return a[0] + " reserve = " + std::to_string(n);
     });
-    C("switch", "switch — выбросить текущее оружие и взять другое (как клавиши 1 и 2)", [&](auto&) {
+    C("switch", "switch — сменить оружие в руках (как клавиши 1 и 2), старое остаётся в слоте", [&](auto&) {
+        player_.switchWeapon();
+        return "active slot " + std::to_string(player_.activeSlot) +
+               " ground=" + std::to_string(groundWeapons_.size());
+    });
+    C("switchdrop", "switchdrop — выбросить текущее оружие и взять другое (как старая клавиша 1/2)", [&](auto&) {
         dropAndSwitchWeapon();
         return "active slot " + std::to_string(player_.activeSlot) +
                " ground=" + std::to_string(groundWeapons_.size());

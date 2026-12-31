@@ -429,6 +429,16 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     }
     // Grenades + stance (bottom left)
     text.draw(r, 26*s, H - 52*s, "G  FRAG " + std::to_string(p.fragCount) + "   Q  FLASH " + std::to_string(p.flashCount), 13*s, dim);
+    // A grenade in the hand: the fuse is burning - show how close it is to going off.
+    if (p.grenadeHeld) {
+        float k = p.grenadeDrift();                    // 0 = just pulled, 1 = about to blow
+        float bx = 26*s, by = H - 34*s, bw = 120*s, bh = 7*s;
+        r.drawRect2D(bx, by, bw, bh, Color(0.02f, 0.03f, 0.04f, 0.70f));
+        Color c = k > 0.72f ? Color(1.0f, 0.25f, 0.15f) : (k > 0.45f ? Color(1.0f, 0.78f, 0.25f) : Color(0.75f, 0.85f, 0.45f));
+        float pulse = k > 0.72f ? (0.65f + 0.35f * std::sin(now * 26.0f)) : 1.0f;
+        r.drawRect2D(bx, by, bw * std::max(0.03f, k), bh, Color(c.r, c.g, c.b, pulse));
+        text.draw(r, bx + bw + 10*s, by - 4*s, p.grenadeHeldFlash ? "FLASH" : "FRAG", 11*s, c);
+    }
     const char* st = p.stance == Stance::Prone ? "PRONE" : (p.stance == Stance::Crouch ? "CROUCH" : "STAND");
     text.draw(r, 26*s, H - 32*s, std::string(st) + (p.nightVision ? "   [NV ON]" : ""), 12*s, p.nightVision ? accent : dim);
     if (world.targetCount() > 0) {

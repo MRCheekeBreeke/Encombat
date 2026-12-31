@@ -73,6 +73,7 @@ public:
     WeaponLibrary& weapons() { return weaponLib_; }
     Menus& menus() { return menus_; }
     std::vector<GroundWeapon>& groundWeapons() { return groundWeapons_; }
+    std::vector<Grenade>& grenades() { return grenades_; }
     // Drops a weapon into the world as a physical body (used on weapon switch and when
     // swapping a picked-up gun for the one in hand). Returns the new ground entry's index.
     size_t dropWeapon(const WeaponInstance& w, const Vec3& pos, const Vec3& vel);

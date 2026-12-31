@@ -51,6 +51,13 @@ Camera Player::camera() const {
     return c;
 }
 
+void Player::startDraw(bool moduleSwap) {
+    drawAnimT = 0.0f;
+    moduleSwapAnim = moduleSwap;
+    idleTime = 0.0f;
+    inspectTimer = 0.0f;
+}
+
 void Player::giveWeapon(const WeaponInstance& w, int slot) {
     int s = slot;
     if (s < 0 || s > 1) {
@@ -64,6 +71,7 @@ void Player::giveWeapon(const WeaponInstance& w, int slot) {
     moduleReloading = false; moduleReloadTimer = 0; moduleCooldown = 0;
     moduleReloadStart = moduleReloadEnd = moduleReloadBolt = false;
     moduleInit = false;
+    startDraw(false);
 }
 
 void Player::switchWeapon() {
@@ -76,6 +84,7 @@ void Player::switchWeapon() {
     moduleReloadStart = moduleReloadEnd = moduleReloadBolt = false;
     moduleInit = false;
     switchSoundTimer = 0.05f;
+    startDraw(false);
 }
 
 // ---- underbarrel module supply ------------------------------------------------------
@@ -117,6 +126,7 @@ bool Player::reloadModule(const WeaponLibrary& lib, AudioEngine& audio) {
     if (pool <= 0) return false;
     moduleReloading = true;
     moduleReloadTimer = (m->underbarrel == "shotgun") ? 1.9f : (m->underbarrel == "grenade" ? 2.2f : 1.6f);
+    moduleReloadLen = moduleReloadTimer;
     moduleReloadStart = moduleReloadEnd = moduleReloadBolt = true;
     (void)audio;
     return true;
@@ -131,13 +141,19 @@ bool Player::reload(const WeaponLibrary& lib) {
     if (w->magAmmo >= mag) return false;
     int& res = reserve[d->ammoName];
     if (res <= 0) return false;
+    // Tactical reload: there is still a round in the chamber (magAmmo > 0), so the reload
+    // is a plain magazine swap - no bolt rack, and slightly quicker.  An empty magazine
+    // forces the full cycle (rack the bolt after the new mag goes in).
+    reloadTactical = w->magAmmo > 0;
     reloading = true;
-    reloadTimer = d->reloadTime;
-    reloadAnimLen = d->reloadTime;
+    reloadTimer = reloadTactical ? d->reloadTime * 0.80f : d->reloadTime;
+    reloadAnimLen = reloadTimer;
+    idleTime = 0.0f;
+    inspectTimer = 0.0f;
     // Reload sounds fire from update() at the right moments (mag out / mag in / bolt rack).
     reloadStartSound = true;
     reloadEndSound = true;
-    reloadBoltSound = true;
+    reloadBoltSound = !reloadTactical;
     return true;
 }
 
@@ -206,6 +222,8 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
     (void)now;
     WeaponInstance* w = active();
     if (!w || reloading || fireCooldown > 0) return;
+    // A grenade in the hand occupies it: no trigger work until the throw (or the bang).
+    if (grenadeHeld) return;
     const WeaponDef* d = lib.get(w->defName);
     if (!d) return;
     // Key "3" switched the trigger to the underbarrel module: fire that instead of the
@@ -230,6 +248,8 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
     w->magAmmo--;
     fireCooldown = 60.0f / float(d->fireRateRPM);
     fireAnimT = 0.0f;
+    idleTime = 0.0f;
+    inspectTimer = 0.0f;
     WeaponLibrary::Effective eff = lib.effective(*w);
     Camera c = camera();
     Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
@@ -299,8 +319,49 @@ void Player::throwGrenade(bool flash, ParticleSystem* fx) {
     g.fuse = flash ? 1.8f : 2.5f;
     extern std::vector<Grenade>* g_grenades;   // defined in game.cpp (same namespace enc)
     if (g_grenades) g_grenades->push_back(g);
-    if (fx) fx->spawnMuzzleFlash(g.pos, c.forward());
+    // A thrown grenade leaves a puff of dust, not a muzzle flash: the old call lit the
+    // whole view up for a frame like a rifle shot.
+    if (fx) fx->spawn(ParticleKind::Smoke, g.pos, c.forward() * 0.6f + Vec3(0, 0.2f, 0), 0.45f);
     if (g_audio) g_audio->play("snd/pin_pull.ews", 0.7f, randf(0.95f, 1.05f));
+}
+
+bool Player::startGrenadeHold(bool flash) {
+    if (grenadeHeld) return true;
+    if (flash ? flashCount <= 0 : fragCount <= 0) return false;
+    if (reloading || moduleReloading) return false;   // hands are busy with a magazine
+    grenadeHeld = true;
+    grenadeHeldFlash = flash;
+    grenadeHoldT = 0.0f;
+    cookFuse = flash ? 1.8f : 2.5f;
+    idleTime = 0.0f;
+    inspectTimer = 0.0f;
+    // Pin pulled: no gunfire, no toggle chatter while the hand holds a live grenade.
+    if (g_audio) g_audio->play("snd/pin_pull.ews", 0.7f, randf(0.95f, 1.05f));
+    return true;
+}
+
+void Player::releaseGrenade(ParticleSystem* fx) {
+    if (!grenadeHeld) return;
+    bool flash = grenadeHeldFlash;
+    // The fuse keeps running after the throw: a grenade cooked in the hand detonates at
+    // whatever is left of its fuse, so holding it long makes the throw arrive "hot".
+    float fuse = std::max(0.05f, cookFuse);
+    grenadeHeld = false;
+    grenadeHoldT = 0.0f;
+    cookFuse = 0.0f;
+    if (flash ? flashCount <= 0 : fragCount <= 0) return;
+    if (flash) flashCount--; else fragCount--;
+    Camera c = camera();
+    Grenade g;
+    g.pos = c.pos + c.forward() * 0.6f;
+    g.vel = c.forward() * 15.0f + Vec3(0, 3.0f, 0);
+    g.angVel = Vec3(randf(-8,8), randf(-8,8), randf(-8,8));
+    g.flash = flash;
+    g.fuse = fuse;
+    extern std::vector<Grenade>* g_grenades;   // defined in game.cpp (same namespace enc)
+    if (g_grenades) g_grenades->push_back(g);
+    if (fx) fx->spawn(ParticleKind::Smoke, g.pos, c.forward() * 0.6f + Vec3(0, 0.2f, 0), 0.45f);
+    if (g_audio) g_audio->play("snd/melee.ews", 0.55f, randf(0.95f, 1.05f));
 }
 
 void Player::update(float dt, float now, Input& input, World& world,
@@ -314,6 +375,46 @@ void Player::update(float dt, float now, Input& input, World& world,
     recoilYaw = lerpf(recoilYaw, 0.0f, std::min(1.0f, dt * 9.0f));
     meleeTimer = std::max(0.0f, meleeTimer - dt);
     moduleCooldown = std::max(0.0f, moduleCooldown - dt);
+    // --- view-model one-shot clips and the idle -> inspect timer -----------------------
+    if (drawAnimT >= 0.0f) {
+        drawAnimT += dt;
+        if (drawAnimT > 0.60f) { drawAnimT = -1.0f; moduleSwapAnim = false; }
+    }
+    if (inspectTimer > 0.0f) {
+        inspectTimer -= dt;
+        if (inspectTimer < 0.0f) inspectTimer = 0.0f;
+    }
+    // Any action at all breaks the idle pose: moving, aiming, sprinting or a jump.
+    if (glm::length(Vec2(vel.x, vel.z)) > 0.6f || ads || sprinting || !onGround) {
+        idleTime = 0.0f;
+        inspectTimer = 0.0f;
+    }
+    // Idle clock: resets on any action, and once it passes 14 s the gun is inspected.
+    idleTime += dt;
+    if (idleTime > 14.0f && inspectTimer <= 0.0f && !reloading && !grenadeHeld && meleeTimer <= 0.0f && drawAnimT < 0.0f) {
+        inspectTimer = 2.0f;
+        idleTime = 0.0f;   // the next inspect needs another 14 s of quiet
+    }
+    // --- grenade in the hand: releasing G/Q throws it (checked before the cook tick so the
+    //     throw always wins the frame the button comes up); the fuse burns down meanwhile
+    //     and too long a hold goes off in the hand.
+    if (grenadeHeld && !input.down(Key::G) && !input.down(Key::Q)) releaseGrenade(fx);
+    if (grenadeHeld) {
+        grenadeHoldT += dt;
+        cookFuse -= dt;
+        if (cookFuse <= 0.0f) {
+            // The grenade goes off in the hand: Game reads this flag this frame and runs
+            // the full explosion (damage, particles, light, sound) at the player's feet.
+            bool wasFlash = grenadeHeldFlash;
+            grenadeBlowupPending = true;
+            grenadeBlowupFlash = wasFlash;
+            grenadeHeld = false;
+            grenadeHoldT = 0.0f;
+            cookFuse = 0.0f;
+            if (wasFlash) { if (flashCount > 0) flashCount--; }
+            else { if (fragCount > 0) fragCount--; grenadeBlowups++; }
+        }
+    }
     // Underbarrel modules (shotgun / grenade launcher / flamethrower): a real magazine
     // fed from the module's own reserve pool. Nothing regenerates on its own - the
     // player reloads the module with R while it is on the trigger (key 3), exactly like
@@ -415,6 +516,10 @@ void Player::update(float dt, float now, Input& input, World& world,
         float sens = 0.0008f * sensScale * (ads ? 0.55f : 1.0f);
         yaw -= input.mouseDX() * sens;
         pitch = clampf(pitch - input.mouseDY() * sens, -1.45f, 1.45f);
+        if (std::abs(input.mouseDX()) + std::abs(input.mouseDY()) > 0.5f) {
+            idleTime = 0.0f;
+            inspectTimer = 0.0f;
+        }
     }
 
     // Stance. Changing stance never teleports the player: pos is the feet position and the
@@ -508,11 +613,13 @@ void Player::update(float dt, float now, Input& input, World& world,
         if (allowInput) {
             ads = input.mouseDown(MouseBtn::Right);
             if (input.pressed(Key::Num1) || input.pressed(Key::Num2)) { if (onSwitchRequest) onSwitchRequest(); else switchWeapon(); }
-            if (input.pressed(Key::Num3)) toggleUnderbarrel(lib);
-            if (input.pressed(Key::R)) { if (underbarrelActive) reloadModule(lib, audio); else reload(lib); }
-            if (input.pressed(Key::G)) throwGrenade(false, fx);
-            if (input.pressed(Key::Q)) throwGrenade(true, fx);
-            if (input.pressed(Key::E)) { meleeTimer = 0.35f; audio.play("snd/melee.ews", 0.9f, randf(0.95f, 1.06f)); }
+            if (input.pressed(Key::Num3)) { if (toggleUnderbarrel(lib)) startDraw(true); }
+            if (input.pressed(Key::R) && !grenadeHeld) { if (underbarrelActive) reloadModule(lib, audio); else reload(lib); }
+            // Grenades: hold G/Q to cradle a live grenade in the left hand, release to throw.
+            // A held frag cooks down and detonates in the hand if it is not thrown in time.
+            if (input.pressed(Key::G) && !grenadeHeld) startGrenadeHold(false);
+            if (input.pressed(Key::Q) && !grenadeHeld) startGrenadeHold(true);
+            if (input.pressed(Key::E)) { meleeTimer = 0.35f; audio.play("snd/melee.ews", 0.9f, randf(0.95f, 1.06f)); idleTime = 0.0f; }
             if (input.mouseDown(MouseBtn::Left) || input.mousePressed(MouseBtn::Left)) {
                 WeaponInstance* w = active();
                 if (w) {
@@ -661,11 +768,12 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (allowInput) {
         ads = input.mouseDown(MouseBtn::Right) && !sprinting;
         if (input.pressed(Key::Num1) || input.pressed(Key::Num2)) { if (onSwitchRequest) onSwitchRequest(); else switchWeapon(); }
-        if (input.pressed(Key::Num3)) toggleUnderbarrel(lib);
-        if (input.pressed(Key::R)) { if (underbarrelActive) reloadModule(lib, audio); else reload(lib); }
-        if (input.pressed(Key::G)) throwGrenade(false, fx);
-        if (input.pressed(Key::Q)) throwGrenade(true, fx);
-        if (input.pressed(Key::E)) { meleeTimer = 0.35f; audio.play("snd/melee.ews", 0.9f, randf(0.95f, 1.06f)); }
+        if (input.pressed(Key::Num3)) { if (toggleUnderbarrel(lib)) startDraw(true); }
+        if (input.pressed(Key::R) && !grenadeHeld) { if (underbarrelActive) reloadModule(lib, audio); else reload(lib); }
+        if (input.pressed(Key::G) && !grenadeHeld) startGrenadeHold(false);
+        if (input.pressed(Key::Q) && !grenadeHeld) startGrenadeHold(true);
+        if (grenadeHeld && !input.down(Key::G) && !input.down(Key::Q)) releaseGrenade(fx);
+        if (input.pressed(Key::E)) { meleeTimer = 0.35f; audio.play("snd/melee.ews", 0.9f, randf(0.95f, 1.06f)); idleTime = 0.0f; }
         if (input.mouseDown(MouseBtn::Left) || (input.mousePressed(MouseBtn::Left))) {
             WeaponInstance* w = active();
             if (w) {
@@ -733,6 +841,61 @@ bool Player::toggleUnderbarrel(const WeaponLibrary& lib) {
     return true;
 }
 
+// A small lathe mesh for the grenade held in the left hand: an olive "egg" body with a
+// dark fuze head and a bright safety lever, drawn in the hand's own transform.  The world
+// model of the same grenade is a box pair (see Game::render); this is only what the player
+// sees in their glove while the pin is pulled.
+static void drawHeldGrenade(Renderer& r, const Mat4& gm, const Color& body, const Color& metal) {
+    struct Prof { float r, y; };
+    static const Prof prof[] = {
+        {0.0000f, -0.0340f}, {0.0150f, -0.0320f}, {0.0230f, -0.0240f}, {0.0260f, -0.0100f},
+        {0.0260f,  0.0040f}, {0.0210f,  0.0150f}, {0.0150f,  0.0210f}, {0.0150f,  0.0270f},
+        {0.0090f,  0.0270f}, {0.0090f,  0.0360f}, {0.0000f,  0.0360f}
+    };
+    const int np = int(sizeof(prof) / sizeof(prof[0]));
+    const int seg = 12;
+    auto emitBand = [&](int i0, int i1, const Color& c) {
+        std::vector<float> v, n;
+        v.reserve(size_t(seg) * 18); n.reserve(size_t(seg) * 18);
+        for (int sIdx = 0; sIdx < seg; ++sIdx) {
+            float a0 = 2.0f * 3.14159265f * float(sIdx) / float(seg);
+            float a1 = 2.0f * 3.14159265f * float(sIdx + 1) / float(seg);
+            auto P = [&](float a, float rr, float y) { return Vec3(std::cos(a) * rr, y, std::sin(a) * rr); };
+            Vec3 p0 = P(a0, prof[i0].r, prof[i0].y), p1 = P(a1, prof[i0].r, prof[i0].y);
+            Vec3 p2 = P(a1, prof[i1].r, prof[i1].y), p3 = P(a0, prof[i1].r, prof[i1].y);
+            float dr = prof[i1].r - prof[i0].r, dy = prof[i1].y - prof[i0].y;
+            Vec3 nrm = glm::normalize(Vec3(0.0f, -dr, dy));
+            if (prof[i1].r < 1e-5f) nrm = Vec3(0, 1, 0);
+            if (prof[i0].r < 1e-5f) nrm = Vec3(0, -1, 0);
+            Vec3 tri[6] = {p0, p1, p2, p0, p2, p3};
+            for (int k = 0; k < 6; ++k) { v.push_back(tri[k].x); v.push_back(tri[k].y); v.push_back(tri[k].z);
+                                          n.push_back(nrm.x); n.push_back(nrm.y); n.push_back(nrm.z); }
+        }
+        r.drawMesh(v.data(), int(v.size() / 3), nullptr, n.data(), gm, c, 0, false);
+    };
+    for (int i = 0; i + 1 < np; ++i) {
+        bool head = prof[i].y >= 0.021f - 1e-4f;
+        emitBand(i, i + 1, head ? Color(0.17f, 0.17f, 0.15f) : body);
+    }
+    // Fuze head + safety lever down the right-hand side.
+    r.drawBoxModel(Vec3(0, 0.040f, 0), Vec3(0.017f, 0.010f, 0.017f), gm, Color(0.55f, 0.55f, 0.52f));
+    r.drawBoxModel(Vec3(0.018f, 0.010f, 0), Vec3(0.006f, 0.058f, 0.012f), gm, metal);
+}
+
+// ---------------------------------------------------------------------------------------
+// View model: pose + placement
+//
+// Two layers live here:
+//   * Player::viewPose()   - skeleton clip stack (idle -> inspect -> draw -> reload -> fire
+//                            -> melee) sampled into per-bone model-space matrices.
+//   * Player::renderViewModel() - where the weapon sits in front of the eye (hip / ADS),
+//                            sway, sprint cant, recoil punch and the hands.
+//
+// Weapon space used by the models: +X = right, +Y = up, -Z = forward (barrel down -Z),
+// origin in the receiver.  Everything below is authored in that space and scaled by
+// `scale` before it reaches the camera.
+// ---------------------------------------------------------------------------------------
+
 void Player::viewPose(const Model* model, std::vector<Mat4>& outWorld) const {
     if (!model || model->bones.empty()) return;
     std::vector<Vec3> basePos(model->bones.size());
@@ -752,25 +915,64 @@ void Player::viewPose(const Model* model, std::vector<Mat4>& outWorld) const {
             baseRot[i] = glm::normalize(glm::mix(qa, qb, weight));
         }
     };
-    // idle sway is the looping base layer
+    // 1. Idle sway is the looping base layer for everything else.
     if (const Animation* aIdle = model->findAnim("idle")) applyClip(aIdle, viewTime, 1.0f);
-    if (reloading) {
-        if (const Animation* aReload = model->findAnim("reload"); aReload && reloadAnimLen > 0.01f) {
-            // the clip is authored for 2.0 s; stretch it to the weapon's actual reload time
-            float played = std::max(0.0f, reloadAnimLen - reloadTimer);
-            float t = played * (aReload->duration / reloadAnimLen);
-            float fade = std::min(1.0f, std::min(played / 0.14f, reloadTimer / 0.14f));
-            applyClip(aReload, t, fade);
+
+    // 2. Inspect: a slow one-shot that starts after a long quiet spell (idleTime) and rolls
+    //    the gun over so the left side shows.  It cancels the moment the player acts.
+    bool playingInspect = false;
+    if (inspectTimer > 0.0f) {
+        if (const Animation* aIns = model->findAnim("inspect")) {
+            float played = aIns->duration - inspectTimer;
+            float w = std::min(1.0f, std::min(played / 0.20f, inspectTimer / 0.20f));
+            applyClip(aIns, played, w);
+            playingInspect = true;
         }
     }
-    // fire kick: one-shot, re-triggered by fire() (fireAnimT reset there, advanced in update)
+
+    // 3. Draw / equip: the gun swings up from below (weapon switch), or the hands hand the
+    //    gun over to the underbarrel module and back (key 3, moduleSwapAnim).
+    if (drawAnimT >= 0.0f) {
+        if (const Animation* aDraw = model->findAnim("draw")) {
+            float t = std::min(aDraw->duration, drawAnimT * (aDraw->duration / 0.55f));
+            applyClip(aDraw, t, std::min(1.0f, drawAnimT / 0.06f));   // 60 ms fade-in
+        }
+    }
+
+    // 4. Reload: replaces the idle layer while it runs (the clip is authored for 2.0 s and
+    //    stretched to the weapon's real reload time).  Tactical reloads (a round still in
+    //    the chamber) play the first part only: mag swap, no bolt rack.
+    {
+        bool modReload = underbarrelActive && moduleReloading;
+        if (reloading || modReload) {
+            if (const Animation* aReload = model->findAnim("reload")) {
+                float len = modReload ? moduleReloadLen : reloadAnimLen;
+                float left = modReload ? moduleReloadTimer : reloadTimer;
+                bool tactical = modReload ? true : reloadTactical;
+                if (len > 0.01f) {
+                    float played = std::max(0.0f, len - left);
+                    float t = played * (aReload->duration / len);
+                    // Tactical: stop before the bolt rack (the clip racks at 1.50..1.72 of 2.0 s).
+                    if (tactical) t = std::min(t, aReload->duration * 0.72f);
+                    float fade = std::min(1.0f, std::min(played / 0.14f, left / 0.14f));
+                    applyClip(aReload, t, fade);
+                }
+            }
+        }
+    }
+
+    // 5. Fire kick: one-shot, re-triggered by fire() (fireAnimT reset there, advanced in
+    //    update).  Damped while reloading so the two clips do not fight.
     if (const Animation* aFire = model->findAnim("fire"); aFire && fireAnimT >= 0.0f && fireAnimT <= aFire->duration)
         applyClip(aFire, fireAnimT, reloading ? 0.35f : 1.0f);
+
+    // 6. Melee butt-stroke.
     if (const Animation* aMelee = model->findAnim("melee"); aMelee && meleeTimer > 0.0f) {
         float played = 0.35f - meleeTimer;
         float t = std::min(aMelee->duration, played * (aMelee->duration / 0.35f));
         applyClip(aMelee, t, 1.0f);
     }
+    (void)playingInspect;
     model->poseToWorld(basePos, baseRot, outWorld);
 }
 
@@ -785,18 +987,9 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     // the back of the receiver instead of the magnified view).
     if (scopeActive(lib)) return;
 
-    // The view model lives in a rigid "weapon space" bolted to the camera. The gun mesh AND
-    // every attachment share the same viewModel matrix, so modules follow the weapon through
-    // every camera pitch/yaw, bob and reload as one solid piece.
-    // Weapon space: +X = right, +Y = up, -Z = forward (the barrel points down -Z).
     Camera c = camera();
     Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
 
-    // Attachment positions come from the per-weapon anchor table authored alongside the
-    // mesh (tools/gunmodels.py -> mounts=muzzle:...|optic:...). Every weapon therefore has
-    // its own mount points: a box magazine sits in the magazine well of that gun, an optic
-    // on its own rail, a grip under its own handguard. Falls back to mesh fractions only
-    // if a definition carries no anchor table.
     const Model* model = models.load(d->model);
     Vec3 bmin(-0.03f, -0.05f, -0.35f), bmax(0.03f, 0.05f, 0.35f);
     if (model) { bmin = model->boundsMin; bmax = model->boundsMax; }
@@ -804,9 +997,9 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     const float len = zRear - zFront;
     const float yTop = bmax.y, yBot = bmin.y;
     const bool pistol = d->cls == WeaponClass::Pistol || d->cls == WeaponClass::MachinePistol;
-    // View-model scale: long guns fill the lower-right corner at ~0.46; pistols stay
-    // compact so they read as a sidearm rather than a sawn-off rifle.
-    const float scale = pistol ? 0.42f : (d->cls == WeaponClass::Launcher ? 0.42f : 0.46f);
+    // View-model scale: the gun fills a good part of the lower-right of the frame at hip.
+    // Pistols and launchers stay a little smaller so they read as sidearms / tubes.
+    const float scale = pistol ? 0.62f : (d->cls == WeaponClass::Launcher ? 0.58f : 0.72f);
 
     // Which sight the player looks through: the fitted optic's window, or the iron sights.
     const AttachmentDef* optic = nullptr;
@@ -815,86 +1008,158 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
         if (ad && ad->slot == AttachSlot::Optic) { optic = ad; break; }
     }
     auto anchor = [&](const char* key, AttachSlot sl, Vec3& out) -> bool {
+        (void)sl;
         if (d->hasMount(key, out)) { out *= scale; return true; }
         return false;
     };
-    // Height of the sight line above the weapon origin (scaled): the optic's own optical
-    // axis (its mount anchor plus the eyepiece height authored in tools/gunmodels.py) or
-    // the top of the iron-sight posts. Aiming lifts/lowers the gun so this line lies on
-    // the camera axis, which is where the crosshair sits.
-    //   iron sights: the front/rear posts sit 0.026 above the rail, so the line is
-    //                0.014 above the anchor.
-    //   optic:       each optic class has its own window height in tools/gunmodels.py.
+    // Sight line height above the weapon origin (scaled) - the ADS placement lines this
+    // up with the eye so the player looks straight through the optic / iron sights.
     float sightLocalY;
     Vec3 optAnchor(0);
     if (!d->hasMount("optic", optAnchor)) optAnchor = Vec3(0, yTop + 0.010f, zFront + len * 0.34f);
     if (!optic) {
         sightLocalY = (optAnchor.y + 0.014f) * scale;
     } else if (optic->category == "red_dot" || optic->category == "holo") {
-        sightLocalY = (optAnchor.y + 0.0366f) * scale;                    // centre of the window
+        sightLocalY = (optAnchor.y + 0.0366f) * scale;
     } else if (optic->category == "prismatic" || optic->category == "hybrid") {
-        sightLocalY = (optAnchor.y + 0.028f) * scale;                    // scope optical axis
+        sightLocalY = (optAnchor.y + 0.028f) * scale;
     } else if (optic->category == "thermal") {
-        sightLocalY = (optAnchor.y + 0.030f) * scale;                    // thermal axis
+        sightLocalY = (optAnchor.y + 0.030f) * scale;
     } else {
         sightLocalY = (optAnchor.y + 0.020f) * scale;
     }
 
-    const float bobAmp = 0.006f * (1.0f - adsBlend) + 0.004f * (sprinting ? 1.0f : 0.0f);
+    // ---- placement --------------------------------------------------------------------
+    // Hip: the gun sits low-right and close, so the receiver, magazine and both arms are
+    // clearly in frame (the old 0.20,-0.21,0.58 pose buried it in the corner).
+    const float bobAmp = 0.005f * (1.0f - adsBlend) + 0.004f * (sprinting ? 1.0f : 0.0f);
     const float bob = std::sin(bobPhase) * bobAmp;
     const float bobV = std::cos(bobPhase * 2.0f) * bobAmp * 0.6f;
-    // Hip position: gun held low and to the right. ADS: bore/sight line on the eye line.
-    Vec3 hip(0.20f, -0.21f, 0.58f);
-    // ADS puts the sight line on the eye line. The eye sits `adsEyeRelief` behind the optic's
-    // own origin along the weapon axis, i.e. over the receiver: at that point the eye looks
-    // straight through the optic with the receiver receding below it, and the buttstock
-    // (z > receiver rear) falls behind the camera and is clipped by the near plane. Putting
-    // the eye at the butt plate instead parks the camera *inside* the stock, whose inner
-    // walls filled the lower half of the screen as a brown box.
-    // Long guns: eye on the receiver, `adsEyeRelief` behind the sight, so the stock falls
-    // behind the camera and is near-clipped. Sidearms/launchers are held at arm's length with
-    // the eye clear of the rear of the gun (the cheek-weld rule would press the eye against
-    // the slide and the gun would vanish behind the near plane).
+    Vec3 hip(0.155f, -0.175f, 0.415f);
+    // ADS: put the sight line on the eye line.  The eye sits just behind the REAR OF THE
+    // RECEIVER (the "butt" bone's rest z, i.e. where the stock meets the receiver), not
+    // behind the butt plate and not over the receiver: behind the butt plate the eye stares
+    // at the stock's end plate, and over the receiver the eye ends up INSIDE the gun and
+    // the near plane slices it in half (the old "scope cuts the weapon" bug).  From the
+    // receiver rear the stock falls behind the camera and is near-clipped, while the top
+    // of the receiver, the sight and both hands stay in front of the eye.
+    // The eye is kept at least 0.16 (weapon units) behind the optic mount so the sight
+    // never collides with the near plane.  Sidearms / launchers are held at arm's length.
+    float buttZ = zRear - 0.10f;
+    if (model) {
+        const int bb = model->findBone("butt");
+        if (bb >= 0) buttZ = model->bones[size_t(bb)].restPos.z;
+    }
     float adsZ;
     if (pistol || d->cls == WeaponClass::Launcher) {
-        adsZ = zRear * scale + 0.12f;
+        adsZ = zRear * scale + 0.22f;
     } else {
-        adsZ = (optAnchor.z + 0.17f) * scale;
+        adsZ = (buttZ + 0.115f) * scale;
     }
-    Vec3 adsPos(0.0f, -sightLocalY, glm::clamp(adsZ, 0.06f, 0.62f));
+    // Never let the sight come closer to the eye than the near plane can take: the optic
+    // sits optAnchor.z (weapon units, -Z forward) ahead of the weapon origin, so its camera
+    // distance is adsZ + optAnchor.z * scale and must stay >= 0.20 m.
+    const float minEye = 0.20f - optAnchor.z * scale;
+    adsZ = std::max(adsZ, minEye);
+    // Aiming down a tube (launcher) keeps the tube below the eye line.
+    Vec3 adsPos(0.0f, -sightLocalY, glm::clamp(adsZ, 0.12f, 0.95f));
     Vec3 rel = glm::mix(hip, adsPos, adsBlend);
     Vec3 base = c.pos + fwd * rel.z + right * (rel.x + bob)
-              + up * (rel.y + bobV + (reloading ? 0.15f : 0.0f));
+              + up * (rel.y + bobV + (reloading ? 0.05f : 0.0f));
     Mat4 basis = Mat4(1.0f);
     basis[0] = Vec4(right, 0);
     basis[1] = Vec4(up, 0);
     basis[2] = Vec4(-fwd, 0);
     basis[3] = Vec4(base, 1);
     Mat4 vm = basis * glm::scale(Mat4(1.0f), Vec3(scale));
-    if (reloading) vm = vm * glm::rotate(Mat4(1.0f), -0.35f, Vec3(1, 0, 0));
+    // Reload dip: a small rotation in weapon space, not a huge one.
+    if (reloading) vm = vm * glm::rotate(Mat4(1.0f), -0.22f, Vec3(1, 0, 0));
     // Sprinting: the weapon is canted down and away from the centre.
     if (sprinting) vm = vm * glm::rotate(Mat4(1.0f), 0.22f, Vec3(0, 1, 0)) * glm::rotate(Mat4(1.0f), 0.10f, Vec3(1, 0, 0));
+    // Hold the gun slightly rolled at hip so the left side (and the hand there) reads.
+    vm = vm * glm::rotate(Mat4(1.0f), 0.06f * (1.0f - adsBlend), Vec3(0, 0, 1));
 
-    // --- v2 view-model pose: the skeleton's own clips drive the gun mesh (and the hands
-    // model, which is bound to the same bone names). Idle is the looping base; reload
-    // replaces it while reloading; fire and melee are short one-shot clips on top.
+    // ---- pose ---------------------------------------------------------------------------
     std::vector<Mat4> poseWorld;
     const bool skinned = model && !model->bones.empty() && model->submeshes[0].skinned();
     if (skinned) viewPose(model, poseWorld);
+    Mat4 handLWorld(1.0f);        // weapon-space transform of the left hand (grenade cradle)
+    Mat4 modelSpace = vm;         // model space = view transform * animated root bone
+    const int rootBone = model ? model->findBone("root") : -1;
+    if (skinned && rootBone >= 0 && size_t(rootBone) < poseWorld.size())
+        modelSpace = vm * poseWorld[size_t(rootBone)];
 
-    // v2 models carry real materials (mid-tone textures), so the view-model tint stays near
-    // 1.0 instead of the 1.42 boost the old vertex-coloured meshes needed.
     if (model) {
         if (skinned && poseWorld.size() == model->bones.size()) {
             models.drawPose(model, poseWorld, vm, Color(1.06f, 1.06f, 1.10f, 1));
-            // Hands: c_arms_<skin>.emd carries the view model's bone names, so the same pose
-            // puts each hand on this weapon's grip / handguard.
             const Model* arms = models.load("models/c_arms_marine.emd");
             if (arms && !arms->bones.empty()) {
                 std::vector<Mat4> aw(arms->bones.size(), Mat4(1.0f));
                 for (size_t i = 0; i < arms->bones.size(); ++i) {
                     const int gb = model->findBone(arms->bones[i].name);
                     if (gb >= 0 && size_t(gb) < poseWorld.size()) aw[i] = poseWorld[size_t(gb)];
+                }
+                // --- left hand contact -------------------------------------------------
+                // The left hand is a separate rigid mesh bound to `hand_l`.  Three states
+                // move it off the handguard so it visibly does the work instead of the
+                // magazine / grenade floating on its own:
+                //   * reload  - rides the magazine: down out of the well with the mag,
+                //               back up with the new one;
+                //   * grenade - the gun lowers and rolls left while the left hand comes off
+                //               the fore-end and cradles the live grenade in front of the eye;
+                //   * module swap (key 3) - a quick tug on the underbarrel, then back.
+                Mat4 handOffset = Mat4(1.0f);
+                const int hl = model->findBone("hand_l");
+                const int mg = model->findBone("mag");
+                if (hl >= 0 && size_t(hl) < aw.size()) {
+                    float rx = 0.0f, ry = 0.0f, rz = 0.0f, tx = 0.0f, ty = 0.0f, tz = 0.0f;
+                    float roll = 0.0f;
+                    bool move = false;
+                    {
+                        bool modReload = underbarrelActive && moduleReloading;
+                        if (reloading || modReload) {
+                            float len = modReload ? moduleReloadLen : reloadAnimLen;
+                            float left = modReload ? moduleReloadTimer : reloadTimer;
+                            if (len > 0.01f) {
+                                float u = 1.0f - clampf(left / len, 0.0f, 1.0f);   // 0..1 through
+                                // Follow the magazine: out 0.10..0.42, dwell, in 0.60..0.80.
+                                float outT = clampf((u - 0.08f) / 0.20f, 0.0f, 1.0f);
+                                float inT = clampf((u - 0.62f) / 0.22f, 0.0f, 1.0f);
+                                float k = outT * (1.0f - inT);
+                                if (mg >= 0 && size_t(mg) < poseWorld.size()) {
+                                    // The mag bone carries the drop, so the hand just has to
+                                    // land on the mag's origin and follow it down.
+                                    Vec3 magLocal = Vec3(poseWorld[size_t(mg)][3]) - Vec3(poseWorld[size_t(hl)][3]);
+                                    handOffset = glm::translate(Mat4(1.0f), magLocal * k);
+                                    move = k > 0.001f;
+                                }
+                            }
+                        }
+                    }
+                    if (grenadeHeld) {
+                        // Cradle: the left hand leaves the handguard and comes back towards
+                        // the eye (+Z) and down, palm rolled up, holding the grenade.
+                        auto e = [](float t) { return t * t * (3.0f - 2.0f * t); };
+                        float k = e(clampf(grenadeHoldT / 0.22f, 0.0f, 1.0f));
+                        // hand_l rests under the fore-end; pull it down-right and towards
+                        // the camera so it reads in the lower-left of the frame.
+                        handOffset = glm::translate(Mat4(1.0f), Vec3(-0.155f, -0.085f, 0.150f) * k)
+                                   * glm::rotate(Mat4(1.0f), -k * 0.75f, Vec3(1, 0, 0))
+                                   * glm::rotate(Mat4(1.0f), k * 0.50f, Vec3(0, 0, 1));
+                        move = true;
+                    } else if (moduleSwapAnim && drawAnimT >= 0.0f) {
+                        // Key 3: the left hand snaps down to the underbarrel module to work
+                        // the changeover, then comes back up to the fore-end (both ways).
+                        float u = clampf(drawAnimT / 0.55f, 0.0f, 1.0f);
+                        float k = std::sin(u * 3.14159f);
+                        handOffset = glm::translate(Mat4(1.0f), Vec3(0.0f, -0.048f, -0.055f) * k)
+                                   * glm::rotate(Mat4(1.0f), k * 0.35f, Vec3(1, 0, 0));
+                        move = true;
+                    }
+                    if (move) aw[size_t(hl)] = poseWorld[size_t(hl)] * handOffset;
+                    handLWorld = aw[size_t(hl)];
+
+                    (void)rx; (void)ry; (void)rz; (void)tx; (void)ty; (void)tz; (void)roll;
                 }
                 models.drawPose(arms, aw, vm, Color(1.0f, 1.0f, 1.0f, 1));
             }
@@ -904,7 +1169,17 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     } else {
         r.drawBoxModel(Vec3(0, 0, 0), Vec3(0.06f, 0.09f, len), vm, Color(0.22f, 0.24f, 0.26f));
     }
-
+    // The grenade in the left hand (while G / Q is held): a small olive body that appears
+    // in the hand as the pin is pulled and rides the hand bone until the throw.
+    if (grenadeHeld) {
+        float k = clampf(grenadeHoldT / 0.22f, 0.0f, 1.0f);
+        // Held a hand's breadth above the palm (the hand mesh's origin is the palm centre,
+        // the cradling rotation turned the palm up).
+        Mat4 gm = vm * handLWorld * glm::translate(Mat4(1.0f), Vec3(0.0f, 0.064f, -0.022f))
+                * glm::scale(Mat4(1.0f), Vec3(1.12f));
+        Color body = grenadeHeldFlash ? Color(0.82f, 0.84f, 0.90f) : Color(0.21f, 0.27f, 0.16f);
+        if (k > 0.05f) drawHeldGrenade(r, gm, body, Color(0.62f, 0.63f, 0.60f));
+    }
     auto mountPos = [&](AttachSlot sl) -> Vec3 {
         Vec3 p;
         switch (sl) {
@@ -945,14 +1220,14 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     if (!hasOptic && !d->hasMount("optic", fs)) {
         float frontZ = zFront + 0.06f;
         float rearZ = zRear - 0.10f;
-        r.drawBoxModel(Vec3(0, yTop + 0.014f, frontZ), Vec3(0.010f, 0.028f, 0.012f), vm, ironCol);
-        r.drawBoxModel(Vec3(-0.013f, yTop + 0.016f, frontZ), Vec3(0.006f, 0.032f, 0.016f), vm, Color(0.07f, 0.07f, 0.08f));
-        r.drawBoxModel(Vec3( 0.013f, yTop + 0.016f, frontZ), Vec3(0.006f, 0.032f, 0.016f), vm, Color(0.07f, 0.07f, 0.08f));
-        if (adsBlend > 0.2f) r.drawBoxModel(Vec3(0, yTop + 0.020f, frontZ + 0.008f), Vec3(0.004f, 0.004f, 0.002f), vm, dotCol);
-        r.drawBoxModel(Vec3(0, yTop + 0.008f, rearZ), Vec3(0.030f, 0.016f, 0.014f), vm, ironCol);
-        r.drawBoxModel(Vec3(-0.011f, yTop + 0.020f, rearZ), Vec3(0.008f, 0.022f, 0.014f), vm, Color(0.07f, 0.07f, 0.08f));
-        r.drawBoxModel(Vec3( 0.011f, yTop + 0.020f, rearZ), Vec3(0.008f, 0.022f, 0.014f), vm, Color(0.07f, 0.07f, 0.08f));
-        if (adsBlend > 0.2f) r.drawBoxModel(Vec3(0, yTop + 0.018f, rearZ + 0.008f), Vec3(0.004f, 0.004f, 0.002f), vm, dotCol);
+        r.drawBoxModel(Vec3(0, yTop + 0.014f, frontZ), Vec3(0.010f, 0.028f, 0.012f), modelSpace, ironCol);
+        r.drawBoxModel(Vec3(-0.013f, yTop + 0.016f, frontZ), Vec3(0.006f, 0.032f, 0.016f), modelSpace, Color(0.07f, 0.07f, 0.08f));
+        r.drawBoxModel(Vec3( 0.013f, yTop + 0.016f, frontZ), Vec3(0.006f, 0.032f, 0.016f), modelSpace, Color(0.07f, 0.07f, 0.08f));
+        if (adsBlend > 0.2f) r.drawBoxModel(Vec3(0, yTop + 0.020f, frontZ + 0.008f), Vec3(0.004f, 0.004f, 0.002f), modelSpace, dotCol);
+        r.drawBoxModel(Vec3(0, yTop + 0.008f, rearZ), Vec3(0.030f, 0.016f, 0.014f), modelSpace, ironCol);
+        r.drawBoxModel(Vec3(-0.011f, yTop + 0.020f, rearZ), Vec3(0.008f, 0.022f, 0.014f), modelSpace, Color(0.07f, 0.07f, 0.08f));
+        r.drawBoxModel(Vec3( 0.011f, yTop + 0.020f, rearZ), Vec3(0.008f, 0.022f, 0.014f), modelSpace, Color(0.07f, 0.07f, 0.08f));
+        if (adsBlend > 0.2f) r.drawBoxModel(Vec3(0, yTop + 0.018f, rearZ + 0.008f), Vec3(0.004f, 0.004f, 0.002f), modelSpace, dotCol);
     }
 
     // Every fitted attachment is drawn as its own 3-D model at this weapon's mount point:
@@ -968,7 +1243,7 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
             const Color tint = (ad->slot == AttachSlot::Underbarrel)
                                    ? (active ? Color(1.55f, 1.5f, 1.35f) : Color(1.05f, 1.05f, 1.02f))
                                    : Color(1.36f, 1.36f, 1.42f, 1);
-            Mat4 am4 = vm * glm::translate(Mat4(1.0f), lp);
+            Mat4 am4 = modelSpace * glm::translate(Mat4(1.0f), lp);
             models.draw(am, am4, tint);
             continue;
         }
@@ -978,7 +1253,7 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
         else if (ad->slot == AttachSlot::Magazine) ls = Vec3(0.03f, 0.14f, 0.06f);
         else if (ad->slot == AttachSlot::Grip) ls = Vec3(0.032f, 0.09f, 0.04f);
         else if (ad->slot == AttachSlot::Underbarrel) ls = Vec3(0.05f, 0.05f, 0.24f);
-        r.drawBoxModel(lp, ls, vm, mountColor(ad, active));
+        r.drawBoxModel(lp, ls, modelSpace, mountColor(ad, active));
     }
     (void)tex; (void)aspect;
 }

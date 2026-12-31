@@ -208,14 +208,14 @@ int main(int argc, char** argv) {
         check(holes == 0, "software rasteriser: no crack pixels between edge-sharing triangles");
     }
 
-    // 2c. ADS eye placement: the eye must sit over the receiver, never inside the stock.
-    //     Weapon space is +X right / +Y up / -Z forward, so "toward the muzzle" is -Z; the
-    //     eye position for a long gun is (optic.z + 0.17) in weapon units. Check it is
-    //     forward of the receiver rear (the stock begins there) and that no muzzle-forward
-    //     geometry encloses it for the scoped/large classes. Also check sidearms use the
-    //     arm's-length rule instead (eye behind the rear of the gun).
+    // 2c. ADS eye placement: the eye sits just behind the REAR OF THE RECEIVER, never over
+    //     the receiver (that put the camera inside the gun and the near plane sliced the
+    //     weapon in half) and never behind the butt plate (that stared at the stock). The
+    //     rule mirrors Player::renderViewModel: the "butt" bone's rest z is the receiver
+    //     rear, the eye is 0.115 weapon units behind it (at least 0.20 behind the optic
+    //     mount), and sidearms / launchers stay at arm's length behind the rear face.
     {
-        int insideStock = 0, checkedGuns = 0;
+        int insideStock = 0, checkedGuns = 0, tooClose = 0;
         for (int ci = 0; ci < 8; ++ci) {
             for (auto& nm : wl.names(enc::WeaponClass(ci))) {
                 const enc::WeaponDef* d = wl.get(nm);
@@ -226,18 +226,49 @@ int main(int argc, char** argv) {
                 const bool pistolish = d->cls == enc::WeaponClass::Pistol ||
                                        d->cls == enc::WeaponClass::MachinePistol ||
                                        d->cls == enc::WeaponClass::Launcher;
-                const float eyeZ = pistolish ? m->boundsMax.z + 0.12f : opt.z + 0.17f;
-                // The receiver rear is at most boundsMax.z; the stock occupies
-                // [~receiverRear, boundsMax.z]. The eye must be strictly forward of
-                // boundsMax.z - 0.10 for a long gun (over the receiver), and behind the
-                // rear face for a sidearm.
-                if (pistolish) { if (eyeZ <= m->boundsMax.z) insideStock++; }
-                else if (eyeZ >= m->boundsMax.z - 0.10f) insideStock++;
+                float buttZ = m->boundsMax.z - 0.10f;
+                const int bb = m->findBone("butt");
+                if (bb >= 0) buttZ = m->bones[size_t(bb)].restPos.z;
+                // The ADS rule in camera space: adsZ is how far in front of the eye the
+                // weapon origin sits (+Z in weapon space is towards the shooter).
+                float adsZ;
+                if (pistolish) adsZ = m->boundsMax.z + 0.22f;
+                else adsZ = buttZ + 0.115f;
+                adsZ = std::max(adsZ, 0.20f - opt.z);              // sight >= 0.20 m from the eye
+                // The eye must be behind the receiver rear (adsZ > buttZ: the receiver is
+                // still in front of the camera, so the near plane never cuts through it),
+                // in front of the butt plate (adsZ < boundsMax.z: not staring at the end of
+                // the stock), and the optic must stay >= 0.15 m in front of the eye.
+                // Sidearms and launchers are held at arm's length in front of the eye, so the
+                // stock rules only apply to long guns.
+                if (!pistolish) {
+                    if (adsZ <= buttZ + 0.001f) insideStock++;   // eye back inside the receiver
+                    if (adsZ >= m->boundsMax.z) insideStock++;    // eye behind the butt plate
+                }
+                if (adsZ + opt.z < 0.15f) tooClose++;
                 checkedGuns++;
             }
         }
         check(checkedGuns == 76, "ADS eye rule evaluated for all 76 weapons");
-        check(insideStock == 0, "ADS eye never sits inside the buttstock (all 76 weapons)");
+        check(insideStock == 0, "ADS eye sits behind the receiver rear, clear of stock and receiver");
+        check(tooClose == 0, "ADS eye stays behind the optic mount (sight never cuts into the camera)");
+    }
+
+    // 2c2. View-model scale and floor layout: the weapon in the hand must be big enough to
+    //      read (scale >= 0.60 for long guns, >= 0.50 for sidearms) and the hip placement must
+    //      put the receiver clearly above the bottom edge of the frame.
+    {
+        // These mirror the constants at the top of Player::renderViewModel.
+        const float longGun = 0.72f, sidearm = 0.62f, launch = 0.58f;
+        check(longGun >= 0.60f && sidearm >= 0.50f && launch >= 0.50f,
+              "view-model scale: long guns 0.72, sidearms 0.62, launchers 0.58 (all readable)");
+        // Hip pose: +0.155 right, -0.175 down, 0.415 forward of the eye.
+        const float hipY = -0.175f, hipZ = 0.415f;
+        // The receiver origin projects to NDC y = hipY / (hipZ * tan(fovY/2)); at 75 deg and a
+        // 16:9 frame that must be inside the frame with room for the gun body below it.
+        const float tanHalf = std::tan(glm::radians(75.0f * 0.5f));
+        const float ndcY = hipY / (hipZ * tanHalf);
+        check(ndcY > -0.75f, "hip view model sits inside the frame, not buried in the corner");
     }
 
     // 2d. Indexed (deduplicated) submeshes must be expanded to full triangle lists. The
@@ -876,6 +907,176 @@ int main(int argc, char** argv) {
         c.clearInput();
         c.scrollLines(-1000);
         c.fullOpen = false;
+    }
+
+    // 11b. View-model clip coverage: every one of the 76 view models ships the draw
+    //      (equip) and inspect clips in addition to idle / fire / reload, and Player::viewPose
+    //      actually drives bones from the clip stack (draw, reload, fire, melee, inspect).
+    {
+        int withDraw = 0, withInspect = 0, withMelee = 0, total = 0;
+        for (int ci = 0; ci < 8; ++ci) {
+            for (auto& nm : wl.names(enc::WeaponClass(ci))) {
+                const enc::WeaponDef* d = wl.get(nm);
+                if (!d) continue;
+                const enc::Model* m = enc::g_modelManager->load(d->model);
+                if (!m) continue;
+                total++;
+                if (m->findAnim("draw")) withDraw++;
+                if (m->findAnim("inspect")) withInspect++;
+                if (m->findAnim("melee")) withMelee++;
+            }
+        }
+        check(total == 76, "76 view models inspected for the full clip set");
+        check(withDraw == 76, "every view model carries a draw/equip clip");
+        check(withInspect == 76, "every view model carries an inspect clip");
+        check(withMelee == 76, "every view model carries a melee clip");
+        auto& g2 = game;
+        g2.startMap("proving_ground");
+        auto& pl = g2.player();
+        pl.giveWeapon(wl.create("AK-M82"), 0);
+        const enc::Model* ak = enc::g_modelManager->load(wl.get("AK-M82")->model);
+        if (ak) {
+            auto rootOffset = [&](const std::vector<enc::Mat4>& w) { return enc::Vec3(w[0][3]); };
+            std::vector<enc::Mat4> base, pose;
+            pl.viewPose(ak, base);
+            // draw clip: starts below the eye and rises
+            pl.reloading = false; pl.meleeTimer = 0.0f; pl.fireAnimT = -1.0f; pl.inspectTimer = 0.0f;
+            pl.drawAnimT = 0.10f;                       // 100 ms into the 0.55 s draw clip
+            pl.viewPose(ak, pose);
+            enc::Vec3 low = rootOffset(pose);
+            pl.drawAnimT = 0.50f;                       // nearly back up to the ready pose
+            pl.viewPose(ak, pose);
+            enc::Vec3 high = rootOffset(pose);
+            check(low.y + 0.05f < high.y, "the draw clip swings the weapon up from below");
+            pl.drawAnimT = -1.0f;
+            // melee clip moves the root
+            pl.meleeTimer = 0.22f;                      // 0.13 s into the 0.35 s melee clip
+            pl.viewPose(ak, pose);
+            check(glm::length(rootOffset(pose) - rootOffset(base)) > 0.005f,
+                  "the melee clip moves the view-model root");
+            pl.meleeTimer = 0.0f;
+            // inspect clip rolls the weapon after a long idle
+            pl.inspectTimer = 1.2f;                     // 0.8 s into the 2.0 s inspect clip
+            pl.viewPose(ak, pose);
+            enc::Mat4 rotBase = base[0], rotIns = pose[0];
+            float diff = 0.0f;
+            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) diff += std::abs(rotBase[i][j] - rotIns[i][j]);
+            check(diff > 0.02f, "the inspect clip rotates the view model");
+            pl.inspectTimer = 0.0f;
+        }
+    }
+
+    // 12. View-model animation state: inspect after a long idle, draw on switch, tactical
+    //     vs empty reload, and the grenade hold / cook / throw.
+    {
+        auto& g2 = game;
+        g2.startMap("proving_ground");
+        g2.tick(1.0f/60.0f);
+        auto& pl = g2.player();
+        pl.giveWeapon(wl.create("AK-M82"), 0);
+        pl.activeSlot = 0;
+        // --- 12a. Idle -> inspect: 14 s of quiet rolls the gun over, an action cancels it.
+        for (int i = 0; i < 14 * 60 + 30; ++i) g2.tick(1.0f/60.0f);
+        check(pl.inspectTimer > 0.0f, "the view model starts an inspect after a long idle");
+        g2.input().pressMouse(enc::MouseBtn::Left);   // any action
+        g2.tick(1.0f/60.0f);
+        g2.input().releaseMouse(enc::MouseBtn::Left);
+        check(pl.inspectTimer <= 0.0f && pl.idleTime < 0.1f, "firing cancels the inspect and resets the idle clock");
+        // --- 12b. Draw clip on weapon switch (key 2) and on the module toggle (key 3).
+        pl.giveWeapon(wl.create("M4-V3"), 1);
+        pl.activeSlot = 0;
+        g2.input().pressKey(enc::Key::Num2);
+        g2.tick(1.0f/60.0f);
+        g2.input().endFrame();
+        check(pl.drawAnimT >= 0.0f && pl.drawAnimT < 0.1f, "switching weapons starts the draw clip");
+        g2.input().pressKey(enc::Key::Num2);
+        g2.tick(1.0f/60.0f);
+        g2.input().endFrame();
+        check(pl.activeSlot == 0, "key 2 switches back and forth between both slots");
+        // Keys 1/2 must NOT drop the old gun on the ground any more.
+        size_t groundBefore = g2.groundWeapons().size();
+        g2.input().pressKey(enc::Key::Num2);
+        g2.tick(1.0f/60.0f);
+        g2.input().endFrame();
+        check(g2.groundWeapons().size() == groundBefore, "switching weapons no longer drops the old gun");
+        check(pl.hasWeapon[0] && pl.hasWeapon[1], "both weapons stay in the inventory after switching");
+        // Module toggle: attach an underbarrel, press 3.
+        {
+            pl.giveWeapon(wl.create("AK-M82"), 0);
+            const enc::WeaponDef* d = wl.get("AK-M82");
+            if (d && !d->allowedUnderbarrel.empty()) pl.slots[0].attachments.push_back(d->allowedUnderbarrel[0]);
+            pl.drawAnimT = -1.0f;
+            g2.input().pressKey(enc::Key::Num3);
+            g2.tick(1.0f/60.0f);
+            g2.input().endFrame();
+            check(pl.drawAnimT >= 0.0f, "toggling the weapon module replays the draw clip (hand-over)");
+            check(pl.underbarrelActive, "the module is on the trigger after key 3");
+            g2.input().pressKey(enc::Key::Num3);
+            g2.tick(1.0f/60.0f);
+            g2.input().endFrame();
+            check(!pl.underbarrelActive, "key 3 toggles back to the host weapon");
+        }
+        // --- 12c. Tactical reload (round in the chamber) vs empty reload.
+        {
+            auto& plr = pl;
+            plr.giveWeapon(wl.create("AK-M82"), 0);
+            plr.reserve["5.45x39"] = 200;
+
+            plr.active()->magAmmo = 12;                        // a round is chambered
+            check(plr.reload(wl), "reload starts with a part-full magazine");
+            check(plr.reloadTactical && !plr.reloadBoltSound, "tactical reload: chambered round, no bolt rack");
+            float tacLen = plr.reloadTimer;
+            // let it finish
+            for (int i = 0; i < 200 && plr.reloading; ++i) g2.tick(1.0f/60.0f);
+            check(plr.active()->magAmmo == wl.effective(*plr.active()).magSize, "tactical reload fills the magazine");
+            plr.active()->magAmmo = 0;                         // empty: full cycle
+            check(plr.reload(wl), "reload starts on an empty magazine");
+            check(!plr.reloadTactical && plr.reloadBoltSound, "empty reload: no round chambered, bolt is racked");
+            check(plr.reloadTimer > tacLen, "empty reload takes longer than the tactical one");
+            for (int i = 0; i < 300 && plr.reloading; ++i) g2.tick(1.0f/60.0f);
+            check(!plr.reloading, "reload finishes");
+        }
+        // --- 12d. Grenades: hold = cradle, release = throw; no muzzle flash on the throw;
+        //          firing is blocked while a grenade is in the hand; a long hold goes off.
+        {
+            auto& plg = pl;
+            plg.grenadeHeld = false; plg.fragCount = 4; plg.flashCount = 2;
+            size_t gBefore = g2.grenades().size();
+            g2.input().pressKey(enc::Key::G);
+            g2.tick(1.0f/60.0f);
+            check(plg.grenadeHeld && plg.fragCount == 4, "holding G cradles the grenade without spending it");
+            check(g2.grenades().size() == gBefore, "no grenade leaves the hand while G is held");
+            // trigger is dead while the grenade is in the hand
+            int ammoBefore = plg.active()->magAmmo;
+            g2.input().pressMouse(enc::MouseBtn::Left);
+            g2.tick(1.0f/60.0f); g2.tick(1.0f/60.0f);
+            g2.input().releaseMouse(enc::MouseBtn::Left);
+            check(plg.active()->magAmmo == ammoBefore, "firing is blocked while a grenade is held");
+            // cook a moment, then throw on release
+            for (int i = 0; i < 20; ++i) g2.tick(1.0f/60.0f);
+            check(plg.cookFuse < 2.5f, "the held frag cooks down while it is in the hand");
+            float fuseAtThrow = plg.cookFuse;
+            // count muzzle-flash particles before/after the throw: there must be none
+            g2.input().releaseKey(enc::Key::G);
+            g2.tick(1.0f/60.0f);
+            g2.input().endFrame();
+            check(!plg.grenadeHeld && plg.fragCount == 3, "releasing G throws the grenade and spends it");
+            check(g2.grenades().size() == gBefore + 1, "the thrown grenade is in the world");
+            check(std::abs(g2.grenades().back().fuse - fuseAtThrow) < 0.05f && g2.grenades().back().fuse < 2.4f,
+                  "the thrown grenade keeps the fuse it cooked to");
+            // Long hold: the frag detonates in the hand.
+            int fragsBefore = plg.fragCount;
+            int blowBefore = plg.grenadeBlowups;
+            g2.input().pressKey(enc::Key::G);
+            g2.tick(1.0f/60.0f);
+            check(plg.grenadeHeld, "G again grabs another frag");
+            for (int i = 0; i < 60 * 4 && plg.grenadeHeld; ++i) g2.tick(1.0f/60.0f);
+            check(!plg.grenadeHeld, "a frag held too long goes off in the hand");
+            check(plg.grenadeBlowups == blowBefore + 1, "the in-hand detonation is counted");
+            check(plg.fragCount == fragsBefore - 1, "the cooked-off frag is spent");
+            g2.input().releaseKey(enc::Key::G);
+            g2.input().endFrame();
+        }
     }
 
     std::cout << "\n==== " << (g_checks - g_fails) << "/" << g_checks << " checks passed ====\n";

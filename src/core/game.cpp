@@ -265,7 +265,9 @@ void Game::beginPlay(const std::string& name) {
     };
     // Key 1/2 drops the gun in hand on the floor (physics body) and switches, so nothing
     // in the player's hands ever disappears.
-    player_.onSwitchRequest = [this]() { dropAndSwitchWeapon(); };
+    // Keys 1/2 swap the weapon in hand; the gun in the other slot stays in the inventory
+    // (it used to be dropped on the floor as a physics body, which was never wanted).
+    player_.onSwitchRequest = [this]() { player_.switchWeapon(); };
     player_.onMuzzleFlash = [this](const Vec3& p) { lights_.muzzleFlash(p, 1.0f); };
     // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
     auto w1 = weaponLib_.create("AK-M82");
@@ -855,6 +857,14 @@ void Game::tick(float dt) {
             player_.surfaceSound = surf;
         }
         player_.update(dt, now_, inp, world_, weaponLib_, &particles_, *g_ballistics, audio_, !console_.fullOpen && !console_.stripOpen);
+        // A frag that cooked off in the hand detonates right where the player stands.
+        if (player_.grenadeBlowupPending) {
+            player_.grenadeBlowupPending = false;
+            Camera c = player_.camera();
+            Vec3 pos = c.pos + c.forward() * 0.30f - Vec3(0, 0.25f, 0);
+            onExplosion(pos, player_.grenadeBlowupFlash ? 1.5f : 6.0f,
+                        player_.grenadeBlowupFlash ? 25.0f : 95.0f, player_.grenadeBlowupFlash, player_.id);
+        }
         updateGrenades(dt);
         updatePickup();
         server_.pump();

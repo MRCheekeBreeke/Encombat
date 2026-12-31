@@ -42,10 +42,15 @@ struct Player {
     bool sprinting = false, ads = false, reloading = false;
     float reloadTimer = 0, fireCooldown = 0, recoilPitch = 0, recoilYaw = 0;
     float adsBlend = 0, bobPhase = 0, meleeTimer = 0;
-    // --- view-model animation state (v2 skeleton clips: idle/fire/reload/melee)
+    // --- view-model animation state (v2 skeleton clips: idle/fire/reload/melee/draw/inspect)
     float viewTime = 0.0f;         // continuous clock for the looping idle sway
     float fireAnimT = -1.0f;       // >= 0 while the fire clip plays (reset by fire(), advanced in update)
     float reloadAnimLen = 1.0f;    // length of the current reload, for clip normalisation
+    bool reloadTactical = false;   // reload keeps the chambered round (fire clip = mag swap only)
+    float drawAnimT = -1.0f;       // >= 0 while the draw / equip clip plays (weapon switch, module swap)
+    float inspectTimer = 0.0f;     // > 0 while the inspect clip plays; starts after a long idle
+    float idleTime = 0.0f;         // idle clock: an inspect kicks in after ~14 s of no action
+    bool moduleSwapAnim = false;   // the running draw clip hands over to the underbarrel module
     // --- sprint stamina (Shift): a finite sprint pool. Sprinting drains it, standing/walking
     // refills it; at zero the player is exhausted and has to wait for a partial refill before
     // sprinting again (hysteresis so it does not stutter on the boundary).
@@ -87,7 +92,7 @@ struct Player {
     const AttachmentDef* underbarrelModule(const WeaponLibrary& lib) const;
     bool toggleUnderbarrel(const WeaponLibrary& lib);   // key 3, returns true if toggled
     int wModuleAmmo = 0, moduleCap = 0;
-    float moduleReloadTimer = 0, moduleCooldown = 0;
+    float moduleReloadTimer = 0, moduleCooldown = 0, moduleReloadLen = 1.0f;
     bool moduleReloading = false, moduleReloadStart = false, moduleReloadEnd = false;
     bool moduleReloadBolt = false;
     bool moduleInit = false;        // first frame a module is seen: load the magazine from the pool
@@ -115,6 +120,18 @@ struct Player {
     bool wasOnGround = false;
     float airTime = 0.0f;
     int fragCount = 4, flashCount = 2;
+    // --- grenades: holding G / Q cradles a live grenade in the left hand and the throw
+    // happens on release. A frag with the pin pulled cooks down; held too long it goes off
+    // in the hand. The flashbang has a longer, non-lethal-in-hand timer.
+    bool grenadeHeld = false, grenadeHeldFlash = false;
+    float grenadeHoldT = 0.0f;      // how long the grenade has been in the hand (s)
+    float cookFuse = 0.0f;          // remaining fuse of the grenade in the hand (s)
+    float cookDrift = 0.0f;         // 0 = far from blowing, 1 = about to detonate
+    int grenadeBlowups = 0;         // diagnostics: frags that detonated in the hand
+    bool grenadeBlowupPending = false;   // set for one frame: the held grenade went off; Game detonates it
+    bool grenadeBlowupFlash = false;
+    float grenadeHoldLimit() const { return grenadeHeldFlash ? 3.4f : 2.6f; }
+    float grenadeDrift() const { return std::min(1.0f, std::max(0.0f, (grenadeHoldLimit() - cookFuse) / grenadeHoldLimit())); }
     std::map<std::string, int> reserve;   // ammoName -> reserve rounds
     WeaponInstance slots[2];
     int activeSlot = 0;
@@ -127,6 +144,7 @@ struct Player {
     const AttachmentDef* opticModule(const WeaponLibrary& lib) const;
     void giveWeapon(const WeaponInstance& w, int slot = -1);
     void switchWeapon();                    // keys 1 and 2 both do this
+    void startDraw(bool moduleSwap = false); // play the draw / equip clip
     bool reload(const WeaponLibrary& lib);
     void takeDamage(float amount, float now, class ParticleSystem* fx = nullptr);
     void update(float dt, float now, Input& input, class World& world,
@@ -145,6 +163,8 @@ struct Player {
     bool fitsAt(class World& world, Stance s) const;
     void fire(const WeaponLibrary& lib, class Ballistics& ball, class ParticleSystem* fx, class AudioEngine& audio, float now);
     void throwGrenade(bool flash, class ParticleSystem* fx);
+    bool startGrenadeHold(bool flash);      // G/Q down: cradle a live grenade in the left hand
+    void releaseGrenade(class ParticleSystem* fx);   // G/Q released: throw it
 };
 
 } // namespace enc
