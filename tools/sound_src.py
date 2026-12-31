@@ -283,12 +283,52 @@ def src(key):
     raise KeyError(key)
 
 
+def _hf_ratio(x, sr):
+    """Share of energy above 3 kHz in the 60 ms window around the loudest sample."""
+    k = int(np.argmax(np.abs(x)))
+    a = max(0, k - int(0.003 * sr)); b = min(len(x), k + int(0.06 * sr))
+    seg = x[a:b] * np.hanning(b - a)
+    X = np.abs(np.fft.rfft(seg)) ** 2
+    f = np.fft.rfftfreq(len(seg), 1.0 / sr)
+    return float(X[f > 3000.0].sum() / (X.sum() + 1e-15))
+
+
+def _mono_best(d, sr):
+    """Mono downmix that keeps the crack.
+
+    The Free Firearm Sound Library takes are stereo with two mics placed left and right
+    of the shooter.  They are NOT coincident: on the near takes the two channels are
+    ~1 ms apart and *anti-correlated* (r = -0.1 .. -0.3), so a plain (L+R)/2 sums two
+    decorrelated copies of the same bang and comb-filters the transient - the high
+    frequency crack (which is what makes a gunshot read as a gunshot) largely cancels
+    out.  Measured on the AR-15 take: the mono sum carries 1.5% of its energy above
+    3 kHz while the brighter mic alone carries 6.7%.
+
+    So for stereo sources we pick the channel with more high-frequency energy in the
+    transient and use that as the mono signal.  The far (mid-distance) takes are
+    forward/back pairs and are closer to correlated, but the same rule picks the cleaner
+    of the two for them as well.
+    """
+    if d.ndim == 1 or d.shape[1] == 1:
+        return d[:, 0] if d.ndim == 2 else d
+    L = d[:, 0]; R = d[:, 1]
+    # Cheap pre-check on the whole file, then a proper transient check on the loudest part.
+    k = int(np.argmax(np.abs(L) + np.abs(R)))
+    half = int(0.25 * sr)
+    a = max(0, k - half); b = min(d.shape[0], k + half)
+    return L if _hf_ratio(L[a:b], sr) >= _hf_ratio(R[a:b], sr) else R
+
+
 def read(key, mono=True, rate=44100):
-    """Read a source recording as float32 mono (or stereo) at 44.1 kHz."""
+    """Read a source recording as float32 mono (or stereo) at 44.1 kHz.
+
+    Mono uses `_mono_best` (the brighter mic channel), not a plain L+R average: the
+    field recordings have decorrelated mics, and summing them comb-filters the shot.
+    """
     p = src(key)
     d, sr = sf.read(p, dtype='float32', always_2d=True)
     if mono:
-        d = d.mean(axis=1)
+        d = _mono_best(d, sr)
     if sr != rate:
         d = resample(d, sr, rate)
     return d
@@ -301,7 +341,8 @@ def resample(x, sr_in, sr_out):
     ratio = sr_in / sr_out
     # 16-tap Lanczos kernel (a=8): clean and fast enough in numpy
     a = 8
-    xp = np.concatenate([np.zeros(a, x.dtype), x, np.zeros(a, x.dtype)])
+    pad = np.zeros((a,) + x.shape[1:], x.dtype)
+    xp = np.concatenate([pad, x, pad])
     idx = np.arange(n_out) * ratio
     i0 = np.floor(idx).astype(np.int64)
     frac = idx - i0
@@ -311,7 +352,10 @@ def resample(x, sr_in, sr_out):
         d = t - frac
         w = np.sinc(d) * np.sinc(d / a)          # Lanczos kernel (a=8)
         w[np.abs(d) >= a] = 0.0
-        out += (xp[i0 + t + a] * w[:, None] if x.ndim == 2 else xp[i0 + t + a] * w)
+        if x.ndim == 2:
+            out += xp[i0 + t + a] * w[:, None].astype(np.float32)
+        else:
+            out += xp[i0 + t + a] * w.astype(np.float32)
     return out.astype(np.float32)
 
 
@@ -674,6 +718,13 @@ def shot_body(x, sr=44100, sub_fc=110.0, sub_gain=0.55, verb_gain=0.0):
     return out
 
 
+def norm_rms(x, target):
+    """Scale x to an RMS level (the sparse debris layers are peaky: RMS matching, not
+    peak matching, is what lets them sit behind a loud boom)."""
+    r = float(np.sqrt(np.mean(np.asarray(x, dtype=np.float64) ** 2)))
+    return (x * (target / (r + 1e-12))).astype(np.float32)
+
+
 def norm_peak(x, target_db=-1.0):
     p = float(np.max(np.abs(x))) if x.shape[0] else 0.0
     if p < 1e-9:
@@ -721,17 +772,56 @@ def take(key, idx=0, hp_hz=65.0, **kw):
     if hp_hz:
         x = clean(x, hp_hz)
     x = trim(x, SR, -44.0, 0.004, 0.002, 0.02)
-    return fade(x, SR, 0.0015, 0.03)
+    # keep the attack intact: the source already starts right at the shot
+    return fade(x, SR, 0.00025, 0.03)
 
 
-def one(key, pre=0.002, post=0.03, thresh=0.0, hp_hz=40.0):
-    """A single-hit foley file: fade the edges, optionally cut the noise floor, peak->-1 dBFS."""
+def _trim_lead(x, sr=44100, thresh_db=-38.0, pre=0.0015, floor_abs=0.0035):
+    """Drop leading dead air (noise floor / pre-roll) from a one-shot recording.
+
+    Several CC0 foley files are trimmed by the author to a fixed file length rather than
+    to the hit: `metalClick` has 88 ms of silence in front of the click, `wfWeaponPickup`
+    63 ms, `springP2` 136 ms.  Those milliseconds are audible as a delay between the
+    action (mag inserted) and its sound, so cut the file to the first real sample."""
+    if x.shape[0] == 0:
+        return x
+    pk = float(np.max(np.abs(x)))
+    if pk < 1e-6:
+        return x
+    w = max(1, int(sr * 0.0015))
+    # First window (1.5 ms) whose RMS rises above the threshold: keeps a click's own attack.
+    k = x.shape[0] // w
+    if k == 0:
+        return x
+    e = np.sqrt(np.mean(x[:k * w].reshape(k, w) ** 2, axis=1))
+    thr = max(pk * (10.0 ** (thresh_db / 20.0)), floor_abs * pk)
+    idx = np.where(e > thr)[0]
+    if idx.size == 0:
+        return x
+    a = int(idx[0] * w)
+    # The -38 dB gate lets quiet pre-roll/hiss through (2-6 % of peak) on several CC0
+    # foley files: `ratchetM3` opens with a bump and has its real ratchet at 459 ms,
+    # `wfWeaponPickup` is silent until 204 ms.  Re-run the search at a strict -14 dB
+    # gate; if that lands later, the loose match was noise and the strict onset is the hit.
+    strict = np.where(e > pk * 0.20)[0]
+    if strict.size:
+        j = int(strict[0] * w)
+        if j > a + int(0.020 * sr):
+            a = j
+    return x[max(0, int(a - pre * sr)):].copy()
+
+
+def one(key, pre=0.002, post=0.03, thresh=0.0, hp_hz=40.0, lead_trim=True):
+    """A single-hit foley file: trim leading dead air, fade the edges, optionally cut the
+    noise floor, peak->-1 dBFS."""
     x = read(key).astype(np.float32)
     if hp_hz:
         x = clean(x, hp_hz)
+    if lead_trim:
+        x = _trim_lead(x, SR, -38.0, pre)
     if thresh > 0.0:
         x = trim(x, SR, 20.0 * math.log10(max(thresh, 1e-4)), 0.004, pre, post)
-    return norm_peak(fade(x, SR, 0.0015, 0.02))
+    return norm_peak(fade(x, SR, 0.0008, 0.02))
 
 
 def seq(*items):
@@ -785,15 +875,25 @@ def reverb(x, size=1.0, decay=0.62, wet=0.18, tail=0.25, damp=4200.0):
     return out.astype(np.float32)
 
 
-def finish(x, peak_db=-1.0, fade_r=0.03, drive=0.0):
+def finish(x, peak_db=-1.0, fade_r=0.03, drive=0.0, fade_in=0.00025):
+    """Final stage: optional soft-limit drive, a very short fade-in so the attack is not
+    softened (a 1.2 ms ramp on a gunshot's first millisecond removes the crack), fade-out,
+    peak normalise."""
     if drive > 0:
         x = soft_limit(norm(x, 0.0) * drive, 1.0) * (1.0 / max(0.2, math.tanh(drive) / max(1e-9, math.tanh(drive))))
-    x = fade(x, SR, 0.0012, fade_r)
+    x = fade(x, SR, fade_in, fade_r)
     return norm_peak(x, peak_db)
 
 
-def clip_at(x, t, fade_r=0.02):
+def clip_at(x, t, fade_r=0.02, min_t=None):
+    """Cut a one-shot to `t` seconds.  `min_t` (default 1.6 * t if given) is the fallback
+    length used when the hit sits so late in the (trimmed) file that clipping at `t`
+    would cut the sound itself - e.g. a slow ratchet whose first pawl lands at 150 ms."""
     n = min(x.shape[0], int(t * SR))
+    if min_t and x.shape[0]:
+        k = int(np.argmax(np.abs(x)))
+        if k > int((t - 0.012) * SR):
+            n = min(x.shape[0], int(min_t * SR))
     y = x[:n].copy()
     return fade(y, SR, 0.001, fade_r)
 
@@ -805,17 +905,68 @@ def body(x, fc=120.0, gain=0.6, tau=0.06):
     return x + lo * env * gain
 
 
-def long_tail(key, idx=0, dur=1.0, gain=0.55, thresh_db=-38, tail_db=-42, post=0.6, gap=0.35, max_len=2.5):
+def _shape_decay(y, target0, decay=0.22, t0=0.0, win=0.015):
+    """Put a smooth exponential ceiling on a real recording.
+
+    The mid-distance takes have late reflections/lumps 80-250 ms after the shot (the
+    pistol takes are two rooms deep: a second wall of sound at +90 ms).  Played behind
+    a close crack they read as a SECOND shot.  Instead of cutting the lumps out (which
+    leaves holes) the real samples are kept and only the parts that rise above the
+    decay curve `target0 * exp(-(t0 + t) / decay)` are pushed down to it."""
+    y = np.asarray(y, dtype=np.float32)
+    n = y.shape[0]
+    if n < 64:
+        return y
+    w = max(16, int(win * SR))
+    p = y.astype(np.float64) ** 2
+    c = np.concatenate(([0.0], np.cumsum(p)))
+    i = np.arange(n)
+    lo = np.maximum(0, i - w)
+    hi = np.minimum(n, i + w)
+    rms = np.sqrt((c[hi] - c[lo]) / np.maximum(1, hi - lo))
+    t = t0 + i / float(SR)
+    tgt = target0 * np.exp(-t / max(decay, 0.02))
+    g = np.minimum(1.0, tgt / (rms + 1e-9))
+    g = np.convolve(g, np.ones(w) / w, mode='same')
+    return (y * g).astype(np.float32)
+
+
+def long_tail(key, idx=0, dur=1.0, gain=0.55, thresh_db=-38, tail_db=-42, post=0.6, gap=0.35, max_len=2.5,
+              fade_in=0.0008, lead_skip=0.0, decay=0.0):
     """The distant take of the same shot, cut to `dur` seconds and faded in: used as the
-    far-field / open-air tail of a close shot (a real recording, not a synthesized reverb)."""
+    far-field / open-air tail of a close shot (a real recording, not a synthesized reverb).
+
+    With decay > 0 the take is levelled as an explicit open-air decay: `gain` is then the
+    tail's opening level relative to the mid take's own transient, decaying with `decay`
+    seconds.  Without decay the old behaviour (peak-normalise, scale by gain) is kept."""
     tk = sorted(_takes(key, thresh_db=thresh_db, tail_db=tail_db, post=post, gap=gap, max_len=max_len),
                 key=lambda t: -float(np.max(np.abs(t))))
     if not tk:
         return np.zeros(0, dtype=np.float32)
-    x = tk[min(idx, len(tk) - 1)]
-    x = clean(x, 65.0)
-    n = min(x.shape[0], int(dur * SR))
-    y = fade(x[:n].copy(), SR, 0.0008, 0.18)
+    x = clean(tk[min(idx, len(tk) - 1)], 65.0)
+    # the mid take's own transient level: the ceiling the decay starts from
+    x = x.astype(np.float32)
+    pk = float(np.max(np.abs(x))) + 1e-9
+    xn = x / pk
+    k = min(xn.shape[0], int(0.04 * SR))
+    w = max(16, int(0.01 * SR))
+    if k > w:
+        e = np.sqrt(np.convolve(xn[:k].astype(np.float64) ** 2, np.ones(w) / w, mode='valid'))
+        ref = float(np.max(e))
+    else:
+        ref = float(np.max(np.abs(xn)))
+    n = min(xn.shape[0], int(dur * SR))
+    y = xn[:n].copy()
+    # The mid-distance take has its own sharp transient (the sound arriving at the far mic).
+    # Played immediately behind the near crack it reads as a SECOND shot, so skip that
+    # transient and fade in through the open-air decay instead.
+    skip_s = max(lead_skip, 0.0)
+    skip = int(skip_s * SR)
+    if skip and y.shape[0] > skip + 64:
+        y = y[skip:].copy()
+    y = fade(y, SR, fade_in, 0.18)
+    if decay > 0:
+        return _shape_decay(y, ref * gain, decay, skip_s)
     return norm_peak(y, 0.0) * gain
 
 
@@ -828,9 +979,18 @@ def gun(near_key, mid_key=None, idx=0, sub_fc=120.0, sub_gain=0.55, tail_s=0.5, 
     if sub_gain > 0:
         x = body(x, sub_fc, sub_gain, 0.05)
     if mid_key:
-        t = long_tail(mid_key, idx, tail_s, tail_gain)
+        # the mid-distance recording is layered 45 ms behind the crack with its own transient
+        # skipped, so it extends the decay instead of adding a second bang. Its peak is
+        # levelled against the near shot's peak (not its own): a distant recording is much
+        # more compressed than a close one, so peak-normalising it puts its boom at ~50% of
+        # the crack, which the ear hears as a second shot rather than as the tail.
+        # tail_gain 0..1 is the mid take's open-air level *relative to its own transient*,
+        # scaled by 0.55 so the loudest setting lands at ~30% of the mid take's crack
+        # (the near crack sits at 1.0, so the tail reads as ~-15 dB decay, not a 2nd shot).
+        t = long_tail(mid_key, idx, tail_s, max(tail_gain, 0.0) * 0.55,
+                      lead_skip=0.055, fade_in=0.015, decay=0.22)
         if t.shape[0] > 0:
-            x = mix((1.0, x, 0.0), (1.0, t, 0.012))
+            x = mix((1.0, x, 0.0), (1.0, t, 0.045))
     if verb_wet > 0:
         x = reverb(x, size=verb_size, decay=verb_decay, wet=verb_wet, tail=verb_tail)
     if drive > 0:
@@ -974,6 +1134,9 @@ def loop_make_arr(y, target_s, xfade=1.0):
     if y.shape[0] < n + xf:
         y = np.concatenate([y, np.zeros(n + xf - y.shape[0], dtype=np.float32)])
     out = y[:n].copy()
+    if y.shape[0] < n + xf:
+        y = np.concatenate([y, np.zeros(n + xf - y.shape[0], dtype=np.float32)])
+    out = y[:n].copy()
     w = np.linspace(0.0, 1.0, xf, dtype=np.float32)
     out[:xf] = out[:xf] * np.sqrt(w) + y[n:n + xf] * np.sqrt(1.0 - w)
     return out.astype(np.float32)
@@ -1022,7 +1185,7 @@ def gl_fire():
 
 
 def explosion_big(keys, sub_key=None, sub_gain=0.5, tail_key=None, tail_gain=0.4, tail_s=1.0,
-                  drive=1.4, peak_db=-0.6):
+                  drive=1.4, peak_db=-0.6, crunch=None, crunch_gain=0.5):
     parts = []
     for i, k in enumerate(keys):
         parts.append((1.0 / (1.0 + i * 0.3), one(k), i * 0.004))
@@ -1030,6 +1193,15 @@ def explosion_big(keys, sub_key=None, sub_gain=0.5, tail_key=None, tail_gain=0.4
     if sub_key:
         s = one(sub_key)
         y = mix((1.0, y, 0.0), (sub_gain, s, 0.01))
+    if crunch:
+        # real rubble/glass/stones thrown up by the blast: without a top layer the
+        # big explosion recordings are 45-80 % below 200 Hz and read as a muffled boom.
+        # The debris recordings are sparse (peak 0.9, RMS 0.025), so they need a big
+        # linear gain to hold their own against the boom underneath.
+        c = one(crunch)
+        c = hp_vec(c, 900.0)
+        c = norm_rms(clip_at(c, 0.9, 0.25, 1.2), float(np.sqrt(np.mean(y.astype(np.float64) ** 2))) * crunch_gain)
+        y = mix((1.0, y, 0.0), (1.0, c, 0.012))
     if tail_key:
         t = long_tail(tail_key, 0, tail_s, tail_gain, thresh_db=-36, tail_db=-40, post=0.7, gap=0.4, max_len=3.0)
         if t.shape[0] > 0:
@@ -1041,7 +1213,8 @@ def explosion_big(keys, sub_key=None, sub_gain=0.5, tail_key=None, tail_gain=0.4
 
 def explosion_small():
     x = one('sfx1_explosion')
-    y = mix((1.0, x, 0.0), (0.6, clip_at(one('sf_explCrunch0'), 0.5, 0.1), 0.0))
+    y = mix((1.0, x, 0.0), (0.6, clip_at(one('sf_explCrunch0'), 0.5, 0.1), 0.0),
+            (1.0, norm_rms(hp_vec(clip_at(one('sfx2_stones2'), 0.5, 0.12), 900.0), float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) * 0.5), 0.010))
     y = reverb(y, size=1.2, decay=0.55, wet=0.16, tail=0.35, damp=2800.0)
     return finish(soft_limit(norm(y, 0.0), 1.3), -1.0, 0.08)
 
@@ -1068,22 +1241,28 @@ def impact_surface(kind):
         a = one('bfhRockHit')
         b = one('sfx2_stones1')
         c = one('impSoftM')
-        y = mix((1.0, a, 0.0), (0.45, clip_at(b, 0.25, 0.08), 0.005), (0.35, c, 0.0))
+        y = mix((1.0, a, 0.0), (0.45, clip_at(b, 0.25, 0.08), 0.005), (0.35, c, 0.0),
+                (1.0, norm_rms(hp_vec(clip_at(one('sfx2_stones3'), 0.22, 0.07), 1500.0), float(np.sqrt(np.mean(a.astype(np.float64) ** 2))) * 0.5), 0.006))
     elif kind == 'metal':
         a = one('bfhMetalHit1')
         b = one('impMetalH')
         c = one('sfx1_metal4')
-        y = mix((1.0, a, 0.0), (0.55, b, 0.004), (0.30, clip_at(c, 0.3, 0.1), 0.0))
+        y = mix((1.0, a, 0.0), (0.55, b, 0.004), (0.30, clip_at(c, 0.3, 0.1), 0.0),
+                (1.0, norm_rms(hp_vec(clip_at(one('impMetalL'), 0.22, 0.06), 1800.0), float(np.sqrt(np.mean(a.astype(np.float64) ** 2))) * 0.6), 0.002))
     elif kind == 'wood':
         a = one('bfhWoodHit1')
         b = one('impWoodH')
         c = one('impPlankM')
-        y = mix((1.0, a, 0.0), (0.5, b, 0.003), (0.35, clip_at(c, 0.3, 0.1), 0.0))
+        # wood hit has no top at all: add the splinter crack from a real plank break
+        y = mix((1.0, a, 0.0), (0.5, b, 0.003), (0.35, clip_at(c, 0.3, 0.1), 0.0),
+                (1.0, norm_rms(hp_vec(clip_at(one('bfhWoodHit2'), 0.25, 0.08), 700.0), float(np.sqrt(np.mean(a.astype(np.float64) ** 2))) * 0.55), 0.004))
     else:  # flesh
         a = one('impPunchH')
         b = one('impPunchM')
         c = one('bfhHit1')
-        y = mix((1.0, a, 0.0), (0.6, b, 0.006), (0.35, clip_at(c, 0.25, 0.08), 0.0))
+        # wet slap: real punch + a bright squelch layer so the hit is not a pure sub thud
+        y = mix((1.0, a, 0.0), (0.6, b, 0.006), (0.5, clip_at(c, 0.25, 0.08), 0.0),
+                (1.0, norm_rms(hp_vec(clip_at(one('impSoftM'), 0.25, 0.1), 350.0), float(np.sqrt(np.mean(a.astype(np.float64) ** 2))) * 0.45), 0.002))
     y = reverb(y, size=0.7, decay=0.35, wet=0.07, tail=0.12, damp=3200.0)
     return finish(y, -1.5, 0.03)
 
@@ -1111,7 +1290,7 @@ def melee_swing():
 
 def melee_hit():
     y = mix((1.0, one('thunk1'), 0.0), (0.7, clip_at(one('impPunchH'), 0.3, 0.08), 0.0),
-            (0.4, clip_at(one('bfhHit2'), 0.3, 0.1), 0.01))
+            (0.6, clip_at(one('bfhHit2'), 0.3, 0.1), 0.01), (0.5, hp_vec(one('sfx2_hit1'), 500.0), 0.0))
     y = reverb(y, size=0.7, decay=0.4, wet=0.08, tail=0.12)
     return finish(y, -1.5, 0.03)
 
@@ -1166,15 +1345,15 @@ def mag_in():
 
 
 def bolt_rack():
-    y = mix((1.0, clip_at(one('ratchetM2'), 0.5, 0.12), 0.0), (0.8, clip_at(one('ratchetH1'), 0.6, 0.15), 0.05),
-            (0.7, clip_at(one('spring1'), 0.45, 0.1), 0.16), (0.6, clip_at(one('metalClick'), 0.2, 0.05), 0.0))
+    y = mix((1.0, clip_at(one('ratchetM2'), 0.5, 0.12, 0.85), 0.0), (0.8, clip_at(one('ratchetH1'), 0.6, 0.15, 0.95), 0.05),
+            (0.7, clip_at(one('spring1'), 0.45, 0.1, 0.72), 0.16), (0.6, clip_at(one('metalClick'), 0.2, 0.05), 0.0))
     y = reverb(y, size=0.6, decay=0.3, wet=0.06, tail=0.08)
     return finish(y, -2.0, 0.03)
 
 
 def pump():
-    y = mix((1.0, clip_at(one('ratchetM3'), 0.55, 0.12), 0.0), (0.75, clip_at(one('ratchetH2'), 0.5, 0.12), 0.22),
-            (0.5, clip_at(one('springP1'), 0.45, 0.1), 0.02))
+    y = mix((1.0, clip_at(one('ratchetM3'), 0.55, 0.12, 0.90), 0.0), (0.75, clip_at(one('ratchetH2'), 0.5, 0.12, 0.85), 0.22),
+            (0.5, clip_at(one('springP1'), 0.45, 0.1, 0.75), 0.02))
     y = reverb(y, size=0.7, decay=0.32, wet=0.06, tail=0.1)
     return finish(y, -2.0, 0.03)
 
@@ -1201,16 +1380,18 @@ def jump_snd():
 def land_snd(hard=False):
     if hard:
         y = mix((1.0, one('vtFall0'), 0.0), (0.8, clip_at(one('crStomp'), 0.35, 0.1), 0.01),
-                (0.55, clip_at(one('wfStep3'), 0.35, 0.1), 0.0), (0.4, clip_at(one('cloth3'), 0.3, 0.1), 0.0))
+                (0.55, clip_at(one('wfStep3'), 0.35, 0.1), 0.0), (0.4, clip_at(one('cloth3'), 0.3, 0.1), 0.0),
+                (0.55, one('sfx2_foot1'), 0.004), (0.35, one('rpgFoot1'), 0.002))
         return finish(reverb(y, 0.9, 0.42, 0.08, 0.15, 2600.0), -2.0, 0.05)
     y = mix((1.0, clip_at(one('rpgFoot1'), 0.3, 0.08), 0.0), (0.8, clip_at(one('wfStep1'), 0.4, 0.1), 0.0),
-            (0.45, clip_at(one('cloth1'), 0.3, 0.1), 0.0))
+            (0.45, clip_at(one('cloth1'), 0.3, 0.1), 0.0), (0.5, clip_at(one('sfx2_foot2'), 0.3, 0.08), 0.004))
     return finish(y, -3.0, 0.04)
 
 
 def body_fall():
     y = mix((1.0, clip_at(one('crStomp'), 0.4, 0.12), 0.0), (0.8, clip_at(one('impPunchH'), 0.3, 0.1), 0.01),
-            (0.55, clip_at(one('clothBelt'), 0.6, 0.18), 0.02), (0.4, clip_at(one('dropLeather'), 0.4, 0.12), 0.05))
+            (0.55, clip_at(one('clothBelt'), 0.6, 0.18), 0.02), (0.4, clip_at(one('dropLeather'), 0.4, 0.12), 0.05),
+            (0.5, clip_at(one('sfx2_hit2'), 0.35, 0.1), 0.004))
     return finish(reverb(y, 0.9, 0.4, 0.08, 0.14, 2600.0), -2.0, 0.05)
 
 
@@ -1224,7 +1405,7 @@ def breath(heavy=False):
 
 
 def step_metal4():
-    boot = clip_at(one('wfStep2'), 0.45, 0.12)
+    boot = clip_at(one('wfStep2'), 0.45, 0.14, 0.80)
     clank = clip_at(one('impMetalL'), 0.20, 0.06)
     y = mix((1.0, boot, 0.0), (0.55, clank, 0.004))
     return finish(y, -3.0, 0.03)
@@ -1236,9 +1417,9 @@ def step_surface(kind, n):
     elif kind == 'metal':
         keys = ['ftMetal1', 'ftMetal2', 'ftMetal3', 'ftMetal4'][:n]
     elif kind == 'wood':
-        keys = (['footWood%d' % i for i in range(2)] + ['footWoodB%d' % (i + 1) for i in range(n)])[:n]
+        keys = ['footWood%d' % i for i in range(n)]
     elif kind == 'gravel':
-        keys = (['footWet1', 'footWet2', 'footWet3'] + ['rpgFoot0', 'rpgFoot1', 'rpgFoot2', 'rpgFoot3'])[:n]
+        keys = (['rpgFoot0', 'rpgFoot1', 'rpgFoot2', 'rpgFoot3'] + ['footWet1', 'footWet2', 'footWet3'])[:n]
     elif kind == 'grass':
         keys = (['footGrass%d' % i for i in range(3)] + ['fzStoneR1', 'fzStoneL1'])[:n]
     else:  # snow
@@ -1252,8 +1433,8 @@ def build_catalog():
 
     # ---------------- gun reports: real near-field recording + its own far take --------
     c['rifle_556'] = lambda: gun('f_ar15_near', 'f_ar15_mid', 0, sub_fc=130.0, sub_gain=0.6, tail_s=0.55, tail_gain=0.55)
-    c['rifle_545'] = lambda: gun('f_ak47_near2', 'f_ak47_mid', 0, sub_fc=125.0, sub_gain=0.6, tail_s=0.60, tail_gain=0.55)
-    c['rifle_762'] = lambda: gun('f_ak47_near', 'f_ak47_mid2', 0, sub_fc=110.0, sub_gain=0.7, tail_s=0.95, tail_gain=0.5)
+    c['rifle_545'] = lambda: gun('f_ak47_near', 'f_ak47_mid', 1, sub_fc=125.0, sub_gain=0.6, tail_s=0.60, tail_gain=0.55)
+    c['rifle_762'] = lambda: gun('f_ak47_near', 'f_ak47_mid', 0, sub_fc=110.0, sub_gain=0.7, tail_s=0.95, tail_gain=0.5)
     c['rifle_58'] = lambda: gun('f_sks_near', 'f_sks_mid', 0, sub_fc=120.0, sub_gain=0.6, tail_s=0.60, tail_gain=0.55)
     c['pdw'] = lambda: gun('f_ppsh_near', 'f_ppsh_mid', 0, sub_fc=150.0, sub_gain=0.45, tail_s=0.40, tail_gain=0.5)
     c['lmg'] = lambda: gun('f_m45_near', 'f_m45_mid', 0, sub_fc=110.0, sub_gain=0.7, tail_s=0.75, tail_gain=0.55)
@@ -1273,9 +1454,9 @@ def build_catalog():
         cl = clip_at(one(clack_key), 0.25, 0.06)
         y = mix((1.0, shot, 0.0), (clack_gain, cl, 0.004))
         return finish(y, peak_db, 0.05)
-    c['suppressed'] = lambda: supp('f_ruger22_near', 'f_ruger22_mid', 'metalLatch', 0.55)
-    c['suppressed_45'] = lambda: supp('f_1911_near', 'f_1911_mid', 'metalLatch', 0.45)
-    c['suppressed_556'] = lambda: supp('f_ar15_near', 'f_ar15_mid', 'metalClick', 0.4)
+    c['suppressed'] = lambda: supp('f_ruger22_near', 'f_ruger22_mid', 'metalLatch', 0.22)
+    c['suppressed_45'] = lambda: supp('f_1911_near', 'f_1911_mid', 'metalLatch', 0.18)
+    c['suppressed_556'] = lambda: supp('f_ar15_near', 'f_ar15_mid', 'metalClick', 0.16)
 
     # ---------------- launchers / modules ----------------
     c['gl_fire'] = gl_fire
@@ -1284,11 +1465,13 @@ def build_catalog():
 
     # ---------------- explosions ----------------
     c['explosion_frag'] = lambda: explosion_big(['wfGrenExpl1', 'bang1'], sub_key='sf_lowExpl0', sub_gain=0.55,
-                                                 tail_key='bang3', tail_gain=0.35, tail_s=1.0)
+                                                 tail_key='bang3', tail_gain=0.35, tail_s=1.0,
+                                                 crunch='bfhRockBreak', crunch_gain=0.55)
     c['explosion_40mm'] = lambda: explosion_big(['wfGrenExpl2', 'bang2'], sub_key='sf_lowExpl1', sub_gain=0.5,
-                                                 tail_key=None, drive=1.2)
+                                                 tail_key=None, drive=1.2, crunch='sfx2_stones1', crunch_gain=0.45)
     c['explosion_rpg'] = lambda: explosion_big(['wfRocketExpl', 'cannon1'], sub_key='sf_lowExpl0', sub_gain=0.7,
-                                                tail_key='cannon2', tail_gain=0.4, tail_s=1.2, drive=1.5)
+                                                tail_key='cannon2', tail_gain=0.4, tail_s=1.2, drive=1.5,
+                                                crunch='bfhRockBreak', crunch_gain=0.6)
     c['explosion_flash'] = flashbang
     c['explosion_small'] = explosion_small
     c['flashbang'] = flashbang
@@ -1301,13 +1484,43 @@ def build_catalog():
     c['ricochet'] = ricochet
 
     # ---------------- footsteps: 4 variants each (3 for grass/snow) ----------------
+    def _step(kind, k, i):
+        x = one(k)
+        if kind == 'wood':
+            # kenney's footstep_wood files are 96 % below 200 Hz - a sub thump with no
+            # board in it.  Layer real wooden hits (plank knock + creak) for the top.
+            top = one(['bfhWoodHit1', 'bfhWoodHit2', 'bfhWoodHit3', 'sfx2_woodHit1'][i % 4])
+            r = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+            y = mix((1.0, x, 0.0), (1.0, norm_rms(clip_at(top, 0.22, 0.06), r * 0.6), 0.002),
+                    (1.0, norm_rms(clip_at(one('creak%d' % (1 + i % 2)), 0.18, 0.06), r * 0.35), 0.01))
+            return finish(y, -3.0, 0.02)
+        if kind == 'metal':
+            r = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+            y = mix((1.0, x, 0.0), (1.0, norm_rms(hp_vec(clip_at(one('impMetalL'), 0.18, 0.05), 800.0), r * 0.5), 0.002))
+            return finish(y, -3.0, 0.02)
+        if kind == 'gravel':
+            r = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+            y = mix((1.0, x, 0.0), (1.0, norm_rms(hp_vec(clip_at(one(['sfx2_stones1', 'sfx2_stones2', 'sfx2_stones3', 'fzStoneL1'][i % 4]), 0.2, 0.06), 1200.0), r * 0.55), 0.002))
+            return finish(y, -3.0, 0.02)
+        if kind == 'snow':
+            r = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+            y = mix((1.0, x, 0.0),
+                    (1.0, norm_rms(hp_vec(clip_at(one(['fzSandL1', 'fzSandL2', 'fzSandR3'][i % 3]), 0.30, 0.08), 1400.0), r * 0.5), 0.004))
+            return finish(y, -3.0, 0.02)
+        if kind == 'grass':
+            r = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+            y = mix((1.0, x, 0.0),
+                    (1.0, norm_rms(hp_vec(clip_at(one(['sfx2_foot1', 'sfx2_foot2', 'footGrass1'][i % 3]), 0.22, 0.06), 1200.0), r * 0.4), 0.006))
+            return finish(y, -3.0, 0.02)
+        return finish(x, -3.0, 0.02)
+
     for kind, count in (('concrete', 4), ('metal', 4), ('wood', 4), ('gravel', 4), ('grass', 3), ('snow', 3)):
         keys = step_surface(kind, count)
         for i, k in enumerate(keys):
             if k == 'ftMetal4':
                 c['step_%s%d' % (kind, i + 1)] = step_metal4
             else:
-                c['step_%s%d' % (kind, i + 1)] = (lambda k=k: finish(one(k), -3.0, 0.02))
+                c['step_%s%d' % (kind, i + 1)] = (lambda kind=kind, k=k, i=i: _step(kind, k, i))
 
     # ---------------- weapon handling ----------------
     c['mag_out'] = mag_out
