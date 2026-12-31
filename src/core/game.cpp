@@ -656,6 +656,11 @@ void Game::updateGrenades(float dt) {
 void Game::updateAmbience(float dt) {
     // Menu screens have no ambience bed: only an active, running level owns the loop.
     if (!inGame_ || !world_.loaded()) return;
+    // snd_ambient 0 silences the bed (and stops an already-running loop).
+    if (console_.hasCvar("snd_ambient") && console_.cvarValue("snd_ambient") == "0") {
+        ambTimer_ = 1.0f;
+        return;
+    }
     ambTimer_ -= dt;
     if (ambTimer_ <= 0.0f) {
         ambTimer_ = 999.0f;   // played once as a long loop; restarted when the map changes

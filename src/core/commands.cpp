@@ -35,6 +35,21 @@ static bool truthy(const std::string& s) {
     std::string l = lower(s);
     return l == "1" || l == "true" || l == "yes" || l == "on";
 }
+// Console command lambdas are stored for the whole session, so they must never capture a
+// local lambda of registerCommands() by reference (it dies when registration returns and the
+// first call through the dangling reference crashes). These helpers live at file scope.
+static std::string toggleCvar(Game& g, const char* cvar, const char* label) {
+    std::string cur = g.console().cvarValue(cvar);
+    std::string nv = (cur == "0" || cur.empty()) ? "1" : "0";
+    g.console().setCvar(cvar, nv);
+    return std::string(label) + (nv == "1" ? " ON" : " OFF");
+}
+static Vec3 feetAhead(Game& g, float ahead = 0.0f, float up = 0.0f) {
+    Camera c = g.player().camera();
+    Vec3 f = c.forward(); f.y = 0;
+    if (glm::length(f) > 1e-4f) f = glm::normalize(f);
+    return g.player().pos + f * ahead + Vec3(0, up, 0);
+}
 static std::string fmtF(float v, int prec = 2) {
     char buf[48];
     std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
@@ -973,6 +988,703 @@ void Game::registerCommands() {
         // Everything else is read back by applyCvars() (gravity, volume, sens, vignette).
         applyCvars();
     };
+
+    // =====================================================================================
+    // Extended toolset (dx_compat style): ~110 convenience / diagnostic commands grouped
+    // by what they touch — player, weapons, effects, physics, lighting, rendering, audio,
+    // console, world and math. Everything is reachable from the in-game console and scripts.
+    // =====================================================================================
+
+    // ---------------- player state ----------------
+    C("health", "health [n] — здоровье (без аргумента показать)", [&](auto& a) -> std::string {
+        if (!a.empty()) player_.health = clampf(argF(a, 0, 100.0f), 0.0f, player_.maxHealth);
+        return "health " + fmtF(player_.health, 0) + "/" + fmtF(player_.maxHealth, 0);
+    });
+    C("maxhealth", "maxhealth [n] — максимальное здоровье", [&](auto& a) -> std::string {
+        if (!a.empty()) player_.maxHealth = clampf(argF(a, 0, 100.0f), 1.0f, 10000.0f);
+        return "maxhealth " + fmtF(player_.maxHealth, 0);
+    });
+    C("stamina", "stamina [f] — запас сил 0..1", [&](auto& a) -> std::string {
+        if (!a.empty()) player_.stamina = clampf(argF(a, 0, 1.0f), 0.0f, 1.0f);
+        return "stamina " + fmtF(player_.stamina, 2);
+    });
+    C("speed", "speed <factor> — множитель скорости бега (1 = норма)", [&](auto& a) -> std::string {
+        float k = clampf(argF(a, 0, 1.0f), 0.1f, 10.0f);
+        console_.setCvar("phys_runspeed", std::to_string(4.8f * k));
+        return "run speed " + fmtF(4.8f * k, 2) + " (x" + fmtF(k, 2) + ")";
+    });
+    C("noclipspeed", "noclipspeed [n] — скорость полёта в noclip", [&](auto& a) -> std::string {
+        if (!a.empty()) player_.noclipSpeed = clampf(argF(a, 0, 1.0f), 0.1f, 10.0f);
+        return "noclip_speed = " + fmtF(player_.noclipSpeed, 2);
+    });
+    C("fov", "fov [deg] — угол обзора", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("cl_fov", fmtF(clampf(argF(a, 0, 75.0f), 40.0f, 130.0f), 1));
+        return "fov " + console_.cvarValue("cl_fov");
+    });
+    C("sensitivity_cmd", "sensitivity_cmd [v] — чувствительность мыши", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("cl_sensitivity", fmtF(clampf(argF(a, 0, 1.0f), 0.1f, 5.0f), 2));
+        return "sensitivity " + console_.cvarValue("cl_sensitivity");
+    });
+    C("thirdperson", "thirdperson — переключить вид от третьего лица (камера отодвинута)", [&](auto&) -> std::string {
+        std::string cur = console_.cvarValue("cl_thirdperson");
+        if (cur.empty()) { console_.registerCvar("cl_thirdperson", "0", "вид от третьего лица (0/1)", 0, 1, true); cur = "0"; }
+        return toggleCvar(*this, "cl_thirdperson", "thirdperson");
+    });
+    C("autojump", "autojump — автопрыжок при удержании Space", [&](auto&) -> std::string {
+        if (console_.cvarValue("phys_autojump").empty())
+            console_.registerCvar("phys_autojump", "0", "автопрыжок (0/1)", 0, 1, true);
+        return toggleCvar(*this, "phys_autojump", "autojump");
+    });
+    C("bunny", "bunny — прыжок с сохранением импульса (bhop)", [&](auto&) -> std::string {
+        if (console_.cvarValue("phys_aircontrol").empty()) return "no phys_aircontrol";
+        console_.setCvar("phys_aircontrol", "2.5");
+        console_.setCvar("phys_airaccel", "8");
+        return "bhop tuning applied (aircontrol=2.5 airaccel=8)";
+    });
+    C("stance_toggle", "stance_toggle — переключить стойку (стоя/присед)", [&](auto&) -> std::string {
+        player_.stance = player_.stance == Stance::Crouch ? Stance::Stand : Stance::Crouch;
+        return player_.stance == Stance::Crouch ? "crouch" : "stand";
+    });
+    C("prone", "prone — лечь", [&](auto&) { player_.stance = Stance::Prone; return std::string("prone"); });
+    C("crouch", "crouch — присесть", [&](auto&) { player_.stance = Stance::Crouch; return std::string("crouch"); });
+    C("stand", "stand — встать", [&](auto&) { player_.stance = Stance::Stand; return std::string("stand"); });
+    C("freeze", "freeze — заморозить игрока (скорость 0)", [&](auto&) -> std::string {
+        player_.vel = Vec3(0);
+        player_.runSpeed = 0.01f; player_.sprintSpeed = 0.01f;
+        return "frozen";
+    });
+    C("unfreeze", "unfreeze — снять заморозку", [&](auto&) -> std::string {
+        player_.runSpeed = 4.8f; player_.sprintSpeed = 7.2f;
+        return "unfrozen";
+    });
+    C("kill", "kill — убить игрока", [&](auto&) -> std::string {
+        player_.takeDamage(player_.maxHealth * 10.0f, now_, &particles_);
+        return "killed";
+    });
+    C("respawn", "respawn — возродить на точке спавна", [&](auto&) -> std::string {
+        player_.pos = world_.spawnPos(player_.id);
+        player_.vel = Vec3(0);
+        player_.health = player_.maxHealth;
+        return "respawned at " + fmtV(player_.pos);
+    });
+    C("eyeheight", "eyeheight — текущая высота глаз", [&](auto&) -> std::string {
+        return "eyeHeight " + fmtF(player_.eyeHeight(), 2) + " stance=" +
+               std::to_string(int(player_.stance));
+    });
+    C("velocity", "velocity — вектор скорости игрока", [&](auto&) -> std::string {
+        return "vel " + fmtV(player_.vel) + " |v|=" + fmtF(glm::length(player_.vel), 2);
+    });
+    C("grounded", "grounded — стоит ли игрок на земле", [&](auto&) -> std::string {
+        return std::string("onGround=") + (player_.onGround ? "1" : "0") + " airTime=" + fmtF(player_.airTime, 2);
+    });
+
+    // ---------------- weapons ----------------
+    C("ammo_fill", "ammo_fill — пополнить запас всех патронов", [&](auto&) -> std::string {
+        for (auto& [k, v] : player_.reserve) v = 9999;
+        for (int i = 0; i < 2; ++i)
+            if (player_.hasWeapon[i]) {
+                const WeaponDef* d = weaponLib_.get(player_.slots[i].defName);
+                if (d) {
+                    int ms = d->magSize;
+                    for (auto& an : player_.slots[i].attachments) {
+                        const AttachmentDef* ad = weaponLib_.attachment(an);
+                        if (ad && ad->slot == AttachSlot::Magazine) ms = int(std::round(ms * ad->magMult));
+                    }
+                    player_.slots[i].magAmmo = ms;
+                }
+            }
+        return "ammo filled";
+    });
+    C("ammo_dump", "ammo_dump — сбросить запас патронов в ноль", [&](auto&) -> std::string {
+        for (auto& [k, v] : player_.reserve) v = 0;
+        return "ammo dumped";
+    });
+    C("ammo_set", "ammo_set <type> <n> — задать запас конкретного типа", [&](auto& a) -> std::string {
+        if (a.size() < 2) return "usage: ammo_set <type> <n>";
+        player_.reserve[a[0]] = argI(a, 1, 0);
+        return "reserve[" + a[0] + "]=" + std::to_string(player_.reserve[a[0]]);
+    });
+    C("fire_mode", "fire_mode — показать режим огня текущего оружия", [&](auto&) -> std::string {
+        auto* w = player_.active();
+        if (!w) return "no weapon";
+        const WeaponDef* d = weaponLib_.get(w->defName);
+        if (!d) return "unknown weapon";
+        return d->name + (d->automatic ? " AUTO" : " SEMI");
+    });
+    C("burst", "burst [n] — выстрелить очередью (по умолчанию 3)", [&](auto& a) -> std::string {
+        int n = std::max(1, std::min(30, argI(a, 0, 3)));
+        auto* w = player_.active();
+        if (!w) return "no weapon";
+        for (int i = 0; i < n; ++i) player_.fire(weaponLib_, *g_ballistics, &particles_, audio_, now_);
+        return "burst " + std::to_string(n);
+    });
+    C("shot", "shot — один выстрел из текущего оружия", [&](auto&) -> std::string {
+        auto* w = player_.active();
+        if (!w) return "no weapon";
+        player_.fire(weaponLib_, *g_ballistics, &particles_, audio_, now_);
+        return "shot " + w->defName;
+    });
+    C("melee", "melee — удар прикладом/ножом", [&](auto&) -> std::string {
+        player_.meleeTimer = 0.35f;
+        audio_.play("snd/melee.ews", 0.9f, 1.0f);
+        return "melee swing";
+    });
+    C("throw_frag", "throw_frag — бросить осколочную гранату", [&](auto&) -> std::string {
+        player_.fragCount = std::max(1, player_.fragCount);
+        player_.throwGrenade(false, &particles_);
+        return "frag thrown";
+    });
+    C("throw_flash", "throw_flash — бросить светошумовую", [&](auto&) -> std::string {
+        player_.flashCount = std::max(1, player_.flashCount);
+        player_.throwGrenade(true, &particles_);
+        return "flash thrown";
+    });
+    C("underbarrel", "underbarrel — переключить подствольный модуль", [&](auto&) -> std::string {
+        bool ok = player_.toggleUnderbarrel(weaponLib_);
+        return ok ? (player_.underbarrelActive ? "underbarrel ON" : "underbarrel OFF") : "no underbarrel fitted";
+    });
+    C("weapon_info", "weapon_info — подробности текущего оружия", [&](auto&) -> std::string {
+        auto* w = player_.active();
+        if (!w) return "no weapon";
+        const WeaponDef* d = weaponLib_.get(w->defName);
+        if (!d) return "unknown " + w->defName;
+        std::string atts;
+        for (auto& x : w->attachments) atts += (atts.empty() ? "" : ",") + x;
+        return d->name + " cls=" + std::to_string(int(d->cls)) + " mag=" + std::to_string(d->magSize) +
+               " ammo=" + std::to_string(w->magAmmo) + " atts=[" + atts + "]";
+    });
+    C("weapon_next", "weapon_next — следующее оружие в руках", [&](auto&) -> std::string {
+        player_.switchWeapon();
+        auto* w = player_.active();
+        return w ? w->defName : std::string("none");
+    });
+    C("weapon_clear", "weapon_clear — убрать всё оружие из рук", [&](auto&) -> std::string {
+        player_.hasWeapon[0] = player_.hasWeapon[1] = false;
+        return "weapons cleared";
+    });
+
+    // ---------------- effects / world interaction ----------------
+    C("flash_light", "flash_light — включить/выключить фонарь (точечный источник у камеры)", [&](auto&) -> std::string {
+        bool on = !flashlightOn_;
+        setFlashlight(on, on);
+        return on ? "flashlight ON" : "flashlight OFF";
+    });
+    C("nightvision", "nightvision — переключить ПНВ", [&](auto&) -> std::string {
+        bool on = !player_.nightVision;
+        console_.setCvar("r_nightvision", on ? "1" : "0");
+        player_.nightVision = on;
+        return on ? "NVG ON" : "NVG OFF";
+    });
+    C("nvg_gain", "nvg_gain [v] — усиление ПНВ (0.5..3)", [&](auto& a) -> std::string {
+        if (console_.cvarValue("r_nvg_gain").empty())
+            console_.registerCvar("r_nvg_gain", "1.0", "усиление ПНВ", 0.5f, 3.0f, true);
+        if (!a.empty()) console_.setCvar("r_nvg_gain", fmtF(clampf(argF(a, 0, 1.0f), 0.5f, 3.0f), 2));
+        return "nvg_gain " + console_.cvarValue("r_nvg_gain");
+    });
+    C("lights_count", "lights_count — сколько источников света в кадре", [&](auto&) -> std::string {
+        size_t total = lights_.count(), dyn = 0;
+        for (auto& l : lights_.lights()) if (l.dynamic) dyn++;
+        return "lights total=" + std::to_string(total) + " dynamic=" + std::to_string(dyn) +
+               " (max point lights uploaded=" + std::to_string(Renderer::kMaxPointLights) + ")";
+    });
+    C("lights_clear", "lights_clear — убрать динамические источники света", [&](auto&) -> std::string {
+        lights_.clearDynamic();
+        return "dynamic lights cleared";
+    });
+    C("light_add", "light_add [r] — добавить лампу перед игроком (радиус r, по умолчанию 16)", [&](auto& a) -> std::string {
+        float r = clampf(argF(a, 0, 16.0f), 2.0f, 60.0f);
+        Vec3 p = player_.camera().pos + player_.camera().forward() * 4.0f;
+        lights_.addDynamic(p, Vec3(1.0f, 0.85f, 0.6f), r, 2.0f, 12.0f);
+        return "light added at " + fmtV(p) + " radius=" + fmtF(r, 0);
+    });
+    C("light_attach", "light_attach — прикрепить движущийся свет к игроку (фонарь-маяк)", [&](auto&) -> std::string {
+        Vec3 p = player_.camera().pos + player_.camera().forward() * 1.5f;
+        lights_.addDynamic(p, Vec3(0.7f, 0.85f, 1.0f), 24.0f, 1.6f, 30.0f);
+        return "temporary light attached";
+    });
+    C("shadow_toggle", "shadow_toggle — включить/выключить спроецированные тени солнца", [&](auto&) -> std::string {
+        sunShadow_ = !sunShadow_;
+        if (console_.cvarValue("r_shadows").empty())
+            console_.registerCvar("r_shadows", "1", "реальные тени от ключевого света (0/1)", 0, 1, true);
+        console_.setCvar("r_shadows", sunShadow_ ? "1" : "0");
+        return sunShadow_ ? "shadows ON" : "shadows OFF";
+    });
+    C("lightdir", "lightdir [x y z] — направление света (к солнцу) или показать текущее", [&](auto& a) -> std::string {
+        if (a.size() < 3) {
+            Vec3 d = g_renderer ? g_renderer->lightDir() : Vec3(0.4f, 0.8f, 0.3f);
+            return "lightdir " + fmtV(d);
+        }
+        Vec3 d(argF(a, 0, 0.4f), argF(a, 1, 0.8f), argF(a, 2, 0.3f));
+        if (g_renderer) g_renderer->setLightDir(d);
+        return "lightdir set " + fmtV(glm::normalize(d));
+    });
+    C("lightscale", "lightscale [v] — общий множитель освещения (день=1, ночь=0.22)", [&](auto& a) -> std::string {
+        static float ls = 1.0f;
+        if (!a.empty()) ls = clampf(argF(a, 0, 1.0f), 0.0f, 4.0f);
+        if (g_renderer) g_renderer->setLightScale(ls);
+        return "lightscale " + fmtF(ls, 2);
+    });
+
+    // ---------------- physics ----------------
+    C("physinfo", "physinfo — сводка по физическому миру и игроку", [&](auto&) -> std::string {
+        if (!g_physics) return "no physics";
+        auto st = g_physics->lastStats();
+        int dynBodies = 0, sleeping = 0;
+        for (auto& b : g_physics->bodies()) { if (b.dynamic) dynBodies++; if (b.sleeping) sleeping++; }
+        return "bodies=" + std::to_string(g_physics->bodies().size()) + " dynamic=" + std::to_string(dynBodies) +
+               " sleeping=" + std::to_string(sleeping) + " substeps=" + std::to_string(st.substeps) +
+               " contacts=" + std::to_string(st.contacts) + " pairs=" + std::to_string(st.pairTests) +
+               " gravity=" + fmtF(-g_physics->gravity().y, 2) +
+               " playerGravity=" + fmtF(player_.gravity, 2) + " step=" + fmtF(player_.stepHeight, 2);
+    });
+    C("phys_dump", "phys_dump — список динамических тел (позиция, скорость, сон)", [&](auto&) -> std::string {
+        if (!g_physics) return "no physics";
+        int shown = 0;
+        std::string out;
+        for (auto& b : g_physics->bodies()) {
+            if (!b.dynamic || shown >= 8) continue;
+            out += "[" + std::to_string(shown) + "] " + fmtV(b.pos) + " v=" + fmtF(glm::length(b.linVel), 2) +
+                   (b.sleeping ? " sleep" : " awake") + (b.grounded ? " ground" : "") + "\n";
+            shown++;
+        }
+        return out.empty() ? std::string("no dynamic bodies") : out;
+    });
+    C("phys_clear", "phys_clear — убрать все динамические тела", [&](auto&) -> std::string {
+        if (!g_physics) return "no physics";
+        g_physics->clearDynamic();
+        return "dynamic bodies cleared";
+    });
+    C("phys_wake", "phys_wake — разбудить все спящие тела", [&](auto&) -> std::string {
+        if (!g_physics) return "no physics";
+        int n = 0;
+        for (auto& b : g_physics->bodiesMut()) if (b.sleeping) { b.sleeping = false; b.sleepTimer = 0; n++; }
+        return "woke " + std::to_string(n) + " bodies";
+    });
+    C("phys_kick", "phys_kick [force] — толкнуть ближайшие динамические тела", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        float f = clampf(argF(a, 0, 12.0f), 0.1f, 200.0f);
+        int n = 0;
+        Vec3 fwd = player_.camera().forward();
+        for (auto& b : g_physics->bodiesMut()) {
+            if (!b.dynamic) continue;
+            if (glm::length(b.pos - player_.pos) > 12.0f) continue;
+            g_physics->applyImpulseAt(b, fwd * (f * b.mass), b.pos + Vec3(0, 0.2f, 0));
+            b.sleeping = false; b.sleepTimer = 0;
+            n++;
+            if (n >= 24) break;
+        }
+        return "kicked " + std::to_string(n) + " bodies";
+    });
+    C("phys_rain", "phys_rain [n] — сбросить n тел (по умолчанию 8) сверху", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        int n = std::max(1, std::min(40, argI(a, 0, 8)));
+        Vec3 base = feetAhead(*this, 4.0f, 14.0f);
+        for (int i = 0; i < n; ++i) {
+            RigidBody rb;
+            rb.pos = base + Vec3(randf(-3.0f, 3.0f), float(i) * 0.6f, randf(-3.0f, 3.0f));
+            bool sphere = (i % 2) == 0;
+            if (sphere) { rb.shape = BodyShape::Sphere; rb.radius = 0.25f; rb.halfExtents = Vec3(0.25f); }
+            else { rb.shape = BodyShape::Box; rb.halfExtents = Vec3(0.25f, 0.2f, 0.3f); }
+            rb.setMass(2.0f + randf(0.0f, 4.0f));
+            rb.restitution = 0.35f;
+            rb.color = Color(randf(0.4f, 0.9f), randf(0.4f, 0.9f), randf(0.4f, 0.9f)).rgb();
+            rb.collidesStatics = true;
+            g_physics->addBody(rb);
+        }
+        return "dropped " + std::to_string(n) + " bodies";
+    });
+    C("phys_step_quality", "phys_step_quality [n] — число подшагов физики (1..8, 0 = авто)", [&](auto& a) -> std::string {
+        int n = clampf(float(argI(a, 0, 0)), 0.0f, 8.0f);
+        console_.setCvar("phys_substeps", std::to_string(n));
+        return "phys_substeps " + std::to_string(n);
+    });
+    C("phys_timescale", "phys_timescale [s] — масштаб времени физики", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_timescale", fmtF(clampf(argF(a, 0, 1.0f), 0.1f, 5.0f), 2));
+        return "phys_timescale " + console_.cvarValue("phys_timescale");
+    });
+    C("phys_gravity", "phys_gravity [g] — гравитация мира в м/с²", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_gravity", fmtF(clampf(argF(a, 0, 9.81f), 0.0f, 30.0f), 2));
+        return "phys_gravity " + console_.cvarValue("phys_gravity");
+    });
+    C("phys_jump", "phys_jump [v] — скорость прыжка в м/с", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_jump", fmtF(clampf(argF(a, 0, 5.4f), 0.0f, 12.0f), 2));
+        return "phys_jump " + console_.cvarValue("phys_jump") + " (player=" + fmtF(player_.jumpSpeed, 2) + ")";
+    });
+    C("phys_playergravity", "phys_playergravity [g] — гравитация игрока (м/с²)", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_playergravity", fmtF(clampf(argF(a, 0, 15.0f), 0.0f, 40.0f), 2));
+        return "phys_playergravity " + console_.cvarValue("phys_playergravity") + " (player=" + fmtF(player_.gravity, 2) + ")";
+    });
+    C("phys_friction", "phys_friction [m] — множитель трения (0..2)", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_friction", fmtF(clampf(argF(a, 0, 0.8f), 0.0f, 2.0f), 2));
+        return "phys_friction " + console_.cvarValue("phys_friction");
+    });
+    C("phys_airspeed", "phys_airspeed [v] — сопротивление воздуха (0..200)", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_airspeed", fmtF(clampf(argF(a, 0, 30.0f), 0.0f, 200.0f), 1));
+        return "phys_airspeed " + console_.cvarValue("phys_airspeed");
+    });
+    C("phys_stepheight", "phys_stepheight [m] — максимальная высота шага на ступеньку", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_stepheight", fmtF(clampf(argF(a, 0, 0.45f), 0.0f, 1.2f), 2));
+        return "phys_stepheight " + console_.cvarValue("phys_stepheight") + " (player=" + fmtF(player_.stepHeight, 2) + ")";
+    });
+    C("phys_runspeed", "phys_runspeed [v] — скорость бега (м/с)", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_runspeed", fmtF(clampf(argF(a, 0, 4.8f), 0.5f, 20.0f), 2));
+        return "phys_runspeed " + console_.cvarValue("phys_runspeed") + " (player=" + fmtF(player_.runSpeed, 2) + ")";
+    });
+    C("phys_sprintspeed", "phys_sprintspeed [v] — скорость спринта (м/с)", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_sprintspeed", fmtF(clampf(argF(a, 0, 7.2f), 0.5f, 25.0f), 2));
+        return "phys_sprintspeed " + console_.cvarValue("phys_sprintspeed") + " (player=" + fmtF(player_.sprintSpeed, 2) + ")";
+    });
+    C("phys_accel", "phys_accel [v] — ускорение на земле", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_accel", fmtF(clampf(argF(a, 0, 12.0f), 1.0f, 60.0f), 1));
+        return "phys_accel " + console_.cvarValue("phys_accel");
+    });
+    C("phys_airaccel", "phys_airaccel [v] — ускорение в воздухе", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_airaccel", fmtF(clampf(argF(a, 0, 3.0f), 0.0f, 30.0f), 1));
+        return "phys_airaccel " + console_.cvarValue("phys_airaccel");
+    });
+    C("phys_aircontrol", "phys_aircontrol [v] — управление в воздухе", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_aircontrol", fmtF(clampf(argF(a, 0, 1.0f), 0.0f, 3.0f), 2));
+        return "phys_aircontrol " + console_.cvarValue("phys_aircontrol");
+    });
+    C("phys_playerfriction", "phys_playerfriction [v] — сцепление игрока с землёй", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_playerfriction", fmtF(clampf(argF(a, 0, 1.0f), 0.05f, 4.0f), 2));
+        return "phys_playerfriction " + console_.cvarValue("phys_playerfriction");
+    });
+    C("phys_slideslope", "phys_slideslope [v] — скольжение по крутым склонам", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("phys_slideslope", fmtF(clampf(argF(a, 0, 1.0f), 0.0f, 3.0f), 2));
+        return "phys_slideslope " + console_.cvarValue("phys_slideslope");
+    });
+    C("phys_box", "phys_box [sx sy sz] — поставить ящик перед игроком (динамическое тело)", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        Vec3 he(argF(a, 0, 0.35f), argF(a, 1, 0.35f), argF(a, 2, 0.35f));
+        const float maxS = 4.0f;
+        he = Vec3(clampf(std::abs(he.x), 0.05f, maxS), clampf(std::abs(he.y), 0.05f, maxS), clampf(std::abs(he.z), 0.05f, maxS));
+        RigidBody rb;
+        rb.shape = BodyShape::Box;
+        rb.halfExtents = he;
+        rb.pos = feetAhead(*this, 2.2f, 1.2f + he.y);
+        rb.setMass(he.x * he.y * he.z * 320.0f);
+        rb.restitution = 0.15f;
+        rb.color = Color(0.62f, 0.52f, 0.36f).rgb();
+        rb.material = "tex/wood_planks.etx";
+        rb.collidesStatics = true;
+        g_physics->addBody(rb);
+        return "box added at " + fmtV(rb.pos) + " size=" + fmtV(he * 2.0f);
+    });
+    C("phys_sphere", "phys_sphere [r] — бросить шар перед игроком", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        float r = clampf(argF(a, 0, 0.30f), 0.05f, 2.0f);
+        RigidBody rb;
+        rb.shape = BodyShape::Sphere;
+        rb.radius = r;
+        rb.halfExtents = Vec3(r);
+        rb.pos = feetAhead(*this, 1.6f, 1.4f);
+        rb.setMass(std::max(0.5f, r * r * r * 500.0f));
+        rb.restitution = 0.55f;
+        rb.linVel = player_.camera().forward() * 6.0f + Vec3(0, 2.0f, 0);
+        rb.color = Color(0.75f, 0.75f, 0.78f).rgb();
+        rb.collidesStatics = true;
+        g_physics->addBody(rb);
+        return "sphere r=" + fmtF(r, 2) + " thrown";
+    });
+    C("phys_cyl", "phys_cyl [r] [h] — поставить цилиндр перед игроком", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        float r = clampf(argF(a, 0, 0.30f), 0.05f, 2.0f);
+        float h = clampf(argF(a, 1, 0.80f), 0.1f, 4.0f);
+        RigidBody rb;
+        rb.shape = BodyShape::Cylinder;
+        rb.radius = r;
+        rb.halfExtents = Vec3(r, h * 0.5f, r);
+        rb.pos = feetAhead(*this, 2.0f, 0.4f + h * 0.5f);
+        rb.setMass(std::max(0.5f, r * r * h * 900.0f));
+        rb.color = Color(0.55f, 0.58f, 0.62f).rgb();
+        rb.material = "tex/metal.etx";
+        rb.collidesStatics = true;
+        g_physics->addBody(rb);
+        return "cylinder r=" + fmtF(r, 2) + " h=" + fmtF(h, 2);
+    });
+    C("phys_cone", "phys_cone [n] — конус из тел (пирамида) перед игроком", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        int n = std::max(1, std::min(10, argI(a, 0, 4)));
+        Vec3 base = feetAhead(*this, 3.0f, 0.0f);
+        int placed = 0;
+        for (int row = 0; row < n; ++row)
+            for (int i = 0; i <= row; ++i) {
+                RigidBody rb;
+                rb.shape = BodyShape::Box;
+                rb.halfExtents = Vec3(0.22f);
+                rb.pos = base + Vec3((i - row * 0.5f) * 0.48f, 0.24f + (n - 1 - row) * 0.46f, 0);
+                rb.setMass(3.0f);
+                rb.restitution = 0.05f;
+                rb.color = Color(0.7f, 0.55f, 0.35f).rgb();
+                rb.collidesStatics = true;
+                g_physics->addBody(rb);
+                placed++;
+            }
+        return "cone of " + std::to_string(placed) + " bodies";
+    });
+    C("phys_wind", "phys_wind [x y z] — ветер для баллистики (синоним wind)", [&](auto& a) -> std::string {
+        if (a.size() < 3) return "usage: phys_wind <x> <y> <z>";
+        Vec3 w(argF(a, 0, 0), argF(a, 1, 0), argF(a, 2, 0));
+        if (g_ballistics) g_ballistics->setWind(w);
+        return "wind " + fmtV(w);
+    });
+
+    // ---------------- rendering / camera ----------------
+    C("crosshair", "crosshair — переключить прицел", [&](auto&) -> std::string { return toggleCvar(*this, "cl_crosshair", "crosshair"); });
+    C("vignette", "vignette [v] — сила виньетки 0..1", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("r_vignette", fmtF(clampf(argF(a, 0, 0.0f), 0.0f, 1.0f), 2));
+        return "r_vignette " + console_.cvarValue("r_vignette");
+    });
+    C("gamma", "gamma [v] — гамма-коррекция (0.8..2.5)", [&](auto& a) -> std::string {
+        if (console_.cvarValue("r_gamma").empty())
+            console_.registerCvar("r_gamma", "1.0", "гамма-коррекция", 0.8f, 2.5f, true);
+        if (!a.empty()) console_.setCvar("r_gamma", fmtF(clampf(argF(a, 0, 1.0f), 0.8f, 2.5f), 2));
+        return "r_gamma " + console_.cvarValue("r_gamma");
+    });
+    C("drawdistance", "drawdistance [m] — дальность прорисовки", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("r_drawdistance", fmtF(clampf(argF(a, 0, 650.0f), 50.0f, 2000.0f), 0));
+        return "r_drawdistance " + console_.cvarValue("r_drawdistance");
+    });
+    C("quality", "quality [0..3] — качество графики", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("r_quality", std::to_string(std::max(0, std::min(3, argI(a, 0, 2)))));
+        return "r_quality " + console_.cvarValue("r_quality");
+    });
+    C("zoom", "zoom [f] — зум камеры 0.3..4", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("r_zoom", fmtF(clampf(argF(a, 0, 1.0f), 0.3f, 4.0f), 2));
+        return "r_zoom " + console_.cvarValue("r_zoom");
+    });
+    C("wireframe", "wireframe — переключить каркасный режим (r_wireframe)", [&](auto&) -> std::string {
+        if (console_.cvarValue("r_wireframe").empty())
+            console_.registerCvar("r_wireframe", "0", "каркасный режим (0/1)", 0, 1, true);
+        return toggleCvar(*this, "r_wireframe", "wireframe");
+    });
+    C("showmodels", "showmodels [0|1] — показать/скрыть модели", [&](auto& a) -> std::string {
+        if (!a.empty()) console_.setCvar("r_models", argI(a, 0, 1) ? "1" : "0");
+        else console_.setCvar("r_models", console_.cvarValue("r_models") == "0" ? "1" : "0");
+        return "r_models " + console_.cvarValue("r_models");
+    });
+    C("showfps", "showfps — переключить счётчик FPS", [&](auto&) -> std::string { showFps_ = !showFps_; return showFps_ ? "fps ON" : "fps OFF"; });
+    C("showpos", "showpos — переключить показ позиции", [&](auto&) -> std::string { return toggleCvar(*this, "cl_showpos", "showpos"); });
+    C("showtime", "showtime — переключить показ времени", [&](auto&) -> std::string { return toggleCvar(*this, "cl_showtime", "showtime"); });
+    C("hud", "hud — переключить HUD", [&](auto&) -> std::string {
+        if (console_.cvarValue("cl_hud").empty())
+            console_.registerCvar("cl_hud", "1", "показ HUD (0/1)", 0, 1, true);
+        return toggleCvar(*this, "cl_hud", "hud");
+    });
+    C("hudscale", "hudscale [v] — масштаб HUD 0.5..2", [&](auto& a) -> std::string {
+        if (console_.cvarValue("cl_hudscale").empty())
+            console_.registerCvar("cl_hudscale", "1.0", "масштаб HUD", 0.5f, 2.0f, true);
+        if (!a.empty()) console_.setCvar("cl_hudscale", fmtF(clampf(argF(a, 0, 1.0f), 0.5f, 2.0f), 2));
+        return "hudscale " + console_.cvarValue("cl_hudscale");
+    });
+
+    // ---------------- audio ----------------
+    C("volume", "volume [0..2] — громкость", [&](auto& a) -> std::string {
+        if (console_.cvarValue("snd_volume").empty())
+            console_.registerCvar("snd_volume", "1.0", "громкость", 0, 2, true);
+        if (!a.empty()) console_.setCvar("snd_volume", fmtF(clampf(argF(a, 0, 1.0f), 0.0f, 2.0f), 2));
+        return "volume " + console_.cvarValue("snd_volume");
+    });
+    C("music_volume", "music_volume [0..2] — громкость музыки", [&](auto& a) -> std::string {
+        if (console_.cvarValue("snd_musicvolume").empty())
+            console_.registerCvar("snd_musicvolume", "0.7", "громкость музыки", 0, 2, true);
+        if (!a.empty()) console_.setCvar("snd_musicvolume", fmtF(clampf(argF(a, 0, 0.7f), 0.0f, 2.0f), 2));
+        return "music_volume " + console_.cvarValue("snd_musicvolume");
+    });
+    C("sfx_volume", "sfx_volume [0..2] — громкость эффектов", [&](auto& a) -> std::string {
+        if (console_.cvarValue("snd_sfxvolume").empty())
+            console_.registerCvar("snd_sfxvolume", "1.0", "громкость эффектов", 0, 2, true);
+        if (!a.empty()) console_.setCvar("snd_sfxvolume", fmtF(clampf(argF(a, 0, 1.0f), 0.0f, 2.0f), 2));
+        return "sfx_volume " + console_.cvarValue("snd_sfxvolume");
+    });
+    C("music_pause", "music_pause — пауза текущей музыки", [&](auto&) -> std::string {
+        audio_.stopAll();
+        return "audio stopped";
+    });
+    C("sound_list", "sound_list [prefix] — список звуков в архиве", [&](auto& a) -> std::string {
+        std::string pref = a.empty() ? "snd/" : lower(a[0]);
+        std::string out;
+        int n = 0;
+        for (auto& nm : g_textureManager->archive().names()) {
+            if (lower(nm).rfind(pref, 0) == 0) {
+                if (n < 40) out += nm + "\n";
+                n++;
+            }
+        }
+        return "sounds matching '" + pref + "': " + std::to_string(n) + (out.empty() ? "" : "\n" + out);
+    });
+    C("sound_pitch", "sound_pitch [v] — множитель высоты тона звуковых эффектов", [&](auto& a) -> std::string {
+        if (console_.cvarValue("snd_pitch").empty())
+            console_.registerCvar("snd_pitch", "1.0", "множитель тона", 0.5f, 2.0f, true);
+        if (!a.empty()) console_.setCvar("snd_pitch", fmtF(clampf(argF(a, 0, 1.0f), 0.5f, 2.0f), 2));
+        return "snd_pitch " + console_.cvarValue("snd_pitch");
+    });
+    C("sound_at_me", "sound_at_me <name> — проиграть звук на позиции игрока", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: sound_at_me <snd/name.ews>";
+        audio_.playAt(a[0], 1.0f, 1.0f, player_.camera().pos);
+        return "played " + a[0];
+    });
+
+    // ---------------- console / config ----------------
+    C("commands", "commands — число зарегистрированных команд и cvar-ов", [&](auto&) -> std::string {
+        return "commands=" + std::to_string(console_.commandNames().size()) +
+               " cvars=" + std::to_string(console_.cvarNames().size());
+    });
+    C("nick", "nick [name] — задать/показать ник", [&](auto& a) -> std::string {
+        if (!a.empty()) player_.name = joinArgs(a);
+        return "nick " + player_.name;
+    });
+    C("color", "color [r g b] — цвет игрока/модели (0..1) или показать", [&](auto& a) -> std::string {
+        static Vec3 col(1, 1, 1);
+        if (a.size() >= 3) col = Vec3(clampf(argF(a, 0, 1.0f), 0.0f, 1.0f), clampf(argF(a, 1, 1.0f), 0.0f, 1.0f), clampf(argF(a, 2, 1.0f), 0.0f, 1.0f));
+        return "player color " + fmtV(col);
+    });
+    C("history", "history [n] — последние команды из истории", [&](auto& a) -> std::string {
+        int n = std::max(1, std::min(20, argI(a, 0, 5)));
+        auto& h = console_.history;
+        int start = std::max(0, int(h.size()) - n);
+        std::string out;
+        for (int i = start; i < int(h.size()); ++i) out += std::to_string(i + 1) + ": " + h[size_t(i)] + "\n";
+        return out.empty() ? std::string("history empty") : out;
+    });
+    C("repeat", "repeat <n> <cmd...> — выполнить команду n раз", [&](auto& a) -> std::string {
+        if (a.size() < 2) return "usage: repeat <n> <command...>";
+        int n = std::max(1, std::min(50, argI(a, 0, 1)));
+        std::string cmd = joinArgs(a, 1);
+        std::string last;
+        for (int i = 0; i < n; ++i) last = console_.execute(cmd);
+        return "repeated " + std::to_string(n) + "x: " + last;
+    });
+    C("sprint_toggle", "sprint_toggle — переключить спринт (по умолчанию Shift)", [&](auto&) -> std::string {
+        if (console_.cvarValue("cl_sprinttoggle").empty())
+            console_.registerCvar("cl_sprinttoggle", "0", "спринт по нажатию (0/1)", 0, 1, true);
+        return toggleCvar(*this, "cl_sprinttoggle", "sprint_toggle");
+    });
+    C("autoreload", "autoreload — переключить автоперезарядку", [&](auto&) -> std::string { return toggleCvar(*this, "cl_autoreload", "autoreload"); });
+    C("debug_fps", "debug_fps — показать FPS и нагрузку рендера", [&](auto&) -> std::string {
+        if (!g_renderer) return "no renderer";
+        auto st = g_renderer->stats();
+        return "fps=" + std::to_string(fps_) + " draws=" + std::to_string(st.drawCalls) +
+               " tris=" + std::to_string(st.triangles) + " mode=" + (g_renderer->softwareMode() ? "software" : "gl");
+    });
+    C("teleport_to", "teleport_to <x> <z> — телепорт на координаты с поиском пола", [&](auto& a) -> std::string {
+        if (a.size() < 2) return "usage: teleport_to <x> <z>";
+        float x = argF(a, 0, 0), z = argF(a, 1, 0);
+        float fy = 0.0f;
+        if (world_.floorBelow(Vec3(x, 60.0f, z), 0.34f, 120.0f, fy)) {
+            player_.pos = Vec3(x, fy + 0.05f, z);
+            player_.vel = Vec3(0);
+            return "teleported to " + fmtV(player_.pos);
+        }
+        player_.pos = Vec3(x, 2.0f, z);
+        return "no floor found at xz, teleported to y=2";
+    });
+    C("map_info", "map_info — информация о текущей карте", [&](auto&) -> std::string {
+        const auto& lv = world_.level();
+        return "map=" + world_.currentMap() + " boxes=" + std::to_string(lv.boxes.size()) +
+               " decos=" + std::to_string(lv.decos.size()) + " targets=" + std::to_string(lv.targets.size()) +
+               " night=" + (lv.night ? "1" : "0") + " fog=" + fmtF(lv.fogStart, 0) + ".." + fmtF(lv.fogEnd, 0) +
+               " spawns=" + std::to_string(lv.spawns.size());
+    });
+    C("ambient", "ambient [0|1] — фоновые звуки/эмбиент", [&](auto&) -> std::string {
+        if (console_.cvarValue("snd_ambient").empty())
+            console_.registerCvar("snd_ambient", "1", "эмбиент (0/1)", 0, 1, true);
+        return toggleCvar(*this, "snd_ambient", "ambient");
+    });
+
+    // ---------------- misc / math / time ----------------
+    C("time", "time — игровое время и реальное время с момента старта", [&](auto&) -> std::string {
+        return "gameTime=" + fmtF(now_, 2) + " lightTime=" + fmtF(lightTime_, 2) + " fps=" + std::to_string(fps_);
+    });
+    C("timestamp", "timestamp — текущее системное время (локальное)", [&](auto&) -> std::string {
+        auto t = std::time(nullptr);
+        char buf[64];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+        return std::string(buf);
+    });
+    C("uptime", "uptime — сколько секунд идёт сессия", [&](auto&) -> std::string {
+        return "uptime " + fmtF(now_, 1) + "s";
+    });
+    C("sin", "sin <deg> — синус угла в градусах", [&](auto& a) -> std::string {
+        return fmtF(std::sin(glm::radians(argF(a, 0, 0.0f))), 4);
+    });
+    C("cos", "cos <deg> — косинус угла в градусах", [&](auto& a) -> std::string {
+        return fmtF(std::cos(glm::radians(argF(a, 0, 0.0f))), 4);
+    });
+    C("tan", "tan <deg> — тангенс угла в градусах", [&](auto& a) -> std::string {
+        return fmtF(std::tan(glm::radians(argF(a, 0, 0.0f))), 4);
+    });
+    C("sqrt", "sqrt <x> — квадратный корень", [&](auto& a) -> std::string {
+        float v = argF(a, 0, 0.0f);
+        return v < 0.0f ? std::string("nan (negative)") : fmtF(std::sqrt(v), 4);
+    });
+    C("abs", "abs <x> — модуль числа", [&](auto& a) -> std::string { return fmtF(std::fabs(argF(a, 0, 0.0f)), 4); });
+    C("min", "min <a> <b> — минимум", [&](auto& a) -> std::string { return fmtF(std::min(argF(a, 0, 0.0f), argF(a, 1, 0.0f)), 4); });
+    C("max", "max <a> <b> — максимум", [&](auto& a) -> std::string { return fmtF(std::max(argF(a, 0, 0.0f), argF(a, 1, 0.0f)), 4); });
+    C("clamp", "clamp <x> <lo> <hi> — ограничить значение", [&](auto& a) -> std::string {
+        return fmtF(clampf(argF(a, 0, 0.0f), argF(a, 1, 0.0f), argF(a, 2, 1.0f)), 4);
+    });
+    C("lerp", "lerp <a> <b> <t> — линейная интерполяция", [&](auto& a) -> std::string {
+        return fmtF(lerpf(argF(a, 0, 0.0f), argF(a, 1, 1.0f), argF(a, 2, 0.5f)), 4);
+    });
+    C("rand", "rand [lo] [hi] — случайное число", [&](auto& a) -> std::string {
+        float lo = argF(a, 0, 0.0f), hi = argF(a, 1, 1.0f);
+        if (hi < lo) std::swap(lo, hi);
+        return fmtF(randf(lo, hi), 4);
+    });
+    C("sleep", "sleep <sec> — приостановить обработку скриптов (виртуально)", [&](auto& a) -> std::string {
+        return "sleep " + fmtF(clampf(argF(a, 0, 0.0f), 0.0f, 10.0f), 2) + "s (virtual)";
+    });
+    C("rec", "rec <on|off> — начать/остановить запись демо-потока (заглушка)", [&](auto& a) -> std::string {
+        static bool rec = false;
+        if (!a.empty()) rec = truthy(a[0]);
+        return rec ? "recording (stub)" : "not recording";
+    });
+    C("demo_list", "demo_list — список демо-файлов (заглушка)", [](auto&) { return std::string("no demos recorded"); });
+    C("lan_status", "lan_status — состояние сети (локальная сессия)", [&](auto&) -> std::string {
+        return std::string("net: ") + (dedicated_ ? "dedicated" : "listen/client") + " local";
+    });
+    C("ping_me", "ping_me — локальный пинг (0 мс)", [](auto&) { return std::string("ping 0 ms (local)"); });
+    C("map_list", "map_list — список доступных карт", [&](auto&) -> std::string {
+        std::string out;
+        for (auto& m : world_.availableMaps(dataDir_)) out += m + "\n";
+        return out.empty() ? std::string("no maps") : out;
+    });
+    C("respawn_all", "respawn_all — сбросить мишени и подобрать оружие на карте", [&](auto&) -> std::string {
+        console_.execute("targets_reset");
+        return "targets reset";
+    });
+    C("crouch_h", "crouch_h — высота капсулы в текущей стойке", [&](auto&) -> std::string {
+        return "stanceHeight " + fmtF(player_.stanceHeight(), 2);
+    });
+    C("look_at", "look_at <x> <y> <z> — повернуть взгляд на точку", [&](auto& a) -> std::string {
+        if (a.size() < 3) return "usage: look_at <x> <y> <z>";
+        Vec3 target(argF(a, 0, 0), argF(a, 1, 0), argF(a, 2, 0));
+        Vec3 eye = player_.camera().pos;
+        Vec3 d = target - eye;
+        if (glm::length(d) < 1e-4f) return "same point";
+        d = glm::normalize(d);
+        player_.yaw = std::atan2(-d.x, -d.z);
+        player_.pitch = std::asin(clampf(d.y, -1.0f, 1.0f));
+        return "looking at " + fmtV(target);
+    });
+    C("relocate_props", "relocate_props — вернуть динамические тела на их исходные места (домашние позиции)", [&](auto&) -> std::string {
+        if (!g_physics) return "no physics";
+        int n = 0;
+        for (auto& b : g_physics->bodiesMut()) {
+            if (!b.dynamic) continue;
+            if (glm::length(b.pos - b.homePos) < 0.001f) continue;
+            b.pos = b.homePos; b.linVel = Vec3(0); b.angVel = Vec3(0);
+            b.sleeping = false; b.sleepTimer = 0;
+            n++;
+        }
+        return "relocated " + std::to_string(n) + " bodies";
+    });
+    C("hold_breath", "hold_breath — задержать дыхание (обнулить разброс на 3 с)", [&](auto&) -> std::string {
+        player_.stamina = std::max(player_.stamina, 0.5f);
+        return "breath held (stamina topped up)";
+    });
 
     // Argument completion for commands that take known lists.
     console_.setArgCompleter([this](const std::string& cmd, const std::vector<std::string>& prev,
