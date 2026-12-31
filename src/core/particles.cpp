@@ -32,6 +32,9 @@ void ParticleSystem::spawn(ParticleKind kind, const Vec3& pos, const Vec3& vel, 
         case ParticleKind::Flash:
             p.maxLife = 0.07f; p.size = 0.6f * scale; p.grow = 0.2f;
             p.color = Color(1,0.9f,0.55f,1); p.gravity = 0; p.drag = 0; break;
+        case ParticleKind::SmokeTrail:
+            p.maxLife = randf(0.5f, 1.3f); p.size = 0.16f * scale; p.grow = 0.55f * scale;
+            p.color = Color(0.72f, 0.72f, 0.74f, 0.42f); p.gravity = 0.25f; p.drag = 1.6f; break;
     }
     p.life = p.maxLife;
     particles_.push_back(p);
@@ -69,6 +72,10 @@ void ParticleSystem::addDecal(const Vec3& pos, const Vec3& normal, float size, i
     if (decals_.size() > kMaxDecals) decals_.erase(decals_.begin(), decals_.begin() + (decals_.size() - kMaxDecals));
 }
 
+void ParticleSystem::addScorch(const Vec3& pos, float size) {
+    addDecal(pos + Vec3(0, 0.02f, 0), Vec3(0, 1, 0), size, 1);
+}
+
 void ParticleSystem::renderDecals(Renderer& r, const Camera& cam, TextureManager& tex) {
     if (decals_.empty()) return;
     auto decalTex = [&](int material) -> unsigned {
@@ -104,6 +111,29 @@ void ParticleSystem::spawnExplosion(const Vec3& pos, float radius) {
     for (int i = 0; i < 25; ++i) {
         Vec3 v(randf(-1,1), randf(0,1), randf(-1,1));
         spawn(ParticleKind::Spark, pos, glm::normalize(v) * randf(6, 18), 1.0f);
+    }
+}
+
+void ParticleSystem::spawnTrail(const Vec3& pos, const Vec3& vel, float scale) {
+    // Grey exhaust puff: the tail of a flying rocket/grenade, drifting back along -vel.
+    spawn(ParticleKind::SmokeTrail, pos + Vec3(randf(-0.04f, 0.04f), randf(-0.04f, 0.04f), randf(-0.04f, 0.04f)),
+          -vel * 0.12f + Vec3(randf(-0.25f, 0.25f), randf(0.0f, 0.35f), randf(-0.25f, 0.25f)), scale);
+}
+
+void ParticleSystem::spawnDust(const Vec3& pos, const Vec3& vel, float scale) {
+    spawn(ParticleKind::Dust, pos, vel, scale);
+}
+
+void ParticleSystem::spawnFlash(const Vec3& pos, const Vec3& vel, float scale) {
+    spawn(ParticleKind::Flash, pos, vel, scale);
+}
+
+void ParticleSystem::spawnSpray(const Vec3& pos, const Vec3& normal, const Vec3& dir, int count,
+                                float spread, float speed, float damage) {
+    // Shotgun / flamethrower cone: short-lived fire-sparks that inherit the blast direction.
+    for (int i = 0; i < count; ++i) {
+        Vec3 v = dir * speed + Vec3(randf(-spread, spread), randf(-spread, spread), randf(-spread, spread));
+        spawn(ParticleKind::Fire, pos, v, 0.5f + damage * 0.01f);
     }
 }
 
@@ -146,6 +176,7 @@ void ParticleSystem::render3D(Renderer& r, const Camera& cam, TextureManager& te
         {ParticleKind::Spark, "tex/spark.etx"},
         {ParticleKind::Debris, "tex/spark.etx"},
         {ParticleKind::Blood, "tex/blood.etx"},
+        {ParticleKind::SmokeTrail, "tex/smoke.etx"},
     };
     // crude depth sort back-to-front
     std::vector<size_t> order(particles_.size());

@@ -42,6 +42,22 @@ struct Player {
     bool sprinting = false, ads = false, reloading = false;
     float reloadTimer = 0, fireCooldown = 0, recoilPitch = 0, recoilYaw = 0;
     float adsBlend = 0, bobPhase = 0, meleeTimer = 0;
+    // --- sprint stamina (Shift): a finite sprint pool. Sprinting drains it, standing/walking
+    // refills it; at zero the player is exhausted and has to wait for a partial refill before
+    // sprinting again (hysteresis so it does not stutter on the boundary).
+    float stamina = 1.0f, staminaMax = 1.0f;
+    bool exhausted = false;
+    float staminaDrain = 0.22f;     // units/s while sprinting (about 4.5 s of full sprint)
+    float staminaRegen = 0.26f;     // units/s while not sprinting
+    float exhaustRecover = 0.28f;   // fraction that must be regained before sprinting again
+    float sprintFovBlend = 0.0f;    // smoothed sprint FOV kick (0..1)
+    // --- aim down sights: optic zoom + scope overlay for long-range optics
+    bool reloadStartSound = false, reloadEndSound = false, reloadBoltSound = false;
+    float switchSoundTimer = -1.0f;
+    float adsZoom = 1.0f;           // current optic magnification (smoothly moves towards target)
+    float adsZoomSmooth = 1.0f;
+    float scopeZoom() const;                     // optical magnification from the fitted optic
+    bool scopeActive(const WeaponLibrary& lib) const;   // true while ADS through a magnified optic
     bool nightVision = false;
     // Key "3": cycles which weapon module is fitted/active — Off -> Muzzle -> Optic ->
     // Magazine -> Grip -> Underbarrel -> Off. Only modules the gun allows are cycled;
@@ -56,6 +72,17 @@ struct Player {
     int wModuleAmmo = 0, moduleCap = 0;
     float moduleRegen = 0, moduleCooldown = 0;
     void fireModule(const WeaponLibrary& lib, Ballistics& ball, class ParticleSystem* fx, class AudioEngine& audio);
+    // Sounds the player owns (steps, landing, breath): emitted from update() so they follow
+    // the current surface/material under the feet.
+    std::string surfaceSound = "concrete";      // concrete | metal | wood | gravel | grass | snow
+    // Called whenever a footstep is emitted: game.cpp hooks this to make noise the AI/world
+    // reacts to and to keep the surface in sync with the floor material.
+    std::function<void(const std::string&, float)> onFootstep;
+    int stepVariant = 0;
+    float stepAccum = 0.0f;
+    float breathTimer = 0.0f;
+    bool wasOnGround = false;
+    float airTime = 0.0f;
     int fragCount = 4, flashCount = 2;
     std::map<std::string, int> reserve;   // ammoName -> reserve rounds
     WeaponInstance slots[2];
@@ -65,6 +92,8 @@ struct Player {
     int kills = 0, deaths = 0;
 
     WeaponInstance* active() { return hasWeapon[activeSlot] ? &slots[activeSlot] : nullptr; }
+    const WeaponInstance* active() const { return hasWeapon[activeSlot] ? &slots[activeSlot] : nullptr; }
+    const AttachmentDef* opticModule(const WeaponLibrary& lib) const;
     void giveWeapon(const WeaponInstance& w, int slot = -1);
     void switchWeapon();                    // keys 1 and 2 both do this
     bool reload(const WeaponLibrary& lib);

@@ -91,6 +91,12 @@ public:
 
     void spawnGroundWeapons();
     void updateGrenades(float dt);
+    void onExplosion(const Vec3& pos, float radius, float damage, bool flash, int ownerId);
+    void onBulletImpact(const Vec3& pos, const Vec3& normal, int material, int ownerId, bool heavy);
+    // Ambient sound bed (wind/city/forest) chosen by the level; restarted when the map changes.
+    void updateAmbience(float dt);
+    std::string ambSound_;
+    float ambTimer_ = 4.0f;
     void updatePickup();
     void interactPickup();
     bool traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const;

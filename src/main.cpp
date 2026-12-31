@@ -132,6 +132,10 @@ int runClientApp(const LaunchArgs& a) {
         if (g_renderer) g_renderer->resize(win.width(), win.height());
     }
     if (!a.execCmd.empty()) game->console().execute(a.execCmd);
+    // Start the OS audio sink so the mixer is actually heard (waveOut on Windows, a raw PCM
+    // pipe to pulse/alsa/pipewire on Linux). When no sink exists the game stays silent and
+    // dump_audio can still render the mix to a WAV file.
+    enc::startAudioOutput(enc::g_audio);
     LOGC_I("core", "main loop starting (" + std::to_string(win.width()) + "x" + std::to_string(win.height()) +
          ", " + (software ? "software" : "opengl") + " renderer)");
 
@@ -152,6 +156,7 @@ int runClientApp(const LaunchArgs& a) {
         win.input().endFrame();
     }
     LOGC_I("core", "main loop exited");
+    enc::stopAudioOutput();
     g_onWindowResize = nullptr;
     game->shutdown();
     game.reset();

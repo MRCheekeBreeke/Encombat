@@ -4,7 +4,7 @@
 
 namespace enc {
 
-enum class ParticleKind { Smoke, Fire, Spark, Debris, Dust, Blood, Explosion, Flash };
+enum class ParticleKind { Smoke, Fire, Spark, Debris, Dust, Blood, Explosion, Flash, SmokeTrail };
 
 struct Particle {
     ParticleKind kind = ParticleKind::Smoke;
@@ -44,11 +44,18 @@ public:
     void spawnImpact(const Vec3& pos, const Vec3& normal, int material);
     // Adds a bullet hole and returns it; the game decides the texture from the material.
     void addDecal(const Vec3& pos, const Vec3& normal, float size = 0.16f, int material = 0);
+    // A scorch mark on the ground under an explosion (uses the concrete decal, tinted dark).
+    void addScorch(const Vec3& pos, float size);
     void renderDecals(class Renderer& r, const struct Camera& cam, class TextureManager& tex);
     void clearDecals() { decals_.clear(); }
     size_t decalCount() const { return decals_.size(); }
     void spawnExplosion(const Vec3& pos, float radius);
     void spawnMuzzleFlash(const Vec3& pos, const Vec3& dir);
+    // Cheap per-frame emitters used by flying grenades/rockets.
+    void spawnTrail(const Vec3& pos, const Vec3& vel, float scale = 0.4f);
+    void spawnDust(const Vec3& pos, const Vec3& vel, float scale = 0.6f);
+    void spawnFlash(const Vec3& pos, const Vec3& vel, float scale = 1.0f);
+    void spawnSpray(const Vec3& pos, const Vec3& normal, const Vec3& dir, int count, float spread, float speed, float damage);
     void screenEffect(const std::string& tex, float x, float y, float scale, float life, const Color& col = Color(1,1,1,1));
     void update(float dt);
     void render3D(class Renderer& r, const Camera& cam, class TextureManager& tex);

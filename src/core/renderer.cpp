@@ -57,9 +57,24 @@ void main(){
   // default up normal instead of a NaN normalize.
   float nl = length(vNorm);
   vec3 n = nl > 1e-4 ? vNorm / nl : vec3(0.0, 1.0, 0.0);
-  float diff = max(dot(n, normalize(uLightDir)), 0.0);
+  // Light-space relief: compare the texel against its neighbours in the direction the key
+  // light comes from, and tilt the normal by that gradient. Flat-quad worlds gain surface
+  // depth without needing per-vertex normals baked into the geometry.
+  float bump = 0.0;
+  if (uTextured) {
+    float g0 = dot(texture(uTex, vUV).rgb, vec3(0.299, 0.587, 0.114));
+    vec2 ldir = normalize(vec2(0.4, 0.3) - vec2(0.5));
+    float g1 = dot(texture(uTex, vUV + ldir * (1.0 / 256.0)).rgb, vec3(0.299, 0.587, 0.114));
+    bump = (g0 - g1) * 2.6;
+  }
+  vec3 nb = normalize(n + vec3(0.9, 0.9, 0.25) * bump);
+  float diff = max(dot(nb, normalize(uLightDir)), 0.0);
+  float fill = max(dot(n, normalize(vec3(-0.55, 0.25, -0.65))), 0.0);
   float hemi = 0.5 + 0.5*n.y;
-  vec3 col = c.rgb * vTint.rgb * (0.34 + 0.50*diff + 0.22*hemi) * uLightColor;
+  // Key light + cool fill light + hemisphere ambient: vertical faces read instead of
+  // dropping to near black. A gentle 0.86 gamma lift opens the mid tones.
+  vec3 col = c.rgb * vTint.rgb * (0.30 + 0.42*diff + 0.21*fill + 0.28*hemi) * uLightColor;
+  col = pow(max(col, vec3(0.0)), vec3(0.86));
   // fresnel rim based on the actual fragment-to-camera direction
   vec3 viewDir = normalize(uCamPos - vWorldPos);
   float fres = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
@@ -457,6 +472,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         Mat4 mv = view * model;
         Mat3 nrmMat = Mat3(mv);
         Vec3 lightDir = glm::normalize(Vec3(0.4f, 0.8f, 0.3f));
+        Vec3 fillDir = glm::normalize(Vec3(-0.55f, 0.25f, -0.65f));
         // Per-vertex data in *eye space* (needed for near-plane clipping),
         // plus projected screen coords for the actual rasterisation.
         struct EyeVert { Vec4 eye; Vec2 uv; float light; };
@@ -469,8 +485,9 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                 if (normals) {
                     Vec3 n = glm::normalize(nrmMat * Vec3(normals[(i+j)*3], normals[(i+j)*3+1], normals[(i+j)*3+2]));
                     float sun = std::max(glm::dot(n, lightDir), 0.0f);
+                    float fill = std::max(glm::dot(n, fillDir), 0.0f);
                     float hemi = 0.5f + 0.5f * n.y;               // sky light from above, bounce from below
-                    diff = 0.34f + 0.50f * sun + 0.22f * hemi;
+                    diff = 0.30f + 0.42f * sun + 0.21f * fill + 0.28f * hemi;
                 }
                 ev[j].light = diff * lightScale_;
             }
@@ -1075,6 +1092,10 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             fb += (fogB - fb) * fogT;
                         }
                         zbuf_[zi] = z;
+                        // Gamma lift matching the GL shader (mid tones open up).
+                        fr = 255.0f * std::pow(std::max(fr, 0.0f) / 255.0f, 0.86f);
+                        fg = 255.0f * std::pow(std::max(fg, 0.0f) / 255.0f, 0.86f);
+                        fb = 255.0f * std::pow(std::max(fb, 0.0f) / 255.0f, 0.86f);
                         dst[0] = uint8_t(fr < 0 ? 0 : (fr > 255 ? 255 : fr));
                         dst[1] = uint8_t(fg < 0 ? 0 : (fg > 255 ? 255 : fg));
                         dst[2] = uint8_t(fb < 0 ? 0 : (fb > 255 ? 255 : fb));
@@ -1106,7 +1127,29 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
                             float fogT = (viewDist - fogStart_) * invFogSpan;
                             if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
-                            float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
+                            // Light-space relief for the software path: brightness gradient in
+                            // the direction of the key light perturbs the shade term.
+                            float bump = 0.0f;
+                            if (pix) {
+                                float invIw = 1.0f / iw;
+                                float u = uu * invIw, v = vv * invIw;
+                                float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
+                                float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
+                                int txa = int(fu * tw); if (txa >= tw) txa = tw - 1;
+                                int tya = int(fv * th); if (tya >= th) tya = th - 1;
+                                int tx2 = txa + 1; if (tx2 >= tw) tx2 = 0;
+                                int ty2 = tya + 1; if (ty2 >= th) ty2 = 0;
+                                const uint8_t* s2 = pix + (size_t(ty2) * tw + tx2) * 4;
+                                float g0 = (sr * 0.299f + sg * 0.587f + sb * 0.114f);
+                                float g1 = (s2[0] * 0.299f + s2[1] * 0.587f + s2[2] * 0.114f);
+                                bump = (g0 - g1) * (2.6f / 255.0f);
+                            }
+                            float lightB = light * (1.0f + bump * 0.42f);
+                            float fr = sr * tR * lightB, fg = sg * tG * lightB, fb = sb * tB * lightB;
+                            // Gamma lift matching the GL shader (mid tones open up).
+                            fr = 255.0f * std::pow(std::max(fr, 0.0f) / 255.0f, 0.86f);
+                            fg = 255.0f * std::pow(std::max(fg, 0.0f) / 255.0f, 0.86f);
+                            fb = 255.0f * std::pow(std::max(fb, 0.0f) / 255.0f, 0.86f);
                             if (fogT > 0.001f) {
                                 fr += (fogR - fr) * fogT;
                                 fg += (fogG - fg) * fogT;

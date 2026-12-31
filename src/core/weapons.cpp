@@ -91,7 +91,7 @@ void WeaponLibrary::init(const std::map<std::string, std::string>& wdefs,
         w.cls = parseClass(kv.count("class") ? kv["class"] : "assault_rifle");
         w.model = kv.count("model") ? kv["model"] : "models/weapon_generic.emd";
         w.texture = kv.count("texture") ? kv["texture"] : "tex/metal.etx";
-        w.sound = kv.count("sound") ? kv["sound"] : "snd/gunshot.ews";
+        w.sound = kv.count("sound") ? kv["sound"] : "snd/rifle_556.ews";
         w.ammoName = kv.count("ammo") ? kv["ammo"] : "5.56x45";
         w.ammo.name = w.ammoName;
         w.ammo.caliberMM = getF(kv, "caliber", 5.56f);
@@ -110,6 +110,8 @@ void WeaponLibrary::init(const std::map<std::string, std::string>& wdefs,
         w.automatic = getB(kv, "auto", true);
         w.explosive = getB(kv, "explosive", false);
         w.explosionRadius = getF(kv, "radius", 0);
+        w.fireMode = kv.count("fire_mode") ? kv["fire_mode"] : "";
+        w.templateName = kv.count("template") ? kv["template"] : "";
         w.allowedMuzzle = getList(kv, "muzzle");
         w.allowedOptic = getList(kv, "optic");
         w.allowedMag = getList(kv, "ext_mag");

@@ -33,63 +33,746 @@ def make_ews(samples, rate=44100):
     comp = zlib.compress(bytes(pcm), 9)
     return (b'ENCEWS1' + struct.pack('<IHHII', rate, 1, 16, len(samples), 1) + comp)
 
-def synth_sound(kind, seed=1):
-    rnd = random.Random(seed)
-    n = 44100
-    out = []
-    if kind == 'gunshot':
-        n = int(0.55 * n)
+# ------------------------------------------------------------------ DSP toolkit (offline, pure Python)
+# A small synthesiser used by the offline asset compiler: every sound is built from several
+# stages (transient, blast, body, mechanics, tail, Schroeder reverb) instead of one oscillator.
+import random, math
+SR = 44100
+
+def _white(n, rnd):
+    u = rnd.uniform
+    return [u(-1.0, 1.0) for _ in range(n)]
+
+def _pink(n, rnd):
+    """Approximate 1/f noise (Paul Kellet's economy filter)."""
+    w = _white(n, rnd)
+    out = [0.0] * n
+    b0 = b1 = b2 = 0.0
+    for i in range(n):
+        x = w[i]
+        b0 = 0.99765 * b0 + x * 0.0990460
+        b1 = 0.96300 * b1 + x * 0.2965164
+        b2 = 0.57000 * b2 + x * 1.0526913
+        out[i] = (b0 + b1 + b2 + x * 0.1848) * 0.22
+    return out
+
+def _brown(n, rnd):
+    s = 0.0
+    out = [0.0] * n
+    for i in range(n):
+        s = s * 0.997 + rnd.uniform(-1.0, 1.0) * 0.03
+        out[i] = s * 6.0
+    return out
+
+def _lp(x, fc, sr=SR):
+    """One-pole lowpass; fc may be a scalar or a per-sample list (sweeping cutoff)."""
+    n = len(x)
+    out = [0.0] * n
+    s = 0.0
+    if isinstance(fc, list):
         for i in range(n):
-            t = i / n
-            env = math.exp(-t * 22)
-            crack = (rnd.uniform(-1,1) * math.exp(-t*60))
-            body = math.sin(2*math.pi*(95 - 50*t)*i/44100) * math.exp(-t*12)
-            tail = rnd.uniform(-1,1) * math.exp(-t*7) * 0.18
-            out.append((crack*0.75 + body*0.55 + tail*0.4) * 24000)
-    elif kind == 'suppressed':
-        n = int(0.25 * n)
-        for i in range(n):
-            t = i / n
-            s = (rnd.uniform(-1,1)*math.exp(-t*45) + math.sin(2*math.pi*130*i/44100)*math.exp(-t*25)*0.4)
-            out.append(s * 11000)
-    elif kind == 'explosion':
-        n = int(1.8 * n)
-        for i in range(n):
-            t = i / n
-            boom = math.sin(2*math.pi*(55-35*t)*i/44100) * math.exp(-t*3.5)
-            noise = rnd.uniform(-1,1) * math.exp(-t*2.8)
-            out.append((boom*0.7 + noise*0.6) * 26000)
-    elif kind == 'flashbang':
-        n = int(1.2 * n)
-        for i in range(n):
-            t = i / n
-            ring = math.sin(2*math.pi*3200*i/44100) * math.exp(-t*6)
-            crack = rnd.uniform(-1,1) * math.exp(-t*35)
-            out.append((crack*0.8 + ring*0.25) * 22000)
-    elif kind == 'pickup':
-        n = int(0.18 * n)
-        for i in range(n):
-            t = i / n
-            freq = 620 + 420 * t
-            out.append(math.sin(2*math.pi*freq*i/44100) * math.exp(-t*18) * 10000)
-    elif kind == 'flamer':
-        n = int(0.6 * n)
-        for i in range(n):
-            t = i / n
-            roar = rnd.uniform(-1,1) * math.sin(min(1, t*8)*math.pi) * 0.5
-            hiss = math.sin(2*math.pi*240*i/44100) * 0.1
-            out.append((roar + hiss) * math.exp(-t*2.2) * 15000)
-    elif kind == 'melee':
-        n = int(0.3 * n)
-        for i in range(n):
-            t = i / n
-            whoosh = rnd.uniform(-1,1) * math.sin(min(1, t*3.3)*math.pi) * 0.7
-            thump = math.sin(2*math.pi*110*i/44100) * math.exp(-((t-0.18)*18)**2)
-            out.append((whoosh + thump) * 14000)
+            a = 1.0 - math.exp(-2.0 * math.pi * fc[i] / sr)
+            s += a * (x[i] - s)
+            out[i] = s
     else:
-        for i in range(int(0.1*n)):
-            out.append(rnd.uniform(-1,1)*math.exp(-i/(n*0.03))*8000)
-    return make_ews(out)
+        a = 1.0 - math.exp(-2.0 * math.pi * fc / sr)
+        for i in range(n):
+            s += a * (x[i] - s)
+            out[i] = s
+    return out
+
+def _hp(x, fc, sr=SR):
+    a = 1.0 - math.exp(-2.0 * math.pi * fc / sr)
+    out = [0.0] * len(x)
+    s = 0.0
+    for i in range(len(x)):
+        s += a * (x[i] - s)
+        out[i] = x[i] - s
+    return out
+
+def _bp(x, f0, q=1.0, f1=None, sr=SR):
+    """Resonant bandpass (Chamberlin state-variable filter) with an optional freq sweep."""
+    n = len(x)
+    out = [0.0] * n
+    low = 0.0
+    band = 0.0
+    damp = 1.0 / max(0.05, q)
+    if f1 is None:
+        f1 = f0
+    pi2 = math.pi
+    for i in range(n):
+        fc = f0 + (f1 - f0) * (i / float(max(1, n - 1)))
+        f = 2.0 * math.sin(pi2 * min(fc, sr * 0.16) / sr)
+        low += f * band
+        high = x[i] - low - damp * band
+        band += f * high
+        out[i] = band
+    return out
+
+def _sine(freq, n, phase=0.0, sr=SR):
+    out = [0.0] * n
+    ph = phase
+    if isinstance(freq, (tuple, list)):
+        f0, f1 = freq
+        for i in range(n):
+            f = f0 + (f1 - f0) * (i / float(max(1, n - 1)))
+            ph += 2.0 * math.pi * f / sr
+            out[i] = math.sin(ph)
+    else:
+        w = 2.0 * math.pi * freq / sr
+        for i in range(n):
+            ph += w
+            out[i] = math.sin(ph)
+    return out
+
+def _env(n, attack=0.001, decay=0.2, sr=SR, hold=0.0):
+    """Linear attack, optional hold, then exponential decay with time constant `decay`."""
+    na = max(1, int(attack * sr))
+    nh = int(hold * sr)
+    out = [0.0] * n
+    k = math.exp(-1.0 / max(1.0, decay * sr))
+    e = 1.0
+    for i in range(n):
+        if i < na:
+            out[i] = i / float(na)
+        elif i < na + nh:
+            out[i] = 1.0
+        else:
+            out[i] = e
+            e *= k
+    return out
+
+def _mix(dst, src, gain=1.0, offset=0):
+    n = len(dst)
+    off = int(offset)
+    lim = min(len(src), n - off)
+    for i in range(lim):
+        dst[off + i] += src[i] * gain
+    return dst
+
+def _mul(a, b):
+    return [x * y for x, y in zip(a, b)]
+
+def _saturate(x, drive=3.0):
+    """tanh soft clipping (models the overload of a muzzle blast / explosion)."""
+    out = [0.0] * len(x)
+    for i in range(len(x)):
+        out[i] = math.tanh(x[i] * drive)
+    return out
+
+def _comb(x, delay, fb):
+    n = len(x)
+    out = [0.0] * n
+    buf = [0.0] * delay
+    idx = 0
+    for i in range(n):
+        y = buf[idx]
+        out[i] = x[i] + y * fb
+        buf[idx] = out[i]
+        idx += 1
+        if idx >= delay:
+            idx = 0
+    return out
+
+def _allpass(x, delay, g):
+    n = len(x)
+    out = [0.0] * n
+    buf = [0.0] * delay
+    idx = 0
+    for i in range(n):
+        d = buf[idx]
+        y = -g * x[i] + d
+        buf[idx] = x[i] + g * y
+        out[i] = y
+        idx += 1
+        if idx >= delay:
+            idx = 0
+    return out
+
+def _reverb(x, size=1.0, decay=0.72, wet=0.25, tail=0.0, sr=SR, damp=3200.0):
+    """Schroeder reverb: 4 parallel damped comb filters into 2 series allpasses."""
+    n = len(x) + int(tail * sr)
+    dry = x + [0.0] * (n - len(x))
+    sc = sr / 44100.0 * size
+    acc = [0.0] * n
+    for j, d in enumerate((1116, 1188, 1277, 1356)):
+        w = _comb(dry, max(8, int(d * sc)), decay)
+        w = _lp(w, max(300.0, damp - j * 420.0))
+        for i in range(n):
+            acc[i] += w[i] * 0.25
+    for d in (225, 556):
+        acc = _allpass(acc, max(8, int(d * sc)), 0.5)
+    g = wet
+    return [dry[i] * (1.0 - g * 0.45) + acc[i] * g for i in range(n)]
+
+def _finalize(x, peak=0.92, fade=0.012, sr=SR):
+    """Peak-normalise, soft-limit, fade the tail to zero (no clicks) and convert to int16."""
+    if not x:
+        return []
+    m = 0.0
+    for v in x:
+        a = v if v >= 0 else -v
+        if a > m:
+            m = a
+    if m < 1e-9:
+        return [0.0] * len(x)
+    k = peak / m
+    out = [0.0] * len(x)
+    for i in range(len(x)):
+        v = x[i] * k
+        if v > 1.0:
+            v = 1.0
+        elif v < -1.0:
+            v = -1.0
+        out[i] = v
+    nf = min(len(out), int(fade * sr))
+    for i in range(nf):
+        out[len(out) - 1 - i] *= i / float(max(1, nf))
+    nf2 = min(len(out), int(0.0015 * sr))
+    for i in range(nf2):
+        out[i] *= i / float(max(1, nf2))
+    return [v * 32767.0 for v in out]
+
+# ---- stage builders -------------------------------------------------------
+def _crack(rnd, dur=0.012, hp=1800.0, tau=0.0018):
+    m = int(dur * SR)
+    c = _hp(_white(m, rnd), hp)
+    return _mul(c, _env(m, 0.00015, tau))
+
+def _blast(rnd, dur, f_hi, f_lo, q=0.8, tau=0.04, drive=3.0):
+    m = int(dur * SR)
+    b = _bp(_white(m, rnd), f_hi, q, f_lo)
+    b = _saturate(b, drive)
+    return _mul(b, _env(m, 0.0004, tau))
+
+def _thump(f0, f1, dur, tau, attack=0.0008):
+    m = int(dur * SR)
+    return _mul(_sine((f0, f1), m), _env(m, attack, tau))
+
+def _click(rnd, f0, q, dur=0.03, tau=0.006, hp=600.0, gain=1.0):
+    m = int(dur * SR)
+    c = _bp(_white(m, rnd), f0 * 0.6, q, f0)
+    c = _hp(c, hp)
+    return _mul(c, [v * gain for v in _env(m, 0.0004, tau)])
+
+def _ring(freqs, dur, taus, gain=1.0):
+    """Inharmonic metallic ring (shell casing, suppressor tube, steel plate)."""
+    m = int(dur * SR)
+    out = [0.0] * m
+    for f, t, g in zip(freqs, taus, [1.0 / (1 + i * 0.6) for i in range(len(freqs))]):
+        _mix(out, _mul(_sine(f, m), _env(m, 0.0006, t)), gain * g)
+    return out
+
+def _grains(rnd, n, count, dur_ms=6.0, f0=900.0, f1=2600.0, gain=0.6):
+    """Scatter of short filtered noise grains (debris, gravel, snow crunch)."""
+    out = [0.0] * n
+    for _ in range(count):
+        m = int(dur_ms * 0.001 * SR * rnd.uniform(0.6, 1.4))
+        g = _bp(_white(m, rnd), rnd.uniform(f0, f1), 1.2)
+        g = _mul(g, _env(m, 0.0003, 0.0025))
+        off = rnd.randrange(0, max(1, n - m))
+        _mix(out, g, gain * rnd.uniform(0.4, 1.0), off)
+    return out
+
+def _fade_edges(x, sr=SR, a=0.002, r=0.02):
+    n = len(x)
+    na = min(n, int(a * sr)); nr = min(n, int(r * sr))
+    for i in range(na):
+        x[i] *= i / float(max(1, na))
+    for i in range(nr):
+        x[n - 1 - i] *= i / float(max(1, nr))
+    return x
+
+# ---- weapons --------------------------------------------------------------
+def _gun_report(seed, body=(150, 70), tail=0.6, crack=0.9, mech=0.35, sub=0.55,
+                bright=3600.0, blast_tau=0.045, slap=0.045, dur=None, mech_off=0.042):
+    rnd = random.Random(seed)
+    dur = dur if dur else (0.30 + tail)
+    n = int(dur * SR)
+    out = [0.0] * n
+    if crack > 0:
+        _mix(out, _crack(rnd, 0.014, 1600.0, 0.0020), crack * 1.6)
+    if blast_tau > 0:
+        _mix(out, _blast(rnd, min(dur, 0.34), bright, body[0] * 2.2, 0.8, blast_tau, 3.2), 1.0)
+    _mix(out, _thump(body[0], body[1], min(dur, 0.26), 0.062, 0.0009), sub)
+    if mech > 0:
+        _mix(out, _click(rnd, 1900.0, 2.6, 0.035, 0.007, 700.0), mech * 0.42, mech_off)
+        _mix(out, _click(rnd, 2900.0, 3.0, 0.030, 0.005, 900.0), mech * 0.28, mech_off + 0.048)
+        _mix(out, _ring((2350.0, 3720.0, 5100.0), 0.10, (0.020, 0.013, 0.009)), mech * 0.10, mech_off + 0.004)
+    if tail > 0:
+        m = int(tail * SR)
+        tl = _mul(_lp(_pink(m, rnd), 1300.0), _env(m, 0.012, tail * 0.32))
+        _mix(out, tl, 0.60, int(0.010 * SR))
+        _mix(out, _lp(tl, 800.0), 0.30, int(slap * SR))
+    out = _reverb(out, size=1.25, decay=0.70, wet=0.20, damp=2600.0)
+    return _finalize(out)
+
+def _suppressed_report(seed, caliber='9'):
+    rnd = random.Random(seed)
+    dur = 0.42
+    n = int(dur * SR)
+    out = [0.0] * n
+    body = {'9': (190, 105), '45': (150, 80), '556': (230, 110), '762': (170, 85)}[caliber]
+    # mechanical: striker + slide cycling dominates
+    _mix(out, _click(rnd, 1500.0, 2.2, 0.045, 0.010, 400.0), 0.55)
+    _mix(out, _click(rnd, 2500.0, 2.8, 0.040, 0.007, 600.0), 0.35, 0.055)
+    _mix(out, _ring((1850.0, 2900.0, 4300.0), 0.12, (0.022, 0.014, 0.010)), 0.16, 0.004)
+    # gas hiss puff
+    m = int(0.16 * SR)
+    hiss = _mul(_bp(_white(m, rnd), 1400.0, 0.9, 3200.0), _env(m, 0.004, 0.030))
+    _mix(out, hiss, 0.42, 0.006)
+    # low thump
+    _mix(out, _thump(body[0], body[1], 0.16, 0.038, 0.0015), 0.5)
+    # tiny crack
+    _mix(out, _crack(rnd, 0.008, 2600.0, 0.0012), 0.18)
+    # short tail
+    m = int(0.25 * SR)
+    tl = _mul(_lp(_pink(m, rnd), 900.0), _env(m, 0.010, 0.070))
+    _mix(out, tl, 0.18, 0.008)
+    out = _reverb(out, size=0.9, decay=0.55, wet=0.10, damp=2200.0)
+    return _finalize(out, peak=0.80)
+
+# ---- explosions -----------------------------------------------------------
+def _explosion(seed, dur, sub=(95, 32), sub_tau=0.28, roar_tau=0.22, crack=1.0,
+               debris=1.0, tail=1.0, sub_gain=0.9, tail_lp=900.0, slap=0.11):
+    rnd = random.Random(seed)
+    n = int(dur * SR)
+    out = [0.0] * n
+    # 1) detonation transient
+    _mix(out, _crack(rnd, 0.020, 1200.0, 0.0045), crack * 1.4)
+    _mix(out, _blast(rnd, 0.22, 2600.0, 320.0, 0.7, 0.050, 4.0), 0.9 * crack)
+    # 2) sub-bass boom with pitch drop
+    _mix(out, _thump(sub[0], sub[1], min(dur, 0.9), sub_tau, 0.002), sub_gain)
+    # 3) roaring body: brown noise + lp sweep + heavy saturation
+    m = int(min(dur, 1.2) * SR)
+    r = _saturate(_bp(_brown(m, rnd), 420.0, 0.7, 90.0), 2.6)
+    _mix(out, _mul(r, _env(m, 0.004, roar_tau)), 1.0)
+    # 4) crackle / debris
+    if debris > 0:
+        m = int(dur * SR)
+        _mix(out, _grains(rnd, m, int(60 * dur), 9.0, 700.0, 3200.0, 0.35 * debris), 0.5, 0.03)
+    # 5) rolling tail + echoes
+    if tail > 0:
+        m = int(min(dur, 1.8) * SR)
+        tl = _mul(_lp(_pink(m, rnd), tail_lp), _env(m, 0.05, dur * 0.34))
+        _mix(out, tl, 0.7 * tail, int(0.04 * SR))
+        _mix(out, _lp(tl, tail_lp * 0.5), 0.28 * tail, int(slap * SR))
+    out = _reverb(out, size=2.1, decay=0.78, wet=0.30, damp=2000.0)
+    return _finalize(out)
+
+# ---- steps / impacts ------------------------------------------------------
+def _footstep(seed, kind='concrete'):
+    rnd = random.Random(seed)
+    n = int(0.30 * SR)
+    out = [0.0] * n
+    if kind == 'concrete':
+        _mix(out, _mul(_bp(_white(int(0.10 * SR), rnd), 420.0, 1.1, 1500.0), _env(int(0.10 * SR), 0.002, 0.016)), 1.0)
+        _mix(out, _mul(_bp(_white(int(0.05 * SR), rnd), 2400.0, 1.6), _env(int(0.05 * SR), 0.001, 0.008)), 0.45, 0.004)
+        _mix(out, _thump(150, 70, 0.08, 0.020, 0.003), 0.5)
+        _mix(out, _grains(rnd, int(0.20 * SR), 5, 5.0, 1500.0, 4200.0, 0.25), 0.3, 0.01)
+    elif kind == 'metal':
+        _mix(out, _mul(_bp(_white(int(0.10 * SR), rnd), 620.0, 1.4, 2000.0), _env(int(0.10 * SR), 0.001, 0.014)), 1.0)
+        _mix(out, _ring((1180.0, 1960.0, 3050.0), 0.22, (0.035, 0.024, 0.014)), 0.35, 0.003)
+        _mix(out, _thump(170, 90, 0.08, 0.018, 0.002), 0.4)
+    elif kind == 'wood':
+        _mix(out, _mul(_bp(_white(int(0.12 * SR), rnd), 260.0, 1.6, 900.0), _env(int(0.12 * SR), 0.002, 0.020)), 1.0)
+        _mix(out, _ring((430.0, 760.0, 1180.0), 0.18, (0.030, 0.020, 0.012)), 0.3, 0.002)
+        _mix(out, _thump(120, 62, 0.09, 0.022, 0.003), 0.55)
+    elif kind == 'grass':
+        _mix(out, _mul(_bp(_white(int(0.16 * SR), rnd), 1800.0, 0.7, 5200.0), _env(int(0.16 * SR), 0.006, 0.030)), 0.75)
+        _mix(out, _grains(rnd, int(0.20 * SR), 9, 8.0, 2200.0, 6000.0, 0.4), 0.5, 0.004)
+        _mix(out, _thump(120, 62, 0.10, 0.026, 0.006), 0.45)
+    elif kind == 'snow':
+        _mix(out, _mul(_bp(_white(int(0.18 * SR), rnd), 900.0, 0.6, 2600.0), _env(int(0.18 * SR), 0.010, 0.045)), 0.7)
+        _mix(out, _grains(rnd, int(0.24 * SR), 26, 4.0, 1400.0, 4200.0, 0.35), 0.55, 0.002)
+        _mix(out, _thump(110, 55, 0.10, 0.028, 0.008), 0.35)
+    else:  # gravel / dirt
+        _mix(out, _mul(_bp(_white(int(0.14 * SR), rnd), 1100.0, 0.8, 3000.0), _env(int(0.14 * SR), 0.003, 0.026)), 0.7)
+        _mix(out, _grains(rnd, int(0.26 * SR), 22, 5.0, 1200.0, 3800.0, 0.5), 0.6, 0.003)
+        _mix(out, _thump(130, 66, 0.09, 0.024, 0.004), 0.5)
+    out = _reverb(out, size=0.6, decay=0.35, wet=0.06, damp=2400.0)
+    return _finalize(_fade_edges(out, SR, 0.001, 0.03), peak=0.55)
+
+def _impact(seed, kind='concrete'):
+    rnd = random.Random(seed)
+    n = int(0.42 * SR)
+    out = [0.0] * n
+    if kind == 'concrete':
+        _mix(out, _crack(rnd, 0.010, 2200.0, 0.0022), 1.3)
+        _mix(out, _mul(_bp(_white(int(0.11 * SR), rnd), 1300.0, 0.9, 2600.0), _env(int(0.11 * SR), 0.0006, 0.018)), 0.8)
+        _mix(out, _thump(210, 90, 0.09, 0.022, 0.001), 0.45)
+        _mix(out, _grains(rnd, int(0.32 * SR), 16, 7.0, 1400.0, 4600.0, 0.35), 0.4, 0.01)
+    elif kind == 'metal':
+        _mix(out, _crack(rnd, 0.008, 2600.0, 0.0016), 1.0)
+        _mix(out, _ring((1420.0, 2180.0, 3370.0, 4720.0), 0.38, (0.075, 0.050, 0.034, 0.020)), 0.75, 0.001)
+        _mix(out, _mul(_bp(_white(int(0.08 * SR), rnd), 2000.0, 1.4), _env(int(0.08 * SR), 0.0005, 0.012)), 0.6)
+    elif kind == 'wood':
+        _mix(out, _crack(rnd, 0.012, 1200.0, 0.003), 0.9)
+        _mix(out, _mul(_bp(_white(int(0.14 * SR), rnd), 380.0, 1.5, 1100.0), _env(int(0.14 * SR), 0.0008, 0.024)), 0.9)
+        _mix(out, _ring((300.0, 520.0, 870.0), 0.20, (0.035, 0.022, 0.014)), 0.3)
+        _mix(out, _grains(rnd, int(0.28 * SR), 10, 6.0, 900.0, 3400.0, 0.3), 0.3, 0.008)
+    else:  # flesh / soft body
+        _mix(out, _mul(_bp(_white(int(0.12 * SR), rnd), 300.0, 1.0, 700.0), _env(int(0.12 * SR), 0.0012, 0.020)), 1.0)
+        _mix(out, _thump(190, 80, 0.10, 0.024, 0.0012), 0.7)
+        _mix(out, _mul(_bp(_white(int(0.08 * SR), rnd), 1500.0, 0.8), _env(int(0.08 * SR), 0.002, 0.016)), 0.25)
+    out = _reverb(out, size=0.9, decay=0.5, wet=0.10, damp=2600.0)
+    return _finalize(out, peak=0.75)
+
+# ---- mechanics ------------------------------------------------------------
+def _mech(seed, parts):
+    """parts: list of (kind, offset_s, gain, params...)."""
+    rnd = random.Random(seed)
+    n = int(0.75 * SR)
+    out = [0.0] * n
+    for p in parts:
+        kind, off, g = p[0], p[1], p[2]
+        if kind == 'click':
+            _mix(out, _click(rnd, p[3], p[4], p[5], p[6], p[7]), g, off)
+        elif kind == 'ring':
+            _mix(out, _ring(p[3], p[4], p[5]), g, off)
+        elif kind == 'slide':
+            m = int(p[3] * SR)
+            s = _mul(_bp(_white(m, rnd), p[4], 1.1, p[5]), _env(m, p[6], p[7]))
+            _mix(out, s, g, off)
+        elif kind == 'thud':
+            _mix(out, _thump(p[3], p[4], p[5], p[6], p[7]), g, off)
+        elif kind == 'grain':
+            _mix(out, _grains(rnd, int(p[3] * SR), p[4], p[5], p[6], p[7], p[8]), g, off)
+    out = _reverb(out, size=0.5, decay=0.4, wet=0.08, damp=2800.0)
+    return _finalize(out, peak=0.62)
+
+# ---- catalog --------------------------------------------------------------
+def _catalog():
+    """Returns {name: zero-arg callable -> list of int16 samples}."""
+    c = {}
+    # --- gun reports per calibre/class
+    c['rifle_556'] = lambda: _gun_report(11, body=(168, 74), tail=0.62, crack=1.0, mech=0.42, sub=0.55, bright=4200.0)
+    c['rifle_545'] = lambda: _gun_report(12, body=(182, 82), tail=0.58, crack=0.95, mech=0.42, sub=0.5, bright=3900.0)
+    c['rifle_762'] = lambda: _gun_report(13, body=(132, 58), tail=0.70, crack=1.0, mech=0.38, sub=0.72, bright=3400.0)
+    c['rifle_58']  = lambda: _gun_report(14, body=(150, 66), tail=0.62, crack=0.95, mech=0.40, sub=0.6, bright=3700.0)
+    c['pdw']       = lambda: _gun_report(21, body=(215, 96), tail=0.42, crack=0.85, mech=0.55, sub=0.40, bright=4600.0, blast_tau=0.032)
+    c['lmg']       = lambda: _gun_report(31, body=(126, 54), tail=0.78, crack=0.95, mech=0.34, sub=0.80, bright=3100.0, blast_tau=0.052)
+    c['shotgun']   = lambda: _gun_report(41, body=(104, 44), tail=0.55, crack=0.55, mech=0.20, sub=1.0, bright=2100.0, blast_tau=0.060, mech_off=0.11)
+    c['sniper_762'] = lambda: _gun_report(51, body=(140, 60), tail=0.95, crack=1.1, mech=0.30, sub=0.72, bright=3200.0, slap=0.075)
+    c['sniper_50']  = lambda: _gun_report(52, body=(96, 40), tail=1.15, crack=1.2, mech=0.32, sub=1.05, bright=2600.0, blast_tau=0.060, slap=0.09)
+    c['pistol_9']  = lambda: _gun_report(61, body=(210, 92), tail=0.34, crack=0.9, mech=0.55, sub=0.40, bright=3800.0, blast_tau=0.030, mech_off=0.038)
+    c['pistol_45'] = lambda: _gun_report(62, body=(160, 70), tail=0.42, crack=0.85, mech=0.50, sub=0.62, bright=3100.0, blast_tau=0.038, mech_off=0.045)
+    c['pistol_57'] = lambda: _gun_report(63, body=(240, 108), tail=0.30, crack=1.05, mech=0.60, sub=0.32, bright=4800.0, blast_tau=0.026, mech_off=0.034)
+    c['pistol_magnum'] = lambda: _gun_report(64, body=(126, 56), tail=0.55, crack=1.1, mech=0.45, sub=0.85, bright=2900.0, blast_tau=0.050, mech_off=0.05)
+    # --- suppressed shots
+    c['suppressed'] = lambda: _suppressed_report(71, '9')
+    c['suppressed_45'] = lambda: _suppressed_report(72, '45')
+    c['suppressed_556'] = lambda: _suppressed_report(73, '556')
+    # --- launcher ignition / rockets
+    c['gl_fire'] = lambda: _gun_report(81, body=(240, 120), tail=0.22, crack=0.35, mech=0.25, sub=0.85, bright=1500.0, blast_tau=0.045, mech_off=0.03)
+    c['rocket_launch'] = lambda: _rocket(91)
+    c['rocket_loop'] = lambda: _rocket_loop(92)
+    # --- explosions
+    c['explosion_frag'] = lambda: _explosion(101, 1.5, sub=(100, 34), sub_tau=0.30, roar_tau=0.24, tail=1.0)
+    c['explosion_40mm'] = lambda: _explosion(102, 1.2, sub=(118, 42), sub_tau=0.22, roar_tau=0.17, tail=0.8, tail_lp=1000.0)
+    c['explosion_rpg'] = lambda: _explosion(103, 1.9, sub=(88, 28), sub_tau=0.40, roar_tau=0.32, tail=1.25, sub_gain=1.0, tail_lp=820.0)
+    c['explosion_flash'] = lambda: _flashbang(104)
+    c['explosion_small'] = lambda: _explosion(105, 0.9, sub=(140, 50), sub_tau=0.16, roar_tau=0.12, tail=0.55, debris=0.5, tail_lp=1200.0)
+    c['flashbang'] = lambda: _flashbang(106)
+    # --- impacts
+    c['impact_concrete'] = lambda: _impact(111, 'concrete')
+    c['impact_metal'] = lambda: _impact(112, 'metal')
+    c['impact_wood'] = lambda: _impact(113, 'wood')
+    c['impact_flesh'] = lambda: _impact(114, 'flesh')
+    c['ricochet'] = lambda: _ricochet(121)
+    # --- footsteps (4 variants each, seeded)
+    for i in range(4):
+        c['step_concrete%d' % (i + 1)] = lambda i=i: _footstep(130 + i, 'concrete')
+        c['step_metal%d' % (i + 1)] = lambda i=i: _footstep(140 + i, 'metal')
+        c['step_wood%d' % (i + 1)] = lambda i=i: _footstep(150 + i, 'wood')
+        c['step_gravel%d' % (i + 1)] = lambda i=i: _footstep(160 + i, 'gravel')
+    for i in range(3):
+        c['step_grass%d' % (i + 1)] = lambda i=i: _footstep(170 + i, 'grass')
+        c['step_snow%d' % (i + 1)] = lambda i=i: _footstep(180 + i, 'snow')
+    # --- weapon mechanics
+    c['mag_out'] = lambda: _mech(201, [('click', 0.00, 0.8, 1450.0, 2.4, 0.030, 0.006, 500.0),
+                                        ('slide', 0.01, 0.7, 0.11, 900.0, 2600.0, 0.010, 0.030),
+                                        ('click', 0.11, 0.5, 900.0, 2.0, 0.030, 0.009, 300.0)])
+    c['mag_in'] = lambda: _mech(202, [('slide', 0.00, 0.6, 0.07, 700.0, 1900.0, 0.008, 0.020),
+                                       ('thud', 0.07, 0.8, 260.0, 120.0, 0.09, 0.020, 0.002),
+                                       ('click', 0.09, 0.95, 1850.0, 2.8, 0.030, 0.005, 700.0),
+                                       ('ring', 0.10, 0.12, (2100.0, 3300.0), 0.10, (0.018, 0.010))])
+    c['bolt_rack'] = lambda: _mech(203, [('slide', 0.00, 0.8, 0.06, 1100.0, 3200.0, 0.006, 0.016),
+                                          ('click', 0.055, 0.9, 2100.0, 3.0, 0.035, 0.006, 800.0),
+                                          ('slide', 0.075, 0.7, 0.06, 1300.0, 3600.0, 0.006, 0.015),
+                                          ('click', 0.13, 1.0, 2550.0, 3.4, 0.040, 0.007, 900.0),
+                                          ('ring', 0.135, 0.18, (2400.0, 3900.0, 5600.0), 0.14, (0.022, 0.014, 0.008))])
+    c['pump'] = lambda: _mech(204, [('slide', 0.00, 0.85, 0.09, 800.0, 2400.0, 0.006, 0.020),
+                                     ('click', 0.10, 0.8, 1300.0, 2.2, 0.040, 0.008, 400.0),
+                                     ('slide', 0.19, 0.8, 0.08, 950.0, 2800.0, 0.006, 0.018),
+                                     ('click', 0.27, 0.9, 1500.0, 2.6, 0.040, 0.007, 500.0)])
+    c['shell_insert'] = lambda: _mech(205, [('slide', 0.00, 0.5, 0.05, 800.0, 2200.0, 0.006, 0.014),
+                                             ('click', 0.05, 0.85, 1200.0, 2.0, 0.030, 0.007, 400.0),
+                                             ('thud', 0.06, 0.4, 200.0, 110.0, 0.06, 0.015, 0.002)])
+    c['dry_fire'] = lambda: _mech(206, [('click', 0.00, 1.0, 2400.0, 4.0, 0.020, 0.0035, 1200.0),
+                                         ('click', 0.012, 0.45, 1100.0, 2.0, 0.020, 0.006, 400.0)])
+    c['weapon_switch'] = lambda: _mech(207, [('slide', 0.00, 0.45, 0.14, 500.0, 1800.0, 0.020, 0.050),
+                                              ('click', 0.10, 0.6, 1600.0, 2.2, 0.030, 0.007, 500.0),
+                                              ('click', 0.16, 0.75, 1300.0, 2.4, 0.030, 0.008, 450.0)])
+    c['pin_pull'] = lambda: _mech(208, [('ring', 0.00, 0.35, (3100.0, 4700.0, 6300.0), 0.20, (0.030, 0.018, 0.010)),
+                                         ('slide', 0.01, 0.55, 0.05, 2200.0, 5200.0, 0.004, 0.012)])
+    c['pickup'] = lambda: _mech(210, [('ring', 0.00, 0.30, (1750.0, 2650.0, 3900.0), 0.18, (0.030, 0.020, 0.012)),
+                                       ('slide', 0.01, 0.5, 0.10, 700.0, 2200.0, 0.012, 0.035),
+                                       ('click', 0.09, 0.7, 1500.0, 2.4, 0.030, 0.007, 500.0),
+                                       ('thud', 0.10, 0.45, 180.0, 90.0, 0.08, 0.020, 0.003)])
+    c['pickup_ammo'] = lambda: _mech(211, [('grain', 0.00, 0.5, 0.18, 9, 5.0, 1800.0, 4200.0, 0.5),
+                                            ('click', 0.10, 0.4, 1900.0, 2.6, 0.025, 0.005, 700.0)])
+    c['grenade_bounce'] = lambda: _mech(212, [('thud', 0.00, 0.8, 220.0, 130.0, 0.10, 0.022, 0.0015),
+                                               ('ring', 0.00, 0.22, (640.0, 1080.0, 1720.0), 0.14, (0.028, 0.018, 0.010)),
+                                               ('click', 0.005, 0.3, 2000.0, 2.0, 0.020, 0.004, 900.0)])
+    c['melee'] = lambda: _melee_swing(221)
+    c['melee_hit'] = lambda: _melee_hit(222)
+    c['flamer'] = lambda: _flamer(231)
+    c['amb_flamer'] = lambda: _flamer_loop(232)
+    # --- player / world
+    c['land'] = lambda: _footstep(241, 'concrete')  # overwritten below by _land
+    c['land_hard'] = lambda: _land(242, 1.0)
+    c['jump'] = lambda: _jump(243)
+    c['breath'] = lambda: _breath(244)
+    c['breath_hard'] = lambda: _breath(245, heavy=True)
+    c['hitmarker'] = lambda: _hitmarker(246)
+    c['amb_wind'] = lambda: _amb_wind(251)
+    c['amb_city'] = lambda: _amb_city(252)
+    c['amb_forest'] = lambda: _amb_forest(253)
+    c['body_fall'] = lambda: _mech(254, [('thud', 0.00, 0.9, 110.0, 55.0, 0.30, 0.060, 0.004),
+                                          ('grain', 0.02, 0.4, 0.30, 12, 7.0, 500.0, 2200.0, 0.4),
+                                          ('slide', 0.00, 0.4, 0.22, 400.0, 1400.0, 0.030, 0.080)])
+    return c
+
+def _rocket(seed):
+    """Rocket launch: ignition pop + sustained whoosh + tail."""
+    rnd = random.Random(seed)
+    n = int(1.3 * SR)
+    out = [0.0] * n
+    _mix(out, _crack(rnd, 0.02, 700.0, 0.006), 0.9)
+    _mix(out, _thump(150, 45, 0.45, 0.12, 0.004), 1.0)
+    m = int(1.2 * SR)
+    # whoosh: band noise with falling cutoff + amplitude swell
+    w = _bp(_white(m, rnd), 2600.0, 0.6, 420.0)
+    e = [0.0] * m
+    for i in range(m):
+        t = i / float(m)
+        e[i] = (min(1.0, t * 22.0)) * math.exp(-t * 3.2)
+    _mix(out, _saturate(_mul(w, e), 1.8), 0.85, 0.02)
+    # exhaust hiss
+    h = _mul(_hp(_white(m, rnd), 3200.0), [min(1.0, i / (0.02 * SR)) * math.exp(-i / (0.25 * SR)) for i in range(m)])
+    _mix(out, h, 0.25, 0.01)
+    # backblast crack + dusty tail
+    _mix(out, _blast(rnd, 0.30, 1800.0, 220.0, 0.7, 0.070, 3.4), 0.75)
+    m2 = int(1.1 * SR)
+    tl = _mul(_lp(_pink(m2, rnd), 1100.0), _env(m2, 0.04, 0.30))
+    _mix(out, tl, 0.45, int(0.05 * SR))
+    out = _reverb(out, size=2.0, decay=0.76, wet=0.26, damp=2100.0)
+    return _finalize(out, peak=0.90)
+
+def _rocket_loop(seed):
+    rnd = random.Random(seed)
+    m = int(0.9 * SR)
+    w = _bp(_white(m, rnd), 1800.0, 0.7, 600.0)
+    e = [math.sin(math.pi * i / float(m)) ** 0.6 for i in range(m)]
+    out = _mul(w, e)
+    return _finalize(_fade_edges(out, SR, 0.05, 0.08), peak=0.5)
+
+def _flashbang(seed):
+    rnd = random.Random(seed)
+    n = int(1.7 * SR)
+    out = [0.0] * n
+    _mix(out, _crack(rnd, 0.02, 900.0, 0.004), 1.5)
+    _mix(out, _blast(rnd, 0.25, 3000.0, 400.0, 0.7, 0.06, 4.5), 1.0)
+    _mix(out, _thump(110, 45, 0.5, 0.14, 0.002), 0.8)
+    # ear ringing: a few detuned high tones beating against each other
+    m = int(1.4 * SR)
+    ring = [0.0] * m
+    for f, g in ((3150.0, 1.0), (3195.0, 0.7), (6300.0, 0.25), (4720.0, 0.4)):
+        _mix(ring, _mul(_sine(f, m), _env(m, 0.03, 0.55)), g)
+    _mix(out, ring, 0.22, 0.02)
+    out = _reverb(out, size=2.0, decay=0.76, wet=0.28, damp=2600.0)
+    return _finalize(out, peak=0.95)
+
+def _ricochet(seed):
+    rnd = random.Random(seed)
+    n = int(0.55 * SR)
+    out = [0.0] * n
+    # a whining tone sweeping down as the round tumbles away
+    m = int(0.5 * SR)
+    wh = _sine((3200.0, 900.0), m)
+    wob = [_sine(38.0, m)[i] * 0.5 + 0.5 for i in range(m)]
+    env = _env(m, 0.01, 0.14)
+    _mix(out, [wh[i] * wob[i] * env[i] for i in range(m)], 0.55, 0.01)
+    _mix(out, _crack(rnd, 0.008, 2800.0, 0.0015), 0.7)
+    _mix(out, _ring((4100.0, 5600.0), 0.2, (0.04, 0.03)), 0.18, 0.02)
+    out = _reverb(out, size=1.2, decay=0.6, wet=0.18, damp=3000.0)
+    return _finalize(out, peak=0.6)
+
+def _melee_swing(seed):
+    rnd = random.Random(seed)
+    n = int(0.34 * SR)
+    out = [0.0] * n
+    m = int(0.28 * SR)
+    w = _bp(_white(m, rnd), 380.0, 0.8, 1800.0)
+    e = [0.0] * m
+    for i in range(m):
+        t = i / float(m)
+        e[i] = math.sin(math.pi * min(1.0, t * 2.6)) ** 1.4 * (1.0 - 0.4 * t)
+    _mix(out, _mul(w, e), 1.0, 0.01)
+    _mix(out, _thump(120, 70, 0.08, 0.022, 0.02), 0.2, 0.03)
+    return _finalize(_fade_edges(out, SR, 0.004, 0.04), peak=0.55)
+
+def _melee_hit(seed):
+    rnd = random.Random(seed)
+    n = int(0.4 * SR)
+    out = [0.0] * n
+    _mix(out, _thump(150, 62, 0.16, 0.040, 0.0012), 1.0)
+    _mix(out, _mul(_bp(_white(int(0.10 * SR), rnd), 420.0, 1.2, 900.0), _env(int(0.10 * SR), 0.001, 0.018)), 0.75)
+    _mix(out, _grains(rnd, int(0.20 * SR), 8, 6.0, 700.0, 2600.0, 0.35), 0.3, 0.01)
+    out = _reverb(out, size=0.7, decay=0.4, wet=0.08, damp=2200.0)
+    return _finalize(out, peak=0.8)
+
+def _flamer(seed):
+    rnd = random.Random(seed)
+    n = int(0.7 * SR)
+    out = [0.0] * n
+    m = int(0.66 * SR)
+    roar = _bp(_white(m, rnd), 900.0, 0.7, 260.0)
+    e = [min(1.0, i / (0.015 * SR)) * (0.72 + 0.28 * math.sin(i * 0.0021)) * math.exp(-max(0, i - 0.35 * SR) / (0.28 * SR)) for i in range(m)]
+    _mix(out, _saturate(_mul(roar, e), 2.2), 1.0, 0.0)
+    _mix(out, _mul(_hp(_white(m, rnd), 4200.0), e), 0.22, 0.0)
+    _mix(out, _thump(95, 60, 0.4, 0.12, 0.03), 0.5, 0.0)
+    return _finalize(_fade_edges(out, SR, 0.004, 0.06), peak=0.8)
+
+def _flamer_loop(seed):
+    rnd = random.Random(seed)
+    n = int(1.2 * SR)
+    roar = _bp(_white(n, rnd), 760.0, 0.6, 340.0)
+    e = [0.85 + 0.15 * math.sin(2 * math.pi * i / (0.6 * SR)) for i in range(n)]
+    out = _saturate(_mul(roar, e), 2.0)
+    _mix(out, _mul(_hp(_white(n, rnd), 3800.0), e), 0.18)
+    return _finalize(_fade_edges(out, SR, 0.03, 0.03), peak=0.45)
+
+def _land(seed, hard=1.0):
+    rnd = random.Random(seed)
+    n = int(0.45 * SR)
+    out = [0.0] * n
+    _mix(out, _thump(120, 48, 0.26, 0.060, 0.0015), 1.0 * hard)
+    _mix(out, _mul(_bp(_white(int(0.12 * SR), rnd), 320.0, 1.0, 900.0), _env(int(0.12 * SR), 0.0015, 0.022)), 0.7)
+    _mix(out, _grains(rnd, int(0.22 * SR), 9, 6.0, 1200.0, 3800.0, 0.3), 0.35, 0.01)
+    _mix(out, _ring((1200.0, 1900.0), 0.12, (0.02, 0.012)), 0.12 * hard, 0.004)   # kit rattle
+    out = _reverb(out, size=0.8, decay=0.45, wet=0.08, damp=2400.0)
+    return _finalize(out, peak=0.72)
+
+def _jump(seed):
+    rnd = random.Random(seed)
+    n = int(0.22 * SR)
+    w = _bp(_white(n, rnd), 500.0, 0.8, 1500.0)
+    e = _env(n, 0.02, 0.045)
+    out = _mul(w, e)
+    _mix(out, _thump(120, 70, 0.10, 0.025, 0.01), 0.35)
+    return _finalize(_fade_edges(out, SR, 0.004, 0.03), peak=0.35)
+
+def _breath(seed, heavy=False):
+    rnd = random.Random(seed)
+    dur = 0.55 if heavy else 0.45
+    n = int(dur * SR)
+    out = [0.0] * n
+    m = n
+    # inhale: formant-ish band noise rising, exhale: falling
+    for (f0, f1, q, off, g, tau) in ((520.0, 900.0, 1.6, 0.0, 0.5, dur * 0.35),
+                                     (950.0, 420.0, 1.4, dur * 0.45, 0.75 if heavy else 0.6, dur * 0.4)):
+        mm = int((dur - off) * SR * 0.95)
+        w = _bp(_white(mm, rnd), f0, q, f1)
+        e = _env(mm, 0.05, tau)
+        _mix(out, _mul(w, e), g * (1.0 if heavy else 0.6), int(off * SR))
+    out = _lp(out, 3600.0)
+    return _finalize(_fade_edges(out, SR, 0.01, 0.05), peak=0.42 if heavy else 0.3)
+
+def _hitmarker(seed):
+    rnd = random.Random(seed)
+    n = int(0.12 * SR)
+    out = [0.0] * n
+    _mix(out, _click(rnd, 2800.0, 3.5, 0.03, 0.004, 900.0), 0.9)
+    _mix(out, _ring((3200.0, 4600.0), 0.09, (0.012, 0.008)), 0.35, 0.001)
+    return _finalize(out, peak=0.5)
+
+def _amb_wind(seed):
+    rnd = random.Random(seed)
+    n = int(3.0 * SR)
+    out = [0.0] * n
+    # layered filtered noise with slow modulation: base wind + gusts + whistle
+    w = _bp(_white(n, rnd), 320.0, 0.7, 900.0)
+    mod = [0.55 + 0.25 * math.sin(2 * math.pi * i / (2.1 * SR)) + 0.2 * math.sin(2 * math.pi * i / (0.73 * SR) + 1.1) for i in range(n)]
+    _mix(out, _mul(w, mod), 1.0)
+    g = _bp(_white(n, rnd), 1400.0, 1.1, 2600.0)
+    gm = [max(0.0, math.sin(2 * math.pi * i / (1.7 * SR) + 0.4)) ** 2 for i in range(n)]
+    _mix(out, _mul(g, gm), 0.5)
+    hi = _hp(_white(n, rnd), 2800.0)
+    hm = [0.3 + 0.2 * math.sin(2 * math.pi * i / (0.41 * SR)) for i in range(n)]
+    _mix(out, _mul(_lp(hi, 6500.0), hm), 0.22)
+    low = _lp(_pink(n, rnd), 200.0)
+    _mix(out, low, 0.45)
+    return _finalize(_fade_edges(out, SR, 0.25, 0.25), peak=0.4)
+
+def _amb_city(seed):
+    rnd = random.Random(seed)
+    n = int(3.0 * SR)
+    out = [0.0] * n
+    hum = _mul(_lp(_pink(n, rnd), 260.0), [0.8 + 0.2 * math.sin(2 * math.pi * i / (3.0 * SR)) for i in range(n)])
+    _mix(out, hum, 0.55)
+    # distant traffic wash
+    tr = _bp(_white(n, rnd), 700.0, 0.6, 380.0)
+    mod = [0.4 + 0.3 * math.sin(2 * math.pi * i / (1.3 * SR)) + 0.3 * math.sin(2 * math.pi * i / (2.4 * SR) + 2.0) for i in range(n)]
+    _mix(out, _mul(tr, mod), 0.75)
+    # a little air / hiss on top so the bed reads as an outdoor city, not a sub rumble
+    _mix(out, _mul(_lp(_white(n, rnd), 5000.0), [0.5 + 0.2 * math.sin(2 * math.pi * i / (0.9 * SR)) for i in range(n)]), 0.3)
+    # occasional far siren-ish tone bursts
+    for k in range(2):
+        m = int(0.5 * SR)
+        s = _sine((620.0 + 60 * k, 780.0 + 60 * k), m)
+        e = _env(m, 0.06, 0.22)
+        _mix(out, _mul(s, e), 0.05, int((0.4 + k * 1.1) * SR))
+    return _finalize(_fade_edges(out, SR, 0.25, 0.25), peak=0.35)
+
+def _amb_forest(seed):
+    rnd = random.Random(seed)
+    n = int(3.0 * SR)
+    out = [0.0] * n
+    leaves = _bp(_white(n, rnd), 1600.0, 0.8, 3400.0)
+    mod = [0.35 + 0.3 * math.sin(2 * math.pi * i / (1.9 * SR)) + 0.25 * math.sin(2 * math.pi * i / (0.61 * SR) + 0.7) for i in range(n)]
+    _mix(out, _mul(leaves, mod), 0.8)
+    _mix(out, _mul(_hp(_white(n, rnd), 4200.0), mod), 0.18)
+    _mix(out, _lp(_pink(n, rnd), 240.0), 0.35)
+    # bird chirps: fast FM sweeps scattered through the loop
+    for k in range(7):
+        m = int(0.09 * SR)
+        f0 = rnd.uniform(2200.0, 3600.0)
+        s = _sine((f0, f0 * rnd.uniform(0.7, 1.5)), m)
+        e = _env(m, 0.004, 0.02)
+        _mix(out, _mul(s, e), rnd.uniform(0.05, 0.12), int(rnd.uniform(0.2, 2.7) * SR))
+    return _finalize(_fade_edges(out, SR, 0.25, 0.25), peak=0.35)
+
+_CATALOG_CACHE = {}
+
+def synth_sound(kind, seed=1):
+    """Legacy entry point: builds the named sound from the multi-stage catalogue."""
+    _finalize_dummy = None
+    cat = _catalog()
+    legacy = {
+        'gunshot': 'rifle_556', 'suppressed': 'suppressed', 'explosion': 'explosion_frag',
+        'flashbang': 'flashbang', 'pickup': 'pickup', 'melee': 'melee', 'flamer': 'flamer',
+    }
+    name = legacy.get(kind, kind)
+    if name in cat:
+        return make_ews(cat[name]())
+    rnd = random.Random(seed)
+    n = int(0.1 * SR)
+    return make_ews(_finalize([rnd.uniform(-1, 1) * math.exp(-i / (n * 0.03)) for i in range(n)], peak=0.5))
+
+def sound_catalog_names():
+    return sorted(_catalog().keys())
 
 # ------------------------------------------------------------------ .emd
 def make_emd(submeshes):
@@ -127,9 +810,9 @@ def box_tris(center, size, color=(1,1,1), uvscale=1.0):
 
 def weapon_model(cls):
     """Build distinct weapon silhouettes per weapon class (offline, saved as .emd)."""
-    col = (0.28,0.30,0.32)
-    dark = (0.12,0.13,0.14)
-    grip = (0.18,0.17,0.16)
+    col = (0.46,0.49,0.53)
+    dark = (0.24,0.25,0.27)
+    grip = (0.34,0.29,0.24)
     tris = []
     def add(c, s, color=col): tris.extend(box_tris(c, s, color, 2.0))
     if cls == 'pistol':
@@ -158,7 +841,7 @@ def weapon_model(cls):
         add((0,-0.13,-0.12), (0.12,0.20,0.18), dark); add((0,0.09,-0.04), (0.05,0.05,0.26), dark)
         add((0,0.01,-0.52), (0.045,0.045,0.24), dark); add((0,-0.04,0.36), (0.06,0.12,0.24), grip)
     elif cls == 'launcher':
-        add((0,0,0), (0.12,0.12,0.95), (0.25,0.29,0.22)); add((0,-0.12,0.14), (0.05,0.16,0.07), grip)
+        add((0,0,0), (0.12,0.12,0.95), (0.34,0.40,0.30)); add((0,-0.12,0.14), (0.05,0.16,0.07), grip)
         add((0,0,-0.50), (0.14,0.14,0.12), dark); add((0,0,0.48), (0.14,0.14,0.12), dark)
     return make_emd([(tris, 'tex/metal.etx')])
 
@@ -299,9 +982,13 @@ def write_lua():
         ('ub_gl20','underbarrel','Underbarrel',1,1,1.08,1,1,1,1,0,'grenade'),
         ('ub_flamer','underbarrel','Underbarrel',1,1,1.10,1,1,1,1,0,'flamethrower'),
     ]
+
     with open(os.path.join(DATA,'scripts','attachments.lua'),'w') as f:
         f.write('-- Encombat attachment catalog (moddable)\n')
-        for name,cat,slot,spread,recoil,ads,vel,mag,zoom,therm,sup,ub in attach:
+        for name,cat,slot,spread,recoil,ads,vel,mag,zpad,zoomval,supc,ub in attach:
+            # Catalog rows pack an extra padding value before the zoom field; optics carry
+            # their magnification in the zoom slot, everything else is 1x.
+            zoom = zoomval if cat in ('prismatic', 'hybrid', 'thermal', 'red_dot', 'holo') else 1
             suppressed = 1 if cat == 'suppressor' else 0
             thermal = 1 if cat == 'thermal' else 0
             f.write(f'define_attach("{name}", "category={cat};slot={slot};spread={spread};recoil={recoil};ads_time={ads};velocity={vel};mag={mag};zoom={zoom};thermal={thermal};suppressed={suppressed};underbarrel={ub};model=models/attach.emd;texture=tex/metal.etx")\n')
@@ -398,8 +1085,43 @@ def write_lua():
         ('SPG-9M','launcher',73,250,0,1,0.003,0.001,0.012,0,False,True,5.0),
         ('XM-25V','launcher',25,180,0,6,0.004,0.001,0.012,0,False,True,3.5),
     ]
+    # Launcher catalogue: ballistic ordnance, not bullets. Each entry drives fire_mode (how
+    # the trigger launches the round), the template weapon whose ammo/velocity/mass is used,
+    # the warhead radius and the launch sound. `weapon_class` stays launcher for all of them.
+    launcher_cfg = {
+        'RPG-8V':   dict(mode='rocket', radius=5.2, template='AT5-CS',  sound='snd/rocket_launch.ews', mag=1, rpm=14, reload=4.2),
+        'AT5-CS':   dict(mode='rocket', radius=5.6, template='AT5-CS',  sound='snd/rocket_launch.ews', mag=1, rpm=12, reload=4.6),
+        'M203-40':  dict(mode='grenade', radius=4.6, template='M203-40', sound='snd/gl_fire.ews',       mag=1, rpm=30, reload=2.6),
+        'M136-V':   dict(mode='rocket', radius=5.8, template='M136-V',  sound='snd/rocket_launch.ews', mag=1, rpm=11, reload=4.8),
+        'Javelin-J2': dict(mode='rocket', radius=6.8, template='Javelin-J2', sound='snd/rocket_launch.ews', mag=1, rpm=10, reload=5.2),
+        'CG-84V':   dict(mode='rocket', radius=6.2, template='CG-84V',  sound='snd/rocket_launch.ews', mag=1, rpm=12, reload=4.8),
+        'SPG-9M':   dict(mode='rocket', radius=5.8, template='SPG-9M',  sound='snd/rocket_launch.ews', mag=1, rpm=14, reload=4.4),
+        'XM-25V':   dict(mode='grenade', radius=4.8, template='XM-25V', sound='snd/gl_fire.ews',       mag=6, rpm=34, reload=3.4),
+    }
+
+    def weapon_sound(cls, name):
+        """Pick a calibre/class-appropriate report from the synthesized catalogue."""
+        if cls == 'launcher': return launcher_cfg[name]['sound']
+        if cls == 'sniper':
+            if name in ('Brtt M82X', 'Chy M200', 'AWM-V'): return 'snd/sniper_50.ews'
+            return 'snd/sniper_762.ews'
+        if cls == 'shotgun': return 'snd/shotgun.ews'
+        if cls == 'lmg': return 'snd/lmg.ews'
+        if cls == 'pdw': return 'snd/pdw.ews'
+        if cls == 'machine_pistol': return 'snd/pdw.ews'
+        if cls == 'pistol':
+            if name in ('Kestrel .45', 'Falcon 1911', 'Raven .40'): return 'snd/pistol_45.ews'
+            if name in ('Lynx .357', 'Apex .50'): return 'snd/pistol_magnum.ews'
+            if name in ('Nemesis-5', 'Mantis-7'): return 'snd/pistol_57.ews'
+            return 'snd/pistol_9.ews'
+        # assault rifles: 5.56 group, 5.45 (AK/RPD), 5.8 (Typ-95/QBZ), 7.62 (SCAR/FN)
+        if name in ('AK-M82',): return 'snd/rifle_545.ews'
+        if name in ('Typ-95', 'QBZ-83'): return 'snd/rifle_58.ews'
+        if name in ('SCAR-K', 'FN FL-82'): return 'snd/rifle_762.ews'
+        return 'snd/rifle_556.ews'
+
     with open(os.path.join(DATA,'scripts','weapons.lua'),'w') as f:
-        f.write('-- Encombat 2082 arsenal: 68 fictional weapons (moddable)\n')
+        f.write('-- Encombat 2082 arsenal: 76 fictional weapons (moddable)\n')
         for row in weapons:
             name, cls, cal, vel, mass, mag, spread, ads, recoil, rpm, auto = row[:11]
             explosive = len(row) > 11 and row[11]
@@ -414,13 +1136,26 @@ def write_lua():
             if cls == 'lmg' and name in ('PKM-82','M60-V4','MG-42V'): ammo = '7.62x51'
             pellets = 8 if cls == 'shotgun' else 1
             dmg = 22 if cls == 'shotgun' else (95 if cls == 'sniper' else (34 if cls == 'assault_rifle' else 28))
-            d = (f'class={cls};caliber={cal};velocity={vel};mass={mass};mag={mag};spread={spread};'
-                 f'ads_spread={ads};recoil={recoil};rpm={rpm};auto={1 if auto else 0};'
-                 f'pellets={pellets};damage={dmg};ammo={ammo};reload={1.8 if cls!="sniper" else 2.6};'
-                 f'muzzle={muzzles};optic={optics};ext_mag={mags};grip={grips};underbarrel={ubs};'
-                 f'sound=snd/gunshot.ews;model=models/weapon_{cls}.emd;texture=tex/metal.etx')
-            if explosive: d += f';explosive=1;radius={radius}'
+            if cls == 'launcher':
+                # Launchers fire grenades/rockets: no hitscan pellets at all.
+                lc = launcher_cfg[name]
+                lrecoil = max(recoil, 0.03)
+                d = (f'class={cls};caliber={cal};velocity={vel};mass={mass};mag={lc["mag"]};spread={spread};'
+                     f'ads_spread={ads};recoil={lrecoil};rpm={lc["rpm"]};auto=0;'
+                     f'pellets=0;damage={dmg};ammo={ammo};reload={lc["reload"]};'
+                     f'fire_mode={lc["mode"]};template={lc["template"]};explosive=1;radius={lc["radius"]};'
+                     f'muzzle={muzzles};optic={optics};ext_mag={mags};grip={grips};underbarrel={ubs};'
+                     f'sound={lc["sound"]};model=models/weapon_{cls}.emd;texture=tex/metal.etx')
+            else:
+                snd = weapon_sound(cls, name)
+                d = (f'class={cls};caliber={cal};velocity={vel};mass={mass};mag={mag};spread={spread};'
+                     f'ads_spread={ads};recoil={recoil};rpm={rpm};auto={1 if auto else 0};'
+                     f'pellets={pellets};damage={dmg};ammo={ammo};reload={1.8 if cls!="sniper" else 2.6};'
+                     f'muzzle={muzzles};optic={optics};ext_mag={mags};grip={grips};underbarrel={ubs};'
+                     f'sound={snd};model=models/weapon_{cls}.emd;texture=tex/metal.etx')
+                if explosive: d += f';explosive=1;radius={radius}'
             f.write(f'define_weapon("{name}", "{d}")\n')
+
     with open(os.path.join(DATA,'scripts','init.lua'),'w') as f:
         f.write('''-- Encombat Lua entry point
 print("Encombat Lua 5.4 ready // 2082 protocols loaded")
@@ -1163,11 +1898,23 @@ def main():
         'tex/concrete_panel.etx':'concrete_panel.png', 'tex/wood_planks.etx':'wood_planks.png',
         'tex/asphalt_cracked.etx':'asphalt_cracked.png',
     }
+    # A few source textures are physically dark (raw steel, wet rock); lifting them keeps
+    # the tint*texture product readable under the key+fill lighting model.
+    tex_gain = {'metal.png': 1.55, 'rust.png': 1.35, 'rock.png': 1.30, 'cliff_rock.png': 1.25,
+                'forest_ground.png': 1.35, 'mossy_rock.png': 1.30, 'asphalt_cracked.png': 1.15,
+                'damaged_concrete.png': 1.15, 'mud.png': 1.25, 'dirt.png': 1.12, 'snow_rock.png': 1.1}
     assets = {}
     for dest, src in tex_sources.items():
         p = os.path.join(src_dir, src)
         if os.path.exists(p):
-            assets[dest] = make_etx_from_png(p, 256)
+            w0, h0, px0 = read_png(p)
+            gain = tex_gain.get(src, 1.0)
+            if gain != 1.0:
+                lut = bytes(min(255, int(i * gain)) for i in range(256))
+                px0 = bytearray(px0)
+                for ch in range(3):
+                    px0[ch::4] = bytes(px0[ch::4]).translate(lut)
+            assets[dest] = make_etx(256, 256, resize_rgba(w0, h0, px0, 256, 256))
         else:
             print('missing texture source:', src)
             alt = os.path.join(src_dir, 'concrete.png')
@@ -1180,9 +1927,12 @@ def main():
     assets['tex/sky_winter.etx'] = make_sky_etx('winter', seed=41)
     assets['tex/sky_forest.etx'] = make_sky_etx('forest', seed=53)
 
-    # sounds (.ews offline synthesis)
-    for k, seed in [('gunshot',1),('suppressed',2),('explosion',3),('flashbang',4),('pickup',5),('melee',6),('flamer',7)]:
-        assets['snd/'+k+'.ews'] = synth_sound(k, seed)
+    # sounds (.ews offline synthesis): the whole catalogue is built by the multi-stage DSP
+    # toolkit above (see _catalog); every entry is its own .ews resource.
+    cat = _catalog()
+    for k in sorted(cat.keys()):
+        assets['snd/' + k + '.ews'] = make_ews(cat[k]())
+    print('sounds synthesized:', len(cat))
 
     # models (.emd offline-built)
     for cls in ('pistol','machine_pistol','pdw','assault_rifle','shotgun','sniper','lmg','launcher'):

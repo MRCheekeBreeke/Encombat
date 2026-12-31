@@ -186,6 +186,43 @@ int main(int argc, char** argv) {
     game.tick(1.0f/60.0f);
     game.render();
     r.screenshot(shotDir + "/gameplay_proving_ground.png");
+    // Weapon hands: hip, iron-sight ADS, red-dot and magnified scope views (view-model pose
+    // and HUD reticle/scope overlay). Written as separate shots for the README gallery.
+    {
+        enc::Input& rin = game.input();
+        auto hold = [&](bool ads, int frames) {
+            rin.pressMouse(enc::MouseBtn::Right);
+            for (int i = 0; i < frames; ++i) game.tick(1.0f/60.0f);
+            if (!ads) rin.releaseMouse(enc::MouseBtn::Right);
+        };
+        auto release = [&]() { rin.releaseMouse(enc::MouseBtn::Right); for (int i = 0; i < 25; ++i) game.tick(1.0f/60.0f); };
+        game.console().execute("give M4A1-XM");
+        game.tick(1.0f/60.0f); game.render();
+        r.screenshot(shotDir + "/view_hip_rifle.png");
+        hold(true, 30);
+        game.render();
+        r.screenshot(shotDir + "/view_ads_irons.png");
+        release();
+        game.console().execute("attach rd_eotech");
+        for (int i = 0; i < 10; ++i) game.tick(1.0f/60.0f);
+        hold(true, 30);
+        game.render();
+        r.screenshot(shotDir + "/view_ads_reddot.png");
+        release();
+        game.console().execute("give M24-V2");
+        game.tick(1.0f/60.0f);
+        game.console().execute("attach prism_4x");
+        for (int i = 0; i < 10; ++i) game.tick(1.0f/60.0f);
+        hold(true, 40);
+        game.render();
+        r.screenshot(shotDir + "/view_scope_4x.png");
+        release();
+        // Stamina bar mid-drain (sprint)
+        game.player().stamina = 0.62f;
+        game.tick(1.0f/60.0f);
+        game.render();
+        r.screenshot(shotDir + "/view_stamina.png");
+    }
     game.console().fullOpen = true;
     game.console().execute("help");
     game.render();

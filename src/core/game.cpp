@@ -66,6 +66,17 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     g_ballistics->setQuery([this](const Vec3& a, const Vec3& b, Vec3& p, Vec3& n, int& m, RigidBody** body) {
         return traceSegment(a, b, p, n, m, body);
     });
+    // Ballistic ordnance detonations (grenade launchers, underbarrel 40 mm, rockets) and
+    // bullet impacts are routed back into the game world for damage, effects and sound.
+    g_ballistics->setExplosionCallback([this](const Vec3& pos, float radius, float damage, bool flash, int ownerId) {
+        onExplosion(pos, radius, damage, flash, ownerId);
+    });
+    g_ballistics->setImpactCallback([this](const Vec3& pos, const Vec3& normal, int material, int ownerId, bool heavy) {
+        onBulletImpact(pos, normal, material, ownerId, heavy);
+    });
+    g_ballistics->setBounceCallback([this](const Vec3& pos) {
+        audio_.playAt("snd/grenade_bounce.ews", 0.8f, randf(0.9f, 1.1f), pos);
+    });
     g_textureManager = new TextureManager();
     g_textureManager->init(dataDir_);
     g_modelManager = new ModelManager();
@@ -200,6 +211,14 @@ bool Game::startMap(const std::string& name) {
     player_.yaw = world_.spawnYaw(0);
     player_.name = "Operator";
     player_.sensScale = settings_.sensitivity;
+    player_.stamina = player_.staminaMax;
+    player_.exhausted = false;
+    // Footstep noise hook: the surface under the player decides which step sample is played;
+    // this callback also exposes it for the console (scripted audio needs no extra state).
+    player_.onFootstep = [this](const std::string& surf, float gain) {
+        (void)gain;
+        LOGD_C("audio", "footstep on " + surf);
+    };
     // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
     auto w1 = weaponLib_.create("AK-M82");
     auto w2 = weaponLib_.create("Kestrel .45");
@@ -215,6 +234,12 @@ bool Game::startMap(const std::string& name) {
     spawnGroundWeapons();
     server_.setMapName(name);
     nightVisionReady_ = world_.level().nvAvailable;
+    // Ambience bed per level mood: wind on open maps, city wash on urban, forest birds/breeze.
+    ambSound_ = "snd/amb_wind.ews";
+    if (name == "city_block") ambSound_ = "snd/amb_city.ews";
+    else if (name == "forest_mountain") ambSound_ = "snd/amb_forest.ews";
+    else if (name == "winter_base") ambSound_ = "snd/amb_wind.ews";
+    ambTimer_ = 0.2f;
     hud_.setMessage("MAP: " + world_.level().name, now_);
     script_.callHook("on_map_load", {name});
     LOGI_C("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
@@ -252,6 +277,96 @@ bool Game::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal,
     return world_.traceSegment(a, b, point, normal, material, body);
 }
 
+void Game::onExplosion(const Vec3& pos, float radius, float damage, bool flash, int ownerId) {
+    (void)ownerId;
+    float r = std::max(0.5f, radius);
+    if (flash) {
+        particles_.spawnExplosion(pos, 1.0f);
+        particles_.screenEffect("tex/flash.etx", 0.5f, 0.5f, 2.8f, 1.2f, Color(1, 1, 1, 0.85f));
+        audio_.playAt("snd/explosion_flash.ews", 1.0f, randf(0.95f, 1.05f), pos);
+        float d = glm::length(pos - player_.camera().pos);
+        if (d < 16.0f) {
+            float k = clampf(1.0f - d / 16.0f, 0.0f, 1.0f);
+            particles_.screenEffect("tex/flash.etx", 0.5f, 0.5f, 2.8f, clampf(3.0f * k + 0.4f, 0.4f, 3.0f), Color(1, 1, 1, 1));
+            if (!god_) player_.takeDamage(k * 25.0f, now_, &particles_);
+        }
+        LOGC_I("game", "flashbang detonated at " + std::to_string(pos.x) + "," + std::to_string(pos.z));
+        return;
+    }
+    particles_.spawnExplosion(pos, clampf(r * 0.75f, 1.2f, 6.0f));
+    // Scorch mark on the ground under the blast + debris.
+    Vec3 down = pos - Vec3(0, 0.4f, 0);
+    Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
+    if (world_.traceSegment(pos, down + Vec3(0, -3.0f, 0), hit, nrm, mat, &body) && nrm.y > 0.5f)
+        particles_.addScorch(hit, clampf(r * 0.35f, 0.5f, 2.2f));
+    for (int i = 0; i < 14; ++i) {
+        Vec3 v(randf(-1, 1), randf(0.2f, 1.4f), randf(-1, 1));
+        particles_.spawn(ParticleKind::Debris, pos, glm::normalize(v) * randf(4.0f, 12.0f), 0.7f);
+    }
+    // Explosion sound scaled by how big the warhead is.
+    std::string snd = "snd/explosion_frag.ews";
+    if (r >= 6.5f) snd = "snd/explosion_rpg.ews";
+    else if (r <= 4.6f) snd = "snd/explosion_40mm.ews";
+    audio_.playAt(snd, 1.0f, randf(0.95f, 1.05f) * (0.95f + clampf(r * 0.01f, 0.0f, 0.1f)), pos);
+    // Blast damage with linear falloff: the player (friendly fire on) and every dynamic prop.
+    float pd = glm::length(pos - player_.camera().pos);
+    if (pd < r && !god_) {
+        float k = 1.0f - pd / r;
+        player_.takeDamage(k * damage * 0.9f, now_, &particles_);
+    }
+    if (g_physics) {
+        // bodies() is read-only; collect the ids of dynamic bodies inside the blast, then
+        // apply the impulses through the mutable physics world.
+        std::vector<int> hitIds;
+        for (const auto& b : g_physics->bodies()) {
+            if (!b.dynamic) continue;
+            Vec3 d = b.pos - pos;
+            float dist = glm::length(d);
+            if (dist > r * 1.4f || dist < 1e-3f) continue;
+            hitIds.push_back(b.id);
+        }
+        for (int bid : hitIds) {
+            for (auto& b : g_physics->bodiesMut()) {
+                if (b.id != bid) continue;
+                Vec3 d = b.pos - pos;
+                float dist = std::max(1e-3f, glm::length(d));
+                float k = 1.0f - dist / (r * 1.4f);
+                Vec3 dir = glm::normalize(d + Vec3(0, 0.35f, 0));
+                Vec3 push = dir * (k * 55.0f * std::min(20.0f, b.mass) * 0.05f);
+                g_physics->applyImpulseAt(b, push, b.pos);
+                break;
+            }
+        }
+    }
+    // Blast also marks any target inside the radius as hit.
+    const auto& lv = world_.level();
+    for (size_t i = 0; i < lv.targets.size(); ++i) {
+        if (glm::length(lv.targets[i].pos - pos) < r) world_.hitTarget(int(i));
+    }
+    LOGC_D("game", "explosion r=" + std::to_string(r) + " at " + std::to_string(pos.x) + "," + std::to_string(pos.z));
+}
+
+void Game::onBulletImpact(const Vec3& pos, const Vec3& normal, int material, int ownerId, bool heavy) {
+    (void)normal; (void)ownerId;
+    // Impact sound chosen by surface material (0 hard/stone, 1 concrete, 2 metal, 3 wood, 4 target).
+    std::string snd = "snd/impact_concrete.ews";
+    if (material == 2) snd = "snd/impact_metal.ews";
+    else if (material == 3) snd = "snd/impact_wood.ews";
+    else if (material == 4) snd = "snd/impact_wood.ews";     // shooting-target boards
+    audio_.playAt(snd, heavy ? 1.0f : 0.8f, randf(0.92f, 1.08f), pos);
+    if (material == 0 && randf() < 0.22f) audio_.playAt("snd/ricochet.ews", 0.6f, randf(0.9f, 1.2f), pos);
+    if (material == 4) {
+        // A hit on a shooting target registers it and pings the hit marker.
+        const auto& lv = world_.level();
+        int best = -1; float bestD = 3.0f;
+        for (size_t i = 0; i < lv.targets.size(); ++i) {
+            float d = glm::length(lv.targets[i].pos - pos);
+            if (d < bestD) { bestD = d; best = int(i); }
+        }
+        if (best >= 0) { world_.hitTarget(best); hud_.hitMarker(now_); }
+    }
+}
+
 void Game::updateGrenades(float dt) {
     for (auto& g : grenades_) {
         if (!g.alive) continue;
@@ -260,29 +375,33 @@ void Game::updateGrenades(float dt) {
         Vec3 next = g.pos + g.vel * dt;
         Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
         if (world_.traceSegment(g.pos, next, hit, nrm, mat, &body)) {
+            float speed = glm::length(g.vel);
             g.pos = hit + nrm * 0.06f;
             g.vel = glm::reflect(g.vel, nrm) * 0.45f;
+            g.vel.x *= 0.75f; g.vel.z *= 0.75f;        // rolling friction
             g.angVel *= 0.7f;
-        } else g.pos = next;
+            if (speed > 1.4f) audio_.playAt("snd/grenade_bounce.ews", 0.85f, randf(0.9f, 1.15f), hit);
+            if (g.fuse > 0.9f && mat != 4) { g.fuse = std::min(g.fuse, 0.55f); }   // impact-fused when it bounces off a solid
+        } else {
+            g.pos = next;
+            // Soft rolling on the ground: damp vertical velocity near the floor.
+            if (g.pos.y < -80.0f) g.alive = false;
+        }
         if (g.fuse <= 0) {
             g.alive = false;
-            if (g.flash) {
-                particles_.spawnExplosion(g.pos, 1.0f);
-                audio_.play("snd/flashbang.ews", 1.0f);
-                float d = glm::length(g.pos - player_.camera().pos);
-                if (d < 14.0f) {
-                    particles_.screenEffect("tex/flash.etx", 0.5f, 0.5f, 2.8f, clampf(3.5f - d*0.2f, 0.4f, 3.0f), Color(1,1,1,1));
-                }
-            } else {
-                particles_.spawnExplosion(g.pos, 3.5f);
-                audio_.play("snd/explosion.ews", 1.0f);
-                float d = glm::length(g.pos - player_.camera().pos);
-                if (d < 6.0f && !god_) player_.takeDamage((1.0f - d/6.0f) * 95.0f, now_, &particles_);
-            }
+            onExplosion(g.pos, g.flash ? 1.5f : 6.0f, g.flash ? 25.0f : 95.0f, g.flash, 0);
             LOGC_D("game", "grenade detonated at " + std::to_string(g.pos.x) + "," + std::to_string(g.pos.z));
         }
     }
     grenades_.erase(std::remove_if(grenades_.begin(), grenades_.end(), [](auto& g){ return !g.alive; }), grenades_.end());
+}
+
+void Game::updateAmbience(float dt) {
+    ambTimer_ -= dt;
+    if (ambTimer_ <= 0.0f) {
+        ambTimer_ = 999.0f;   // played once as a long loop; restarted when the map changes
+        if (!ambSound_.empty()) audio_.play(ambSound_, 0.35f, 1.0f, true);
+    }
 }
 
 void Game::interactPickup() {
@@ -388,10 +507,38 @@ void Game::tick(float dt) {
     now_ += dt;
     if (g_physics) g_physics->step(dt);
     particles_.update(dt);
+    audio_.setListener(player_.camera().pos, player_.yaw, player_.pitch);
+    updateAmbience(dt);
     audio_.update(dt);
     if (g_ballistics) g_ballistics->update(dt);
     if (inGame_) {
         Input& inp = g_window ? g_window->input() : dummyInput_;
+        // Surface material under the player's feet drives the footstep sample (concrete/metal/
+        // wood/gravel/grass/snow). Resolved from the floor box the capsule stands on.
+        {
+            std::string surf = "concrete";
+            const auto& lv = world_.level();
+            for (const auto& b : lv.boxes) {
+                if (!b.solid || !b.visible) continue;
+                if (std::abs(b.pos.x - player_.pos.x) > b.size.x * 0.5f + 0.4f) continue;
+                if (std::abs(b.pos.z - player_.pos.z) > b.size.z * 0.5f + 0.4f) continue;
+                float top = b.pos.y + b.size.y * 0.5f;
+                if (top > player_.pos.y + 0.35f || top < player_.pos.y - 1.4f) continue;
+                if (b.texture.find("metal") != std::string::npos || b.texture.find("rust") != std::string::npos) surf = "metal";
+                else if (b.texture.find("wood") != std::string::npos) surf = "wood";
+                else if (b.texture.find("gravel") != std::string::npos || b.texture.find("dirt") != std::string::npos || b.texture.find("mud") != std::string::npos) surf = "gravel";
+                else if (b.texture.find("grass") != std::string::npos || b.texture.find("forest") != std::string::npos || b.texture.find("moss") != std::string::npos) surf = "grass";
+                else if (b.texture.find("snow") != std::string::npos || b.texture.find("ice") != std::string::npos) surf = "snow";
+                break;
+            }
+            if (surf == "concrete" && world_.hasTerrain()) {
+                const std::string& tt = world_.terrain().texture;
+                if (tt.find("snow") != std::string::npos) surf = "snow";
+                else if (tt.find("forest") != std::string::npos || tt.find("grass") != std::string::npos) surf = "grass";
+                else if (tt.find("dirt") != std::string::npos || tt.find("gravel") != std::string::npos || tt.find("sand") != std::string::npos) surf = "gravel";
+            }
+            player_.surfaceSound = surf;
+        }
         player_.update(dt, now_, inp, world_, weaponLib_, &particles_, *g_ballistics, audio_, !console_.fullOpen && !console_.stripOpen);
         updateGrenades(dt);
         updatePickup();
@@ -435,9 +582,13 @@ void Game::render() {
             if (model) g_modelManager->draw(model, m);
             else r.drawBox(gw.weapon.pos + Vec3(0, 0.18f, 0), Vec3(0.12f, 0.14f, 0.55f), Color(0.25f,0.27f,0.30f));
         }
-        // grenades
+        // grenades (with a blinking red LED when the fuse is nearly out)
         for (auto& g : grenades_) {
-            r.drawBox(g.pos, Vec3(0.09f), g.flash ? Color(0.8f,0.8f,0.85f) : Color(0.25f,0.32f,0.22f));
+            Color gc = g.flash ? Color(0.80f, 0.80f, 0.86f) : Color(0.26f, 0.32f, 0.22f);
+            r.drawBox(g.pos, Vec3(0.09f), gc);
+            r.drawBox(g.pos + Vec3(0, 0.075f, 0), Vec3(0.035f), Color(0.16f, 0.16f, 0.14f));
+            if (g.fuse < 1.2f && std::fmod(now_, 0.28f) < 0.14f)
+                r.drawBox(g.pos, Vec3(0.10f), Color(1.0f, 0.15f, 0.10f));
         }
         particles_.renderDecals(r, cam, *g_textureManager);
         particles_.render3D(r, cam, *g_textureManager);

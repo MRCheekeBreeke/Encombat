@@ -257,17 +257,84 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     text.draw(r, mx + 6*s, my + ms - 20*s, tag, 10*s, dim, false);
     r.drawRectOutline2D(mx, my, ms, ms, Color(0.45f,0.65f,0.55f,0.65f), 1*s);
 
-    // Crosshair (dynamic spread)
+    // ------------------------------------------------------------------ scope overlay
+    // Looking through a magnified optic: black mask with a circular lens port, a fine
+    // duplex reticle and a brightness vignette. The player's FOV already carries the zoom.
+    const bool scoped = p.scopeActive(lib);
+    if (scoped) {
+        float cyc = H * 0.5f;
+        float R = H * 0.42f;                      // lens radius
+        // Black mask around the lens as a fan of triangles from a ring point to far away,
+        // so the circle stays clear and only the outside is covered. Opacity ramps up with
+        // distance from the lens so the eye reads a soft rubber eyepiece.
+        const int segs = 72;
+        const float far = std::hypot(W, H) * 1.2f;
+        for (int pass = 0; pass < 3; ++pass) {
+            float t0 = pass / 3.0f, t1 = (pass + 1) / 3.0f;
+            float inR = R + (far - R) * t0;
+            float outR = R + (far - R) * t1;
+            Color mask(0.008f, 0.010f, 0.012f, 0.55f + 0.16f * pass);
+            for (int i = 0; i < segs; ++i) {
+                float a0 = (float(i) / segs) * 6.2831853f;
+                float a1 = (float(i + 1) / segs) * 6.2831853f;
+                Vec2 p0(cx + std::cos(a0) * inR,  cyc + std::sin(a0) * inR);
+                Vec2 p1(cx + std::cos(a1) * inR,  cyc + std::sin(a1) * inR);
+                Vec2 p2(cx + std::cos(a1) * outR, cyc + std::sin(a1) * outR);
+                Vec2 p3(cx + std::cos(a0) * outR, cyc + std::sin(a0) * outR);
+                Vec2 q[2][3] = { {p0, p1, p2}, {p0, p2, p3} };
+                for (int k = 0; k < 2; ++k) r.drawPoly2D(q[k], 3, mask);
+            }
+        }
+        // Thin metal rim at the lens edge.
+        Color rim(0.05f, 0.055f, 0.05f, 0.95f);
+        for (int i = 0; i < segs; ++i) {
+            float a0 = (float(i) / segs) * 6.2831853f;
+            float a1 = (float(i + 1) / segs) * 6.2831853f;
+            Vec2 p0(cx + std::cos(a0) * (R - 5*s), cyc + std::sin(a0) * (R - 5*s));
+            Vec2 p1(cx + std::cos(a1) * (R - 5*s), cyc + std::sin(a1) * (R - 5*s));
+            Vec2 p2(cx + std::cos(a1) * R, cyc + std::sin(a1) * R);
+            Vec2 p3(cx + std::cos(a0) * R, cyc + std::sin(a0) * R);
+            Vec2 q[2][3] = { {p0, p1, p2}, {p0, p2, p3} };
+            for (int k = 0; k < 2; ++k) r.drawPoly2D(q[k], 3, rim);
+        }
+        // Duplex reticle: thin cross lines with a centre gap, thick outer posts, mil dots.
+        Color ret(0.06f, 0.07f, 0.06f, 0.92f);
+        float inner = 18 * s, thick = 2 * s, thin = 1 * s;
+        r.drawRect2D(cx - R, cyc - thick * 0.5f, R - inner, thick, ret);
+        r.drawRect2D(cx + inner, cyc - thick * 0.5f, R - inner, thick, ret);
+        r.drawRect2D(cx - inner, cyc - thin * 0.5f, inner * 0.45f, thin, ret);
+        r.drawRect2D(cx + inner * 0.55f, cyc - thin * 0.5f, inner * 0.45f, thin, ret);
+        r.drawRect2D(cx - thick * 0.5f, cyc - R, thick, R - inner, ret);
+        r.drawRect2D(cx - thick * 0.5f, cyc + inner, thick, R - inner, ret);
+        r.drawRect2D(cx - thin * 0.5f, cyc - inner, thin, inner * 0.45f, ret);
+        r.drawRect2D(cx - thin * 0.5f, cyc + inner * 0.55f, thin, inner * 0.45f, ret);
+        for (int k = 1; k <= 4; ++k) {
+            float off = k * 16 * s;
+            r.drawRect2D(cx - off - 1.5f*s, cyc - 1.5f*s, 3*s, 3*s, ret);
+            r.drawRect2D(cx + off - 1.5f*s, cyc - 1.5f*s, 3*s, 3*s, ret);
+            r.drawRect2D(cx - 1.5f*s, cyc + off - 1.5f*s, 3*s, 3*s, ret);
+        }
+        // Magnification readout tucked into the lens bottom.
+        std::string magTxt = "x" + std::to_string(int(std::round(p.scopeZoom() + 0.01f)));
+        text.drawCentered(r, cx, cyc + R - 34*s, magTxt, 13*s, Color(0.75f, 0.85f, 0.70f, 0.9f), true);
+    }
+
+    // Crosshair (dynamic spread) — hipfire only; ADS replaces it with the sights/reticle.
     WeaponInstance* w = const_cast<Player*>(&p)->active();
     const WeaponDef* d = w ? lib.get(w->defName) : nullptr;
     float spread = (d ? (p.ads ? d->adsSpread : d->spread) : 0.01f) * 900.0f * s;
     float gap = clampf(spread, 4*s, 26*s) + (p.sprinting ? 10*s : 0);
     float len = 7*s;
     Color ch = p.ads ? Color(accent.r,accent.g,accent.b,0.7f) : Color(0.9f,0.95f,0.9f,0.85f);
-    r.drawRect2D(cx - gap - len, H*0.5f - 1*s, len, 2*s, ch);
-    r.drawRect2D(cx + gap, H*0.5f - 1*s, len, 2*s, ch);
-    r.drawRect2D(cx - 1*s, H*0.5f - gap - len, 2*s, len, ch);
-    r.drawRect2D(cx - 1*s, H*0.5f + gap, 2*s, len, ch);
+    if (!p.ads) {
+        r.drawRect2D(cx - gap - len, H*0.5f - 1*s, len, 2*s, ch);
+        r.drawRect2D(cx + gap, H*0.5f - 1*s, len, 2*s, ch);
+        r.drawRect2D(cx - 1*s, H*0.5f - gap - len, 2*s, len, ch);
+        r.drawRect2D(cx - 1*s, H*0.5f + gap, 2*s, len, ch);
+    } else if (!scoped) {
+        // Aiming through irons / a 1x window: a small centre dot marks the sight line.
+        r.drawRect2D(cx - 1.5f*s, H*0.5f - 1.5f*s, 3*s, 3*s, Color(1, 1, 1, 0.85f));
+    }
     if (now - lastHit_ < 0.16f) {
         float a = 1.0f - (now - lastHit_) / 0.16f;
         Color hc(1,0.2f,0.15f,a);
@@ -277,6 +344,23 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
         }
         r.drawRect2D(cx - 14*s, H*0.5f - 1*s, 4*s, 2*s, hc);
         r.drawRect2D(cx + 10*s, H*0.5f - 1*s, 4*s, 2*s, hc);
+    }
+
+    // Stamina bar (bottom left): drains while sprinting, refills when walking/standing,
+    // turns amber then red as it runs out (sprinting is locked while exhausted).
+    {
+        float sw = 190*s, sh = 8*s;
+        float sx = 26*s, sy = H - 74*s;
+        float frac = clampf(p.stamina / std::max(0.001f, p.staminaMax), 0.0f, 1.0f);
+        r.drawRect2D(sx, sy, sw, sh, Color(0.02f,0.03f,0.04f,0.6f));
+        Color sc = frac > 0.5f ? Color(0.55f,0.85f,0.30f) : (frac > 0.25f ? Color(0.95f,0.72f,0.25f) : Color(0.95f,0.30f,0.22f));
+        if (p.exhausted) sc = Color(0.95f,0.25f,0.20f);
+        r.drawRect2D(sx, sy, sw * frac, sh, sc);
+        r.drawRectOutline2D(sx, sy, sw, sh, Color(0.6f,0.7f,0.66f,0.5f), 1*s);
+        // Tick marks every 25 %.
+        for (int k = 1; k < 4; ++k) r.drawRect2D(sx + sw * k * 0.25f - 0.5f*s, sy, 1*s, sh, Color(0,0,0,0.55f));
+        text.draw(r, sx, sy - 13*s, p.exhausted ? "STAMINA — EXHAUSTED" : "STAMINA", 9*s,
+                  p.exhausted ? Color(0.95f,0.35f,0.28f) : dim, false);
     }
 
     // Ammo block (bottom right) — HUD no health bar. Layout (top to bottom):

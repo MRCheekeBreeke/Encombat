@@ -124,6 +124,7 @@ public:
     // sphere/ray cast against static geometry and dynamic bodies
     bool raycastStatic(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal) const;
     const std::vector<RigidBody>& bodies() const { return bodies_; }
+    std::vector<RigidBody>& bodiesMut() { return bodies_; }
     const std::vector<AABB>& statics() const { return statics_; }
     size_t bodyCount() const { return bodies_.size(); }
     size_t staticCount() const { return statics_.size(); }

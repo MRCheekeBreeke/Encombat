@@ -47,6 +47,12 @@ struct WeaponDef {
     float reloadTime = 2.0f, spread = 0.008f, adsSpread = 0.002f, recoil = 0.02f;
     bool automatic = true, explosive = false;
     float explosionRadius = 0;
+    // Ballistic grenades (launchers). `fireMode == "projectile"` means the trigger launches a
+    // physical grenade/rocket instead of hitscan pellets; `templateName` names another weapon
+    // whose ammo (velocity/mass/caliber/damage) is used for the launched round so a launcher
+    // can fire a different grenade type (frag / HEAT / incendiary / flash).
+    std::string fireMode;
+    std::string templateName;
     std::vector<std::string> allowedMuzzle, allowedOptic, allowedMag, allowedGrip, allowedUnderbarrel;
 };
 
@@ -74,6 +80,14 @@ public:
     void init(const std::map<std::string, std::string>& weaponDefs,
               const std::map<std::string, std::string>& attachDefs);
     const WeaponDef* get(const std::string& name) const;
+    // Resolves a weapon's launched-round definition: its own ammo, or the template weapon's.
+    const WeaponDef* projectileSource(const WeaponDef& w) const {
+        if (!w.templateName.empty()) {
+            const WeaponDef* t = get(w.templateName);
+            if (t) return t;
+        }
+        return &w;
+    }
     const AttachmentDef* attachment(const std::string& name) const;
     std::vector<std::string> names(WeaponClass cls) const;
     std::vector<std::string> attachmentsFor(const std::string& weapon, AttachSlot slot) const;

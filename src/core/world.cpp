@@ -285,21 +285,26 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
                        identity, Color(1, 1, 1), tid2, tid2 != 0);
         }
     }
+    // Level tints are authored as relative palette weights (0.3..0.9) on top of mid-tone
+    // textures, which made every wall read near-black under the key+fill lighting. Boost
+    // the effective tint so surfaces land in a readable range while keeping their variation.
+    auto boost = [](float v) { return std::min(1.35f, v * 1.55f); };
     for (auto& b : level_.boxes) {
         if (!b.visible) continue;               // invisible boundary walls
         unsigned tid = b.texture.empty() ? 0 : tex.get(b.texture);
+        Color tint(boost(b.color.x), boost(b.color.y), boost(b.color.z));
         if (b.yaw != 0.0f)
-            r.drawBoxRot(b.pos, b.size, b.yaw, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
+            r.drawBoxRot(b.pos, b.size, b.yaw, tint, tid, tid != 0);
         else
-            r.drawBox(b.pos, b.size, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
+            r.drawBox(b.pos, b.size, tint, tid, tid != 0);
     }
     if (g_physics) {
         for (auto& rb : g_physics->bodies()) {
             if (!rb.model.empty() && rb.model != "box") {
-                models.drawNamed(rb.model, rb.transform(), Color(rb.color.x, rb.color.y, rb.color.z));
+                models.drawNamed(rb.model, rb.transform(), Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)));
             } else {
                 unsigned tid = rb.material.empty() ? 0 : tex.get(rb.material);
-                r.drawBox(rb.pos, rb.halfExtents * 2.0f, Color(rb.color.x, rb.color.y, rb.color.z), tid, tid != 0);
+                r.drawBox(rb.pos, rb.halfExtents * 2.0f, Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)), tid, tid != 0);
             }
         }
     }

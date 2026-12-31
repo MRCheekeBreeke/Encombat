@@ -36,7 +36,7 @@ RES_OBJ=""
 [ -f "$OUT/encombat.res" ] && RES_OBJ="$OUT/encombat.res"
 echo "== Link =="
 "$ZIG" c++ -target $TARGET -O2 -mwindows -Wl,--subsystem,windows $(ls "$OUT"/*.o | grep -v server_main) $RES_OBJ \
-  -o "$OUT/encombat.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32
+  -o "$OUT/encombat.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32 -lwinmm
 "$ZIG" c++ -target $TARGET -O2 $(ls "$OUT"/*.o | grep -v app_main) \
-  -o "$OUT/encombat_server.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32
+  -o "$OUT/encombat_server.exe" -luser32 -lgdi32 -lopengl32 -lws2_32 -lshell32 -lwinmm
 ls -la "$OUT/encombat.exe" "$OUT/encombat_server.exe"
