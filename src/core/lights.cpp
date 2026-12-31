@@ -63,8 +63,10 @@ void LightSystem::update(float dt, float now) {
     for (auto& l : lights_) {
         if (l.life >= 0.0f) l.life -= dt;
     }
+    // Transient lights have maxLife > 0 and count down to (past) zero; permanent map lamps
+    // carry life == -1 and maxLife == 0 and are never removed here.
     lights_.erase(std::remove_if(lights_.begin(), lights_.end(),
-                                 [](const PointLight& l) { return l.life >= 0.0f && l.life <= 0.0f; }),
+                                 [](const PointLight& l) { return l.maxLife > 0.0f && l.life <= 0.0f; }),
                   lights_.end());
 }
 

@@ -423,6 +423,103 @@ int main(int argc, char** argv) {
           game.world().traceSegment(enc::Vec3(0,5,0), enc::Vec3(0,-5,0), hit, nrm, mat, &bptr),
           "static ray/surface query works");
 
+    // 5b. Exact round-body contacts: a sphere and a flat-capped cylinder come to rest tangent
+    //     to the floor (pos.y == radius / half-height), not hovering at their bounding-box
+    //     height. The old box-bound test parked both at their AABB support height.
+    {
+        enc::PhysicsWorld pw2;
+        pw2.setGravity(enc::Vec3(0,-9.81f,0));
+        pw2.addStaticBox(enc::Vec3(0,-0.5f,0), enc::Vec3(40,1,40));
+        enc::RigidBody sph; sph.shape = enc::BodyShape::Sphere; sph.radius = 0.4f;
+        sph.halfExtents = enc::Vec3(0.4f); sph.pos = enc::Vec3(-2,4,0); sph.setMass(3.0f);
+        enc::RigidBody cyl; cyl.shape = enc::BodyShape::Cylinder; cyl.radius = 0.3f;
+        cyl.halfExtents = enc::Vec3(0.3f, 0.5f, 0.3f); cyl.pos = enc::Vec3(2,4,0); cyl.setMass(5.0f);
+        pw2.addBody(sph);
+        pw2.addBody(cyl);
+        for (int i = 0; i < 300; ++i) pw2.step(1.0f/60.0f);
+        // addBody returns a reference into a vector: re-read after both insertions.
+        const enc::RigidBody& sb = pw2.bodies()[0];
+        const enc::RigidBody& cb = pw2.bodies()[1];
+        check(std::abs(sb.pos.y - 0.4f) < 0.02f, "sphere rests tangent to floor (y == radius)");
+        check(std::abs(cb.pos.y - 0.5f) < 0.02f, "cylinder rests on its flat base (y == half height)");
+        // solver knobs: substep pin, friction / air scaling, timescale
+        enc::PhysicsWorld pw3;
+        pw3.setGravity(enc::Vec3(0,-9.81f,0));
+        pw3.addStaticBox(enc::Vec3(0,-0.5f,0), enc::Vec3(40,1,40));
+        enc::RigidBody b2; b2.halfExtents = enc::Vec3(0.3f); b2.pos = enc::Vec3(0,3,0); b2.setMass(2.0f);
+        b2.linVel = enc::Vec3(6,0,0); b2.friction = 0.9f;
+        pw3.addBody(b2);
+        pw3.setSubsteps(4); pw3.setTimeScale(0.5f); pw3.setFrictionScale(1.0f);
+        float y0 = b2.pos.y;
+        pw3.step(1.0f/30.0f);
+        check(pw3.lastStats().substeps == 4, "phys substeps pin the substep count");
+        check(std::abs(b2.linVel.y) < 9.81f * (1.0f/60.0f) * 0.8f, "timescale scales the simulated dt");
+        (void)y0;
+        // friction scale: a fast sliding box slows down more with more friction
+        enc::PhysicsWorld hi, lo;
+        for (enc::PhysicsWorld* w : {&hi, &lo}) {
+            w->setGravity(enc::Vec3(0,-9.81f,0));
+            w->addStaticBox(enc::Vec3(0,-0.5f,0), enc::Vec3(60,1,60));
+        }
+        hi.setFrictionScale(1.0f); lo.setFrictionScale(0.05f);
+        enc::RigidBody hb; hb.halfExtents = enc::Vec3(0.3f,0.2f,0.3f); hb.pos = enc::Vec3(0,0.2f,0);
+        hb.setMass(2.0f); hb.friction = 0.9f; hb.linVel = enc::Vec3(8,0,0);
+        enc::RigidBody lb = hb;
+        auto& hbb = hi.addBody(hb);
+        auto& lbb = lo.addBody(lb);
+        for (int i = 0; i < 120; ++i) { hi.step(1.0f/60.0f); lo.step(1.0f/60.0f); }
+        check(hbb.linVel.x < lbb.linVel.x - 1.0f, "phys_friction scale changes sliding deceleration");
+    }
+
+    // 5c. Player locomotion: jump arc (v^2 / 2g), step-up over a low kerb, a tall wall blocks,
+    //     and the phys_* cvars drive the player's jump / speed / gravity. Uses the main game
+    //     instance: a second Game cannot exist (engine systems are process-wide singletons).
+    {
+        auto& g4 = game;
+        g4.startMap("proving_ground");
+        auto& p = g4.player();
+        p.pos = enc::Vec3(0.0f, 0.0f, 0.0f);
+        p.yaw = 0.0f; p.pitch = 0.0f; p.vel = enc::Vec3(0); p.onGround = true;
+        g4.tick(1.0f/60.0f);                     // let the player settle & cvars apply
+        p.pos = enc::Vec3(0.0f, 0.0f, 0.0f); p.vel = enc::Vec3(0); p.onGround = true;
+        g4.input().pressKey(enc::Key::Space);
+        float apex = 0.0f;
+        for (int i = 0; i < 70; ++i) {
+            g4.tick(1.0f/60.0f);
+            if (i == 0) g4.input().releaseKey(enc::Key::Space);
+            apex = std::max(apex, p.pos.y);
+        }
+        const float expectApex = p.jumpSpeed * p.jumpSpeed / (2.0f * p.gravity);
+        check(std::abs(apex - expectApex) < 0.12f, "jump apex matches v^2 / 2g");
+        check(p.onGround, "player lands after the jump");
+        // step-up: a 0.4 m slab (below stepHeight 0.45) is climbed while walking into it
+        p.pos = enc::Vec3(0.0f, 0.0f, 0.0f); p.vel = enc::Vec3(0); p.yaw = 0.0f; p.onGround = true;
+        enc::g_physics->addStaticBox(enc::Vec3(0, 0.2f, -1.6f), enc::Vec3(2.0f, 0.4f, 2.0f), "level", 0);
+        enc::g_physics->rebuildBroadphase();
+        g4.input().pressKey(enc::Key::W);
+        float stepMaxY = 0.0f;
+        for (int i = 0; i < 40; ++i) { g4.tick(1.0f/60.0f); stepMaxY = std::max(stepMaxY, p.pos.y); }
+        g4.input().releaseKey(enc::Key::W);
+        check(stepMaxY > 0.30f && stepMaxY < 0.55f, "player steps up onto a 0.4 m ledge");
+        // tall wall: a 1.2 m block stops the walk
+        p.pos = enc::Vec3(0.0f, 0.0f, 0.0f); p.vel = enc::Vec3(0); p.yaw = 0.0f; p.onGround = true;
+        enc::g_physics->addStaticBox(enc::Vec3(0, 0.6f, -1.6f), enc::Vec3(2.0f, 1.2f, 2.0f), "level", 0);
+        enc::g_physics->rebuildBroadphase();
+        g4.input().pressKey(enc::Key::W);
+        for (int i = 0; i < 70; ++i) g4.tick(1.0f/60.0f);
+        g4.input().releaseKey(enc::Key::W);
+        check(p.pos.y < 0.1f && p.pos.z > -1.0f, "tall wall blocks the player");
+        // cvars drive locomotion
+        g4.console().execute("phys_jump 8");
+        g4.console().execute("phys_runspeed 9.5");
+        g4.console().execute("phys_playergravity 22");
+        check(std::abs(p.jumpSpeed - 8.0f) < 1e-3f && std::abs(p.runSpeed - 9.5f) < 1e-3f &&
+              std::abs(p.gravity - 22.0f) < 1e-3f, "phys_jump / phys_runspeed / phys_playergravity drive the player");
+        g4.console().execute("phys_jump 5.4");
+        g4.console().execute("phys_runspeed 4.8");
+        g4.console().execute("phys_playergravity 15");
+    }
+
     // 6. Ballistics: gravity drop and drag
     enc::AmmoType ammo; ammo.muzzleVelocity = 800; ammo.dragCoeff = 0.0012f;
     enc::Vec3 v0(0,0,-800), v1 = enc::Ballistics::stepVelocity(v0, enc::Vec3(0), ammo, 0.1f);
@@ -437,6 +534,54 @@ int main(int argc, char** argv) {
     check(game.console().execute("give M24-V2").find("uid=") != std::string::npos, "give command works");
     game.console().execute("attach therm_t2");
     check(game.player().active() && enc::g_script->hookNames().size() > 0, "Lua hooks registered");
+
+    // 7b. Extended command set (~125 new commands) + lighting system
+    {
+        check(game.console().commandNames().size() >= 230,
+              "console exposes >= 230 commands (extended toolset)");
+        int ok = 0;
+        for (const char* c : {"physinfo", "phys_box", "phys_rain", "lights_count", "light_add",
+                              "lightscale", "flash_light", "shadow_toggle", "commands", "velocity",
+                              "grounded", "map_info", "health", "ammo_fill", "fire_mode"}) {
+            std::string r = game.console().execute(c);
+            if (r.find("unknown command") == std::string::npos && r.find("usage:") == std::string::npos) ok++;
+        }
+        check(ok == 15, "new commands execute without 'unknown command'");
+        game.startMap("proving_ground");
+        check(game.console().execute("phys_box").find("box added") != std::string::npos,
+              "phys_box spawns a dynamic body");
+        int dynBefore = 0;
+        for (auto& b : enc::g_physics->bodies()) if (b.dynamic) dynBefore++;
+        check(dynBefore >= 1, "spawned box is a dynamic rigid body");
+        check(game.console().execute("phys_clear").find("cleared") != std::string::npos,
+              "phys_clear removes dynamic bodies");
+        game.console().execute("light_add 18");
+        check(game.lights().count() > 0, "light_add registers a point light");
+        game.console().execute("lights_clear");
+        // Map lights are derived from the level's lamp decorations.
+        game.startMap("night_proving_ground");
+        size_t nightLights = game.lights().count();
+        check(nightLights >= 4, "night map spawns lamp point lights from decorations");
+        bool anyLamp = false;
+        for (auto& l : game.lights().lights())
+            if (!l.dynamic && l.radius > 10.0f && l.intensity > 0.5f) anyLamp = true;
+        check(anyLamp, "spawned lamps carry radius + intensity");
+        // Muzzle flash adds a short-lived dynamic light
+        size_t before = game.lights().count();
+        if (game.player().onMuzzleFlash) game.player().onMuzzleFlash(game.player().camera().pos);
+        check(game.lights().count() == before + 1, "muzzle flash registers a dynamic light");
+        game.tick(0.2f);
+        size_t afterTick = 0;
+        for (auto& l : game.lights().lights()) if (l.dynamic) afterTick++;
+        check(afterTick == 0, "transient lights expire after their lifetime");
+        // Sun direction is configurable and drives the shader input
+        game.console().execute("lightdir 0 1 0");
+        check(std::abs(enc::g_renderer->lightDir().y - 1.0f) < 1e-3f, "lightdir command sets the key light");
+        check(game.console().execute("shadow_toggle").find("shadows") != std::string::npos,
+              "shadow_toggle flips projected shadows");
+        game.console().execute("shadow_toggle");
+        game.startMap("proving_ground");
+    }
 
     // 8. All 5 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);

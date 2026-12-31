@@ -9,7 +9,7 @@
 ```bash
 make -j2              # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data   # пересобрать ассеты, уровни и assets.epk
-./build/encombat_tests --data data        # 139 проверок
+./build/encombat_tests --data data        # 161 проверка
 ```
 
 ## Кросс-сборка под Windows x64 (zig)
@@ -97,6 +97,42 @@ Javelin и т.д.) **стреляют настоящими снарядами**:
 (`spawnGroundWeaponBody(gw, false)`), поэтому оно остаётся там, где его поставили.
 Подбор — `F`.
 
+### Физика
+
+`PhysicsWorld` (`src/core/physics.cpp`): 6-DOF твёрдые тела (ящик / сфера / цилиндр) с
+инерцией, трением, отскоком и сном (0.45 с). Контакт с округлыми телами — **точный**:
+сфера касается ближайшей точки поверхности бокса, плоскодонный цилиндр — по боковой
+образующей и крышкам (раньше тела отдыхали на высоте своего AABB и «парили»). Контактные
+импульсы считаются в точке контакта (нормальная + касательная составляющие, кулоновское
+трение, демпфирование качения), поэтому ящик на ребре заваливается, а не дрожит. Игрок:
+капсула с шагом на ступеньки до `phys_stepheight` (0.45 м), скольжение по крутым склонам
+террейна, раздельные ускорения земля/воздух, терминальная скорость. Шаг симуляции
+управляется cvar-ами: `phys_gravity`, `phys_playergravity`, `phys_jump`, `phys_runspeed`,
+`phys_sprintspeed`, `phys_crouchspeed`, `phys_pronespeed`, `phys_accel`, `phys_airaccel`,
+`phys_playerfriction`, `phys_aircontrol`, `phys_stepheight`, `phys_slideslope`,
+`phys_friction` (множитель трения), `phys_airspeed` (сопротивление воздуха),
+`phys_substeps` (0 = авто, 1..8 — жёстко), `phys_timescale` — все читаются в `step()` /
+`Player::update()`. Диагностика — `physinfo`, `phys_dump`, `phys_box/phys_sphere/phys_cyl/
+phys_cone/phys_rain`.
+
+### Освещение и тени
+
+Свет — классическая модель key + fill + hemisphere + **пул точечных источников**
+(`src/core/lights.cpp`): до 8 ближайших к камере ламп передаются в 3D-шейдер
+(`uLightCount/uLightPos/uLightCol`, N·L с квадратичным затуханием до нуля на радиусе) и в
+софт-растеризатор (по-вершинно, в мировой нормали). Источники берутся из карты
+(фонари уличные/прожекторы вышек — с тёплым натриевым оттенком, маяки построек мигают),
+а также динамически: вспышка выстрела (`onMuzzleFlash`), взрыв/светошумовая граната,
+фонарь (`flash_light`). Временные источники гаснут по своему `life`. На ночных картах
+ключевой свет — холодная «луна» с другим направлением, чем дневное солнце.
+
+Тени — **настоящие спроецированные силуэты**: `Game::renderSunShadows` проецирует
+выпуклую оболочку восьми углов каждого твёрдого бокса (и AABB тел) вдоль направления
+ключа (`r.lightDir()`), строит объём тени (основание + сметённые боковые грани + верхняя
+оболочка) и рисует мультипликативным проходом по полу. Силуэт зависит от направления
+света, поэтому тени «уезжают» при смене `lightdir`/времени суток, а у повёрнутых объектов
+края совпадают с реальным контуром; `shadow_toggle`/`r_shadows` выключают проход.
+
 ### Ночное видение
 
 На ночных картах (`night_proving_ground`) `N` включает ПНВ. Софт-путь обрабатывает кадр как
@@ -132,15 +168,35 @@ Javelin и т.д.) **стреляют настоящими снарядами**:
 категории `[net]`, `[world]`, `[render]`, `[game]`… — клиентские и серверные сообщения
 различимы с первого взгляда.
 
-**Команды (110+).** Полезные: `help`, `search/find <текст>`, `cvarlist`, `set`, `unset`,
+**Команды (240+).** Кроме базового набора (`help`, `search/find <текст>`, `cvarlist`, `set`, `unset`,
 `toggle`, `cvar_inc/dec`, `exec <file.cfg>`, `alias`, `bind`, `map`, `restart`, `give`,
 `attach/detach`, `weapons`, `ammo`, `stance`, `god`, `noclip`, `hurt`, `heal`, `pos`,
 `setpos`, `setang`, `getpos`, `trace`, `ent_list`, `ent_count`, `ent_clear`, `spawn`, `fx`,
 `sound`, `sounds`, `stopsound`, `fps`, `r_stats`, `r_res`, `r_fov`, `screenshot`, `stats`,
 `log_stats`, `log_level`, `log_dump`, `log_console <cat>`, `log_filter <cat>`,
-`sv_start/sv_stop/sv_status`, `net_status`, `lua`, `module`, `quit`.
+`sv_start/sv_stop/sv_status`, `net_status`, `lua`, `module`, `quit`) есть расширенный
+инструментарий (~125 команд, сгруппированы по подсистемам):
+* игрок: `health`, `maxhealth`, `stamina`, `speed`, `fov`, `thirdperson`, `autojump`, `bunny`,
+  `stance_toggle`, `prone`, `crouch`, `stand`, `freeze/unfreeze`, `kill`, `respawn`, `eyeheight`,
+  `velocity`, `grounded`, `crouch_h`, `look_at`, `hold_breath`;
+* оружие: `ammo_fill`, `ammo_dump`, `ammo_set`, `fire_mode`, `burst`, `shot`, `melee`,
+  `throw_frag`, `throw_flash`, `underbarrel`, `weapon_info`, `weapon_next`, `weapon_clear`;
+* свет и тени: `light_add`, `light_attach`, `lights_count`, `lights_clear`, `lightdir`,
+  `lightscale`, `flash_light`, `shadow_toggle`, `nightvision`, `nvg_gain`;
+* физика: `physinfo`, `phys_dump`, `phys_clear`, `phys_wake`, `phys_kick`, `phys_rain`,
+  `phys_box`, `phys_sphere`, `phys_cyl`, `phys_cone`, `phys_wind`, `phys_jump`, `phys_runspeed`,
+  `phys_sprintspeed`, `phys_accel`, `phys_airaccel`, `phys_aircontrol`, `phys_playerfriction`,
+  `phys_slideslope`, `phys_stepheight`, `phys_gravity`, `phys_playergravity`, `phys_friction`,
+  `phys_airspeed`, `phys_timescale`, `phys_step_quality`;
+* рендер/звук/прочее: `crosshair`, `vignette`, `gamma`, `drawdistance`, `quality`, `zoom`,
+  `wireframe`, `showmodels`, `showfps`, `showpos`, `showtime`, `hud`, `hudscale`, `volume`,
+  `music_volume`, `sfx_volume`, `music_pause`, `sound_list`, `sound_pitch`, `sound_at_me`,
+  `commands`, `nick`, `color`, `history`, `repeat`, `debug_fps`, `teleport_to`, `map_info`,
+  `map_list`, `ambient`, `time`, `timestamp`, `uptime`, `relocate_props`, `respawn_all`,
+  `sin/cos/tan/sqrt/abs/min/max/clamp/lerp/rand`, `sleep`, `rec`, `demo_list`, `lan_status`,
+  `ping_me`.
 
-**Cvar-ы (74).** `r_*` (fov, quality, vsync, fullscreen, vignette…), `cl_*`
+**Cvar-ы (90+).** `r_*` (fov, quality, vsync, fullscreen, vignette…), `cl_*`
 (sensitivity, fov, crosshair…), `sv_*` (gravity, cheats, port, maxclients…), `bot_*`,
 `phys_*`, `net_*`, `ai_*`, `fx_*`, `mat_*`, `snd_*`, `fs_*`. Читаются/пишутся прямо в
 консоли: `sv_gravity`, `sv_gravity 500`, `sv_gravity +`/`-`, `clamp` по диапазону.

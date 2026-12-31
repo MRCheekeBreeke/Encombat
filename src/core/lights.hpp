@@ -13,8 +13,8 @@ struct PointLight {
     Vec3 color{1, 1, 1};
     float radius = 12.0f;      // cut-off distance (attenuation reaches 0 here)
     float intensity = 1.0f;    // linear scale on the colour
-    float life = -1.0f;        // seconds remaining; < 0 = permanent (map lamp)
-    float maxLife = 0.0f;
+    float life = -1.0f;        // seconds remaining; transient lights count down through 0
+    float maxLife = 0.0f;      // > 0 marks a transient light (expires when life <= 0)
     float flicker = 0.0f;      // 0 = steady, >0 = fire/lamp flicker amount
     float phase = 0.0f;
     bool shadow = false;       // casts a real shadow (only a few: shadow casting costs a pass)

@@ -781,6 +781,7 @@ void Game::tick(float dt) {
         return;
     }
     now_ += dt;
+    lights_.update(dt, now_);           // transient flashes (muzzle, blasts) burn down here
     if (g_physics) g_physics->step(dt);
     particles_.update(dt);
     audio_.setListener(player_.camera().pos, player_.yaw, player_.pitch);
