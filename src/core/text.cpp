@@ -30,10 +30,10 @@ static int decodeUTF8(const std::string& s, size_t i, size_t& len) {
 
 void Text::buildAtlas(Font& f, const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) { LOGC_W("render", "font not found: " + path); return; }
+    if (!in) { LOGW_C("render", "font not found: " + path); return; }
     std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     stbtt_fontinfo info;
-    if (!stbtt_InitFont(&info, data.data(), 0)) { LOGC_W("render", "font init failed: " + path); return; }
+    if (!stbtt_InitFont(&info, data.data(), 0)) { LOGW_C("render", "font init failed: " + path); return; }
 
     std::vector<int> cps;
     for (int c = 32; c < 127; ++c) cps.push_back(c);
@@ -96,7 +96,7 @@ void Text::buildAtlas(Font& f, const std::string& path) {
         // instead of being mistaken for a TextureManager index.
         if (g_renderer) f.atlas = g_renderer->registerRawGLTexture(f.atlas);
     }
-    LOGC_I("render", "font loaded: " + path + " glyphs=" + std::to_string(f.glyphs.size()));
+    LOGI_C("render", "font loaded: " + path + " glyphs=" + std::to_string(f.glyphs.size()));
 }
 
 float Text::measure(const std::string& s, float size) const {

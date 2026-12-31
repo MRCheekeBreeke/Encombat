@@ -25,7 +25,7 @@ bool AudioEngine::load(const std::string& name) {
         if (f) raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
     if (raw.size() < 17 || std::memcmp(raw.data(), "ENCEWS1", 7) != 0) {
-        LOGC_W("audio", "bad .ews: " + name); return false;
+        LOGW_C("audio", "bad .ews: " + name); return false;
     }
     Sound s;
     std::memcpy(&s.sampleRate, raw.data() + 7, 4);

@@ -110,7 +110,7 @@ void Game::registerCommands() {
     });
     C("map", "map <name> — загрузить уровень", [&](auto& a) {
         if (a.empty()) return std::string("usage: map <name>; available: ") + joinArgs(world_.availableMaps(dataDir_));
-        LOGC_I("game", "map requested: " + a[0]);
+        LOGI_C("game", "map requested: " + a[0]);
         return startMap(a[0]) ? "loaded map " + a[0] : "failed to load map " + a[0];
     });
     C("restart", "restart — перезапустить текущую карту", [&](auto&) {
@@ -134,7 +134,7 @@ void Game::registerCommands() {
         if (a.size() > 1) atts = split(a[1], ',');
         auto w = weaponLib_.create(a[0], atts);
         player_.giveWeapon(w);
-        LOGC_I("weapons", "given " + a[0] + " uid=" + std::to_string(w.uid));
+        LOGI_C("weapons", "given " + a[0] + " uid=" + std::to_string(w.uid));
         return "gave " + a[0] + " uid=" + std::to_string(w.uid) + " mag=" + std::to_string(w.magAmmo);
     });
     C("weapons", "weapons [class] — список оружия", [&](auto& a) {
@@ -173,7 +173,7 @@ void Game::registerCommands() {
         w->attachments.erase(std::unique(w->attachments.begin(), w->attachments.end()), w->attachments.end());
         int newMag = weaponLib_.effective(*w).magSize;
         if (w->magAmmo > newMag) w->magAmmo = newMag;
-        LOGC_I("weapons", "attached " + a[0] + " to " + w->defName);
+        LOGI_C("weapons", "attached " + a[0] + " to " + w->defName);
         return "attached " + a[0] + " to uid=" + std::to_string(w->uid);
     });
     C("detach", "detach <attachment|all> — снять модуль", [&](auto& a) -> std::string {
@@ -237,7 +237,7 @@ void Game::registerCommands() {
     C("hurt", "hurt [amount] — нанести себе урон", [&](auto& a) {
         float amt = argF(a, 0, 25.0f);
         player_.takeDamage(amt, now_, &particles_);
-        LOGC_I("game", "player hurt " + fmtF(amt, 0));
+        LOGI_C("game", "player hurt " + fmtF(amt, 0));
         return "hurt " + fmtF(amt, 0) + " health=" + fmtF(player_.health, 0);
     });
     C("heal", "heal — восстановить здоровье", [&](auto&) {
@@ -449,7 +449,7 @@ void Game::registerCommands() {
         if (!g_renderer) return "no renderer";
         std::string p = a.empty() ? (dataDir_ + "/screenshot.png") : a[0];
         bool ok = g_renderer->screenshot(p);
-        if (ok) LOGC_I("render", "screenshot saved to " + p);
+        if (ok) LOGI_C("render", "screenshot saved to " + p);
         return ok ? "saved " + p : std::string("failed");
     });
     C("r_fov", "r_fov <degrees> — угол обзора", [&](auto& a) {
@@ -879,7 +879,7 @@ void Game::registerCommands() {
     // Side effects of cvars (after they are registered so the callback can read values)
     // =====================================================================================
     console_.onCvarChange = [this](const std::string& name, const std::string& value) {
-        LOGC_D("console", "cvar " + name + " = " + value);
+        LOGD_C("console", "cvar " + name + " = " + value);
         if (name == "r_fov") console_.setCvar("cl_fov", value, false);
         if (name == "snd_mute" && value != "0") audio_.stopAll();
         if (name == "r_nightvision") player_.nightVision = value != "0";
@@ -940,7 +940,7 @@ void Game::registerCommands() {
         return out;
     });
 
-    LOGC_I("console", "registered " + std::to_string(console_.commandNames().size()) + " commands and " +
+    LOGI_C("console", "registered " + std::to_string(console_.commandNames().size()) + " commands and " +
                       std::to_string(console_.cvarNames().size()) + " cvars");
 }
 

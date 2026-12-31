@@ -749,8 +749,21 @@ void Console::tabComplete() {
 // Mouse
 // ---------------------------------------------------------------------------------------
 int Console::colAtX(int outIdx, float x, float size, float x0) const {
-    if (outIdx < 0 || outIdx >= int(output.size()) || !text_) return 0;
+    if (outIdx < 0 || outIdx >= int(output.size())) return 0;
     const std::string t = output[size_t(outIdx)].display();
+    if (!text_) {
+        // Headless (dedicated server / unit harness): approximate a monospace advance.
+        float adv = size * 0.55f;
+        int col = 0;
+        float px = 0.0f;
+        while (col < int(t.size())) {
+            int nxt = utf8Step(t, col, 1);
+            px += adv;
+            if (x0 + px > x) break;
+            col = nxt;
+        }
+        return col;
+    }
     float rel = x - x0;
     int col = 0;
     float prevW = 0.0f;
@@ -765,8 +778,19 @@ int Console::colAtX(int outIdx, float x, float size, float x0) const {
 }
 
 int Console::inputColAtX(float x) const {
-    if (!text_) return cursor;
     float rel = x - inputOriginX_;
+    if (!text_) {
+        int col = 0;
+        float adv = lay.inputSize * 0.55f;
+        float px = 0.0f;
+        while (col < int(input.size())) {
+            int nxt = utf8Step(input, col, 1);
+            px += adv;
+            if (px > rel) break;
+            col = nxt;
+        }
+        return col;
+    }
     if (rel <= 0) return 0;
     int col = 0;
     float prevW = 0.0f;

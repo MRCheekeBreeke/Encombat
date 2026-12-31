@@ -258,7 +258,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
         else g_physics->clearBounds();
     }
-    LOGC_I("world", "loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
+    LOGI_C("world", "loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
          (std::to_string(level_.terrain.nx) + "x" + std::to_string(level_.terrain.nz)) : std::string("no")) +
          " boxes=" + std::to_string(level_.boxes.size()) +
          " props=" + std::to_string(level_.props.size()) +

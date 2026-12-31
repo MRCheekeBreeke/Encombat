@@ -48,7 +48,7 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     Log::setSink([this](Log::Level l, const std::string& line) { updateConsoleFromLog(l, line); });
     if (dedicated) {
         LOGS_I("core", "Encombat starting (dedicated=yes, headless)");
-        LOGC_D("input", "dedicated server has no local input device");
+        LOGD_C("input", "dedicated server has no local input device");
     } else {
         LOGC_I("core", std::string("Encombat starting (dedicated=no, renderer=") + (softwareRenderer ? "software" : "opengl") + ")");
         LOGC_I("input", "sensitivity = " + std::to_string(settings_.sensitivity));
@@ -57,7 +57,7 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
 
     script_.init(dataDir_);
     weaponLib_.init(script_.weaponDefs, script_.attachDefs);
-    LOGC_I("weapons", "arsenal: " + std::to_string(weaponLib_.weaponCount()) + " weapons, " +
+    LOGI_C("weapons", "arsenal: " + std::to_string(weaponLib_.weaponCount()) + " weapons, " +
                       std::to_string(weaponLib_.attachmentCount()) + " attachments");
 
     registerCommands();
@@ -217,7 +217,7 @@ bool Game::startMap(const std::string& name) {
     nightVisionReady_ = world_.level().nvAvailable;
     hud_.setMessage("MAP: " + world_.level().name, now_);
     script_.callHook("on_map_load", {name});
-    LOGC_I("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
+    LOGI_C("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
            std::to_string(player_.pos.z));
     return true;
 }
