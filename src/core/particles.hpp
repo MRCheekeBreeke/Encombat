@@ -13,6 +13,15 @@ struct Particle {
     float size = 0.5f, grow = 0.5f;
     Color color{1,1,1,1};
     float gravity = 0, drag = 0.5f;
+    // Per-particle animation state: billboards are rolled and pick one cell of a 2x2
+    // variant atlas, so a cloud of smoke never looks like the same sprite stamped twice.
+    float roll = 0, rollVel = 0;
+    int atlas = -1;              // 0..3 variant cell, -1 = plain (non-atlas) sprite
+    float spin = 0;              // extra billboard spin driven by the velocity
+    float fadeIn = 0.12f;        // fraction of life spent fading in (no popping sprites)
+    float alphaPeak = 1.0f;      // peak opacity multiplier
+    bool hot = false;            // additive blend (fire / sparks / flash)
+    float streak = 0.0f;         // sparks: stretch the billboard along its velocity
 };
 
 struct ScreenEffect {
@@ -51,6 +60,8 @@ public:
     size_t decalCount() const { return decals_.size(); }
     void spawnExplosion(const Vec3& pos, float radius);
     void spawnMuzzleFlash(const Vec3& pos, const Vec3& dir);
+    // Muzzle smoke that actually drifts out of the barrel after a shot.
+    void spawnMuzzleSmoke(const Vec3& pos, const Vec3& dir, float scale = 1.0f);
     // Cheap per-frame emitters used by flying grenades/rockets.
     void spawnTrail(const Vec3& pos, const Vec3& vel, float scale = 0.4f);
     void spawnDust(const Vec3& pos, const Vec3& vel, float scale = 0.6f);
@@ -63,6 +74,7 @@ public:
     void clear() { particles_.clear(); screen_.clear(); decals_.clear(); }
     void clearEffects() { particles_.clear(); screen_.clear(); }
     size_t count() const { return particles_.size(); }
+    size_t liveCount() const { return particles_.size(); }
 private:
     std::vector<Particle> particles_;
     std::vector<ScreenEffect> screen_;

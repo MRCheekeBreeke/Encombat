@@ -6,12 +6,23 @@ namespace enc {
 
 struct AABB { Vec3 min, max; };
 
+// Static scene geometry used for collision, ray casts and spatial queries.
+// Level boxes, terrain and prop fields are packed into one flat array and indexed by a
+// BVH so traces and capsule sweeps no longer walk thousands of AABBs per query.
+struct StaticBox { AABB box; int material = 0; bool boundary = false; int tag = 0; };
+
+// Two kinds of physical entities exist in Encombat:
+//   * Dynamic: simulated rigid bodies (crates, barrels, thrown weapons, debris) — full
+//     6-DOF integration with impulses, friction, restitution and sleeping.
+//   * Static: never move, provide collision to everything else (level geometry, terrain,
+//     solid props). They can be queried but do not participate in the solver.
+enum class BodyKind { Dynamic, Static };
 enum class BodyShape { Box, Sphere, Cylinder };
 
-// Custom 6-DOF rigid body: position, orientation quaternion, linear & angular velocity,
-// world-space inverse inertia tensor, impulse solver with Coulomb friction.
+// Custom 6-DOF rigid body...
 struct RigidBody {
     int id = 0;
+    BodyKind kind = BodyKind::Dynamic;
     BodyShape shape = BodyShape::Box;
     Vec3 halfExtents{0.5f};
     float radius = 0.5f;
@@ -21,8 +32,8 @@ struct RigidBody {
     Vec3 linVel{0}, angVel{0};
     Mat3 invInertiaLocal = Mat3(1.0f);
     Mat3 invInertia = Mat3(1.0f);
-    float restitution = 0.25f, friction = 0.55f;
-    float linearDamping = 0.02f, angularDamping = 0.05f;
+    float restitution = 0.20f, friction = 0.70f;
+    float linearDamping = 0.06f, angularDamping = 0.14f;
     bool sleeping = false;
     float sleepTimer = 0;
     std::string model;
@@ -30,13 +41,16 @@ struct RigidBody {
     Vec3 color{0.5f};
     bool dynamic = true;
     // Physics bookkeeping
-    Vec3 homePos{0};             // spawn position: restored if the body escapes the level
-    Vec3 sleepPos{0};            // position when it went to sleep (external teleport wakes it)
-    Vec3 prevPos{0};             // position at the start of the current substep (entry-side tests)
+    Vec3 homePos{0};
+    Vec3 sleepPos{0};
+    Vec3 prevPos{0};
     Vec3 prevWorldHalfExtents{0.5f};
-    bool collidesStatics = true; // false for decorative levitating objects
-    int contacts = 0;            // contacts resolved this step (for sleeping)
-    bool grounded = false;       // had an upward-facing contact this step
+    bool collidesStatics = true;
+    int contacts = 0;
+    bool grounded = false;
+    // Owner tag used by gameplay (weapon pickups spawn bodies here; 0 = generic prop)
+    int ownerKind = 0;
+    uint32_t ownerId = 0;
 
     void setMass(float m);
     void updateInertia();
@@ -45,31 +59,27 @@ struct RigidBody {
         return glm::translate(glm::identity<Mat4>(), pos) * glm::mat4_cast(orient);
     }
     float supportRadius() const {
-        return shape == BodyShape::Box ? glm::length(halfExtents) : radius;
+        return shape == BodyShape::Box ? glm::length(halfExtents) : std::max(radius, halfExtents.y);
     }
-    // World-space half extents of the oriented bounding box along the world axes.
     Vec3 worldHalfExtents() const {
         Mat3 R = rotationMatrix();
-        Vec3 he = shape == BodyShape::Box ? halfExtents : Vec3(radius);
+        Vec3 he = shape == BodyShape::Box ? halfExtents : Vec3(radius, halfExtents.y > 0 ? halfExtents.y : radius, radius);
         return Vec3(
             std::abs(R[0].x) * he.x + std::abs(R[1].x) * he.y + std::abs(R[2].x) * he.z,
             std::abs(R[0].y) * he.x + std::abs(R[1].y) * he.y + std::abs(R[2].y) * he.z,
             std::abs(R[0].z) * he.x + std::abs(R[1].z) * he.y + std::abs(R[2].z) * he.z);
     }
-    // Lowest point of the body along -Y (used for sleeping support checks).
     float bottom() const { return pos.y - worldHalfExtents().y; }
 };
 
-// Vertical capsule (hemispherical caps approximated by a line segment with radius) versus
-// static AABB resolution. `foot` is the FEET position; the capsule occupies [y, y+height].
-// Returns true and fills `push` with the smallest translation that separates them.
+// Vertical capsule versus static AABB resolution (used by the player controller).
+// `foot` is the FEET position; the capsule occupies [y, y+height].
 inline bool capsuleVsAABB(const Vec3& foot, float radius, float height, const AABB& box, Vec3& push) {
     push = Vec3(0);
     const float r = radius;
     float segMinY = foot.y + r;
     float segMaxY = foot.y + height - r;
     if (segMaxY < segMinY) { float mid = foot.y + height * 0.5f; segMinY = segMaxY = mid; }
-    // Signed distance from the vertical segment axis to the box along each axis.
     float dx = 0.0f;
     if (foot.x < box.min.x) dx = box.min.x - foot.x;
     else if (foot.x > box.max.x) dx = foot.x - box.max.x;
@@ -82,7 +92,6 @@ inline bool capsuleVsAABB(const Vec3& foot, float radius, float height, const AA
     if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
         float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (dist >= r) return false;
-        // Direction from the closest box point towards the segment.
         Vec3 dir(0);
         if (!yOverlap) dir.y = (segMinY > box.max.y) ? 1.0f : -1.0f;
         if (foot.x < box.min.x) dir.x = -1.0f; else if (foot.x > box.max.x) dir.x = 1.0f;
@@ -92,15 +101,13 @@ inline bool capsuleVsAABB(const Vec3& foot, float radius, float height, const AA
         push = dir * ((r - dist) / l);
         return true;
     }
-    // The segment axis is inside the box: leave through the nearest face. The capsule is
-    // rounded in X/Z, so the horizontal faces include the radius too.
     float pen[6] = {
-        foot.x + r - box.min.x,          // -X
-        box.max.x - (foot.x - r),        // +X
-        foot.z + r - box.min.z,          // -Z
-        box.max.z - (foot.z - r),        // +Z
-        foot.y + height - box.min.y,     // down (lowest point clears the box floor)
-        box.max.y - foot.y,              // up   (highest point clears the box ceiling)
+        foot.x + r - box.min.x,
+        box.max.x - (foot.x - r),
+        foot.z + r - box.min.z,
+        box.max.z - (foot.z - r),
+        foot.y + height - box.min.y,
+        box.max.y - foot.y,
     };
     static const Vec3 dirs[6] = {
         Vec3(-1,0,0), Vec3(1,0,0), Vec3(0,0,-1), Vec3(0,0,1), Vec3(0,-1,0), Vec3(0,1,0)
@@ -116,39 +123,53 @@ class PhysicsWorld {
 public:
     void setGravity(const Vec3& g) { gravity_ = g; }
     const Vec3& gravity() const { return gravity_; }
-    void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "");
+    void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "", int material = 0);
     RigidBody& addBody(const RigidBody& b);
+    void removeBodyById(uint32_t ownerId, int ownerKind);
     void clear();
     void step(float dt);
     void applyImpulseAt(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint) { applyImpulse(b, impulse, worldPoint); }
-    // sphere/ray cast against static geometry and dynamic bodies
     bool raycastStatic(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal) const;
     const std::vector<RigidBody>& bodies() const { return bodies_; }
     std::vector<RigidBody>& bodiesMut() { return bodies_; }
-    const std::vector<AABB>& statics() const { return statics_; }
+    const std::vector<AABB>& statics() const { return staticBoxes_; }
+    const std::vector<StaticBox>& staticGeometry() const { return staticGeometry_; }
     size_t bodyCount() const { return bodies_.size(); }
-    size_t staticCount() const { return statics_.size(); }
-    // World limits: bodies are clamped horizontally and restored to their spawn point when
-    // they fall out of the level, so props can never "fly off the map" forever.
+    size_t staticCount() const { return staticBoxes_.size(); }
     void setBounds(const Vec3& min, const Vec3& max) { boundsMin_ = min; boundsMax_ = max; hasBounds_ = true; }
     void clearBounds() { hasBounds_ = false; }
-    // Terrain heightfield support: returns the ground height at (x,z), or <= -1e8 where there
-    // is no terrain. Rigid bodies resolve against it (props settle on hills, not through them).
     void setTerrain(std::function<float(float, float)> fn) { terrain_ = std::move(fn); }
     int respawns() const { return respawnCount_; }
     bool raycastBodies(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal, RigidBody** body) const;
+    // Broadphase: returns indices of static boxes whose AABB overlaps `q`.
+    void queryStatics(const AABB& q, std::vector<int>& out) const;
+    RigidBody* bodyById(uint32_t ownerId, int ownerKind);
+    // Spatial hash build (called once per map load / after prop spawns).
+    void rebuildBroadphase();
 private:
     Vec3 gravity_{0, -9.81f, 0};
-    std::vector<AABB> statics_;
+    std::vector<AABB> staticBoxes_;
+    std::vector<StaticBox> staticGeometry_;
     std::vector<std::string> staticTags_;
     std::vector<RigidBody> bodies_;
     Vec3 boundsMin_{-1e9f}, boundsMax_{1e9f};
     bool hasBounds_ = false;
     int respawnCount_ = 0;
     std::function<float(float, float)> terrain_;
+    // Uniform grid broadphase over static geometry: cell -> list of static indices.
+    float gridCell_ = 8.0f;
+    Vec3 gridOrigin_{0};
+    int gx_ = 0, gy_ = 0, gz_ = 0;
+    bool gridBuilt_ = false;
+    std::vector<std::vector<int>> grid_;
+    mutable std::vector<int> scratch_;
+    void buildGrid();
+    void gridInsert(int idx, const AABB& box);
+    void gridQuery(const AABB& q, std::vector<int>& out) const;
     void resolveTerrain(RigidBody& b);
     void applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint);
-    void resolveStatic(RigidBody& b, const AABB& box);
+    void resolveStatic(RigidBody& b, const StaticBox& box);
+    void resolveStaticBox(RigidBody& b, const AABB& box);
     void resolvePair(RigidBody& a, RigidBody& b);
     void clampToBounds(RigidBody& b);
 };

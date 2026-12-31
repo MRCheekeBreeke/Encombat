@@ -1,12 +1,13 @@
 #include "physics.hpp"
 #include "log.hpp"
+#include <algorithm>
 
 namespace enc {
 
 void RigidBody::setMass(float m) {
     mass = m;
     invMass = m > 0.0001f ? 1.0f / m : 0.0f;
-    dynamic = invMass > 0;
+    dynamic = invMass > 0 && kind == BodyKind::Dynamic;
     updateInertia();
 }
 
@@ -14,9 +15,14 @@ void RigidBody::updateInertia() {
     if (!dynamic) { invInertiaLocal = Mat3(0.0f); invInertia = Mat3(0.0f); return; }
     float x = halfExtents.x * 2, y = halfExtents.y * 2, z = halfExtents.z * 2;
     Vec3 I;
-    if (shape == BodyShape::Sphere || shape == BodyShape::Cylinder) {
-        float r = shape == BodyShape::Sphere ? radius : std::max(radius, halfExtents.y);
+    if (shape == BodyShape::Sphere) {
+        float r = radius;
         I = Vec3(0.4f * mass * r * r);
+    } else if (shape == BodyShape::Cylinder) {
+        float r = std::max(radius, 0.01f);
+        float h = std::max(halfExtents.y * 2.0f, 0.01f);
+        float ixz = mass * (3.0f * r * r + h * h) / 12.0f;
+        I = Vec3(ixz, 0.5f * mass * r * r, ixz);
     } else {
         I = Vec3(mass / 12.0f * (y*y + z*z), mass / 12.0f * (x*x + z*z), mass / 12.0f * (x*x + y*y));
     }
@@ -28,9 +34,18 @@ void RigidBody::updateInertia() {
     invInertia = R * invInertiaLocal * glm::transpose(R);
 }
 
-void PhysicsWorld::addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag) {
-    statics_.push_back({center - size * 0.5f, center + size * 0.5f});
+void PhysicsWorld::addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag, int material) {
+    AABB b{center - size * 0.5f, center + size * 0.5f};
+    StaticBox sb;
+    sb.box = b;
+    sb.material = material;
+    sb.boundary = (tag == "boundary");
+    sb.tag = sb.boundary ? 1 : 0;
+    int idx = int(staticGeometry_.size());
+    staticGeometry_.push_back(sb);
+    staticBoxes_.push_back(b);
     staticTags_.push_back(tag);
+    if (gridBuilt_) gridInsert(idx, b);
 }
 
 RigidBody& PhysicsWorld::addBody(const RigidBody& b) {
@@ -39,18 +54,114 @@ RigidBody& PhysicsWorld::addBody(const RigidBody& b) {
     r.id = int(bodies_.size());
     r.homePos = b.pos;
     r.sleepPos = b.pos;
-    r.updateInertia();
+    if (r.kind == BodyKind::Static) { r.dynamic = false; r.invMass = 0; r.invInertiaLocal = Mat3(0.0f); r.invInertia = r.invInertiaLocal; }
+    else r.updateInertia();
+    if (r.shape == BodyShape::Cylinder) r.radius = std::max(r.radius, std::max(r.halfExtents.x, r.halfExtents.z));
     return r;
 }
 
+void PhysicsWorld::removeBodyById(uint32_t ownerId, int ownerKind) {
+    bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(), [&](const RigidBody& b) {
+        return b.ownerKind == ownerKind && b.ownerId == ownerId;
+    }), bodies_.end());
+    for (size_t i = 0; i < bodies_.size(); ++i) bodies_[i].id = int(i + 1);
+}
+
+RigidBody* PhysicsWorld::bodyById(uint32_t ownerId, int ownerKind) {
+    for (auto& b : bodies_) if (b.ownerKind == ownerKind && b.ownerId == ownerId) return &b;
+    return nullptr;
+}
+
 void PhysicsWorld::clear() {
-    bodies_.clear(); statics_.clear(); staticTags_.clear();
+    bodies_.clear(); staticBoxes_.clear(); staticGeometry_.clear(); staticTags_.clear();
+    grid_.clear(); gridBuilt_ = false;
     respawnCount_ = 0;
     terrain_ = nullptr;
 }
 
+// ------------------------------------------------------------------ static broadphase
+// Uniform grid: maps a world AABB to a contiguous range of cells and stores overlapping
+// static box indices in each cell. Traces and body contacts only visit the cells a query
+// touches instead of scanning every level box / prop collider in the map.
+void PhysicsWorld::buildGrid() {
+    grid_.clear(); gridBuilt_ = false;
+    if (staticGeometry_.empty()) return;
+    Vec3 mn(1e9f), mx(-1e9f);
+    for (const auto& sb : staticGeometry_) {
+        mn = glm::min(mn, sb.box.min);
+        mx = glm::max(mx, sb.box.max);
+    }
+    // Pad by one cell so objects always have a containing cell; cap the total cell count
+    // (big maps would otherwise allocate a huge grid for sparse far-away scenery).
+    gridOrigin_ = mn - Vec3(gridCell_);
+    float sx = mx.x - gridOrigin_.x, sy = mx.y - gridOrigin_.y, sz = mx.z - gridOrigin_.z;
+    gx_ = std::max(1, int(std::ceil(sx / gridCell_)));
+    gy_ = std::max(1, int(std::ceil(sy / gridCell_)));
+    gz_ = std::max(1, int(std::ceil(sz / gridCell_)));
+    while (size_t(gx_) * gy_ * gz_ > 262144u) {
+        gridCell_ *= 1.5f;
+        gx_ = std::max(1, int(std::ceil(sx / gridCell_)));
+        gy_ = std::max(1, int(std::ceil(sy / gridCell_)));
+        gz_ = std::max(1, int(std::ceil(sz / gridCell_)));
+    }
+    grid_.assign(size_t(gx_) * gy_ * gz_, {});
+    gridBuilt_ = true;
+    for (int i = 0; i < int(staticGeometry_.size()); ++i) gridInsert(i, staticGeometry_[size_t(i)].box);
+    LOGI_C("physics", "broadphase grid " + std::to_string(gx_) + "x" + std::to_string(gy_) + "x" +
+                      std::to_string(gz_) + " cell=" + std::to_string(gridCell_) + " statics=" + std::to_string(staticGeometry_.size()));
+}
+
+void PhysicsWorld::rebuildBroadphase() { buildGrid(); }
+
+void PhysicsWorld::gridInsert(int idx, const AABB& box) {
+    if (!gridBuilt_ || grid_.empty()) return;
+    int x0 = std::max(0, int((box.min.x - gridOrigin_.x) / gridCell_));
+    int y0 = std::max(0, int((box.min.y - gridOrigin_.y) / gridCell_));
+    int z0 = std::max(0, int((box.min.z - gridOrigin_.z) / gridCell_));
+    int x1 = std::min(gx_ - 1, int((box.max.x - gridOrigin_.x) / gridCell_));
+    int y1 = std::min(gy_ - 1, int((box.max.y - gridOrigin_.y) / gridCell_));
+    int z1 = std::min(gz_ - 1, int((box.max.z - gridOrigin_.z) / gridCell_));
+    for (int z = z0; z <= z1; ++z)
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+                grid_[size_t((z * gy_ + y) * gx_ + x)].push_back(idx);
+}
+
+void PhysicsWorld::gridQuery(const AABB& q, std::vector<int>& out) const {
+    if (!gridBuilt_ || grid_.empty()) return;
+    int x0 = std::max(0, int((q.min.x - gridOrigin_.x) / gridCell_));
+    int y0 = std::max(0, int((q.min.y - gridOrigin_.y) / gridCell_));
+    int z0 = std::max(0, int((q.min.z - gridOrigin_.z) / gridCell_));
+    int x1 = std::min(gx_ - 1, int((q.max.x - gridOrigin_.x) / gridCell_));
+    int y1 = std::min(gy_ - 1, int((q.max.y - gridOrigin_.y) / gridCell_));
+    int z1 = std::min(gz_ - 1, int((q.max.z - gridOrigin_.z) / gridCell_));
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    for (int z = z0; z <= z1; ++z)
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+                for (int idx : grid_[size_t((z * gy_ + y) * gx_ + x)])
+                    out.push_back(idx);
+}
+
+void PhysicsWorld::queryStatics(const AABB& q, std::vector<int>& out) const {
+    out.clear();
+    if (gridBuilt_ && !grid_.empty()) {
+        gridQuery(q, out);
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    } else {
+        for (int i = 0; i < int(staticGeometry_.size()); ++i) {
+            const AABB& b = staticGeometry_[size_t(i)].box;
+            if (b.max.x < q.min.x || b.min.x > q.max.x) continue;
+            if (b.max.y < q.min.y || b.min.y > q.max.y) continue;
+            if (b.max.z < q.min.z || b.min.z > q.max.z) continue;
+            out.push_back(i);
+        }
+    }
+}
+
 // Box/sphere body vs the terrain heightfield: push the body up onto the ground under its
-// four footprint corners (a tilted support keeps boxes from balancing on a single pixel).
+// footprint corners (sampling all four corners keeps tilted boxes from balancing on a pixel).
 void PhysicsWorld::resolveTerrain(RigidBody& b) {
     if (!terrain_ || !b.collidesStatics) return;
     Vec3 he = b.worldHalfExtents();
@@ -63,6 +174,10 @@ void PhysicsWorld::resolveTerrain(RigidBody& b) {
     if (bottom >= ground) return;
     b.pos.y += (ground - bottom);
     if (b.linVel.y < 0) b.linVel.y = 0;
+    // Terrain friction: bleed horizontal slide so objects settle instead of gliding forever.
+    float fr = std::max(0.0f, 1.0f - b.friction * 0.55f);
+    b.linVel.x *= fr; b.linVel.z *= fr;
+    b.angVel *= 0.90f;
     b.grounded = true;
     b.contacts++;
 }
@@ -83,8 +198,6 @@ void PhysicsWorld::clampToBounds(RigidBody& b) {
     if (b.pos.x < boundsMin_.x || b.pos.x > boundsMax_.x) escaped = true;
     if (b.pos.z < boundsMin_.z || b.pos.z > boundsMax_.z) escaped = true;
     if (!escaped) return;
-    // Something knocked the body out of the level (deep penetration, huge impulse):
-    // put it back where it spawned instead of letting it fall forever.
     b.pos = b.homePos;
     b.orient = Quat(1, 0, 0, 0);
     b.linVel = Vec3(0); b.angVel = Vec3(0);
@@ -94,19 +207,20 @@ void PhysicsWorld::clampToBounds(RigidBody& b) {
     LOGW_C("physics", "body " + std::to_string(b.id) + " left the level, restored to spawn");
 }
 
-void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {
+void PhysicsWorld::resolveStaticBox(RigidBody& b, const AABB& box) {
     if (!b.collidesStatics) return;
-    // Oriented box vs static AABB. The resolution axis is chosen from the *entry side*:
-    // whichever world axis separated the body from the box at the start of the substep.
-    // Without that, a body whose centre sank past the middle of a thick ground slab would
-    // be pushed out of the bottom face and fall through the map.
-    Vec3 he = b.worldHalfExtents();
+    // Bodies whose shape is a sphere or cylinder use a tighter bound: a sphere touches along
+    // the shortest axis (the previously used box bound made spheres visibly hover), while a
+    // cylinder behaves as a box in XZ and a sphere-ish cap in Y.
+    Vec3 he;
+    if (b.shape == BodyShape::Sphere) he = Vec3(b.radius);
+    else if (b.shape == BodyShape::Cylinder) he = Vec3(b.radius, b.halfExtents.y, b.radius);
+    else he = b.worldHalfExtents();
     Vec3 pmin = b.pos - he, pmax = b.pos + he;
     if (pmin.x >= box.max.x || pmax.x <= box.min.x ||
         pmin.y >= box.max.y || pmax.y <= box.min.y ||
         pmin.z >= box.max.z || pmax.z <= box.min.z) return;
 
-    // Penetration depth along each world axis (push distance to fully separate).
     float depth[6] = {
         pmax.x - box.min.x,   // push -X
         box.max.x - pmin.x,   // push +X
@@ -119,25 +233,24 @@ void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {
         Vec3(-1,0,0), Vec3(1,0,0), Vec3(0,-1,0), Vec3(0,1,0), Vec3(0,0,-1), Vec3(0,0,1)
     };
 
-    // Entry side from the previous substep position (smallest separation gap wins).
+    // Entry side from the previous substep position: the axis that was separated then and is
+    // overlapping now is the true contact normal (a body that sank half-way into a slab gets
+    // pushed back out of the face it came from, not through the floor).
     int axis = -1;
     float bestGap = 1e9f;
-    Vec3 phe = b.prevWorldHalfExtents;
+    Vec3 phe = b.shape == BodyShape::Sphere ? Vec3(b.radius) :
+               (b.shape == BodyShape::Cylinder ? Vec3(b.radius, b.halfExtents.y, b.radius) : b.prevWorldHalfExtents);
     Vec3 pprevMin = b.prevPos - phe, pprevMax = b.prevPos + phe;
     auto enter = [&](int idx, float gap) {
-        // Only "was outside on this side, now overlapping" counts, and gaps below a
-        // small tolerance mean the body was already resting/penetrating there (in
-        // which case another axis is the true entry side).
         if (gap > 0.001f && gap < bestGap) { bestGap = gap; axis = idx; }
     };
-    enter(1, pprevMin.x - box.max.x);     // came from +X side => push +X (axis 1)
-    enter(0, box.min.x - pprevMax.x);     // came from -X side => push -X (axis 0)
-    enter(3, pprevMin.y - box.max.y);     // came from above     => push +Y (axis 3)
-    enter(2, box.min.y - pprevMax.y);     // came from below     => push -Y (axis 2)
-    enter(5, pprevMin.z - box.max.z);     // came from +Z side => push +Z (axis 5)
-    enter(4, box.min.z - pprevMax.z);     // came from -Z side => push -Z (axis 4)
+    enter(1, pprevMin.x - box.max.x);
+    enter(0, box.min.x - pprevMax.x);
+    enter(3, pprevMin.y - box.max.y);
+    enter(2, box.min.y - pprevMax.y);
+    enter(5, pprevMin.z - box.max.z);
+    enter(4, box.min.z - pprevMax.z);
     if (axis < 0) {
-        // Already overlapping last substep: push out along the shallowest world axis.
         axis = 0;
         for (int i = 1; i < 6; ++i) if (depth[i] < depth[axis]) axis = i;
     }
@@ -148,32 +261,35 @@ void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {
     if (n.y > 0.5f) b.grounded = true;
     b.contacts++;
 
-    // Contact manifold: average of the body's corners that lie on the contact face (the
-    // corners with the smallest projection along the contact normal). A box landing flat
-    // touches on four corners whose centroid is under its centre of mass -> no spurious
-    // torque; a box tipping over an edge touches on two -> it tips around the edge.
-    Mat3 R = b.rotationMatrix();
-    Vec3 axes[3] = {R[0], R[1], R[2]};
-    float minProj = 1e9f;
-    Vec3 corners[8];
-    float proj[8];
-    int ci = 0;
-    for (int sx = -1; sx <= 1; sx += 2)
-        for (int sy = -1; sy <= 1; sy += 2)
-            for (int sz = -1; sz <= 1; sz += 2) {
-                Vec3 local(b.halfExtents.x * sx, b.halfExtents.y * sy, b.halfExtents.z * sz);
-                Vec3 w = b.pos + axes[0] * local.x + axes[1] * local.y + axes[2] * local.z;
-                corners[ci] = w;
-                proj[ci] = glm::dot(w, n);
-                if (proj[ci] < minProj) minProj = proj[ci];
-                ci++;
-            }
-    Vec3 contact(0);
-    int cn = 0;
-    for (int i = 0; i < 8; ++i)
-        if (proj[i] <= minProj + 0.01f) { contact += corners[i]; cn++; }
-    if (cn > 0) contact /= float(cn);
-    else contact = b.pos - n * glm::dot(he, glm::abs(n));
+    // Contact point: for boxes use the centroid of the supporting corners; for spheres and
+    // cylinders the closest surface point along the contact normal.
+    Vec3 contact;
+    if (b.shape == BodyShape::Box) {
+        Mat3 R = b.rotationMatrix();
+        Vec3 axes[3] = {R[0], R[1], R[2]};
+        float minProj = 1e9f;
+        Vec3 corners[8];
+        float proj[8];
+        int ci = 0;
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int sy = -1; sy <= 1; sy += 2)
+                for (int sz = -1; sz <= 1; sz += 2) {
+                    Vec3 local(b.halfExtents.x * sx, b.halfExtents.y * sy, b.halfExtents.z * sz);
+                    Vec3 w = b.pos + axes[0] * local.x + axes[1] * local.y + axes[2] * local.z;
+                    corners[ci] = w;
+                    proj[ci] = glm::dot(w, n);
+                    if (proj[ci] < minProj) minProj = proj[ci];
+                    ci++;
+                }
+        contact = Vec3(0);
+        int cn = 0;
+        for (int i = 0; i < 8; ++i)
+            if (proj[i] <= minProj + 0.01f) { contact += corners[i]; cn++; }
+        if (cn > 0) contact /= float(cn);
+        else contact = b.pos - n * glm::dot(he, glm::abs(n));
+    } else {
+        contact = b.pos - n * (b.shape == BodyShape::Sphere ? b.radius : glm::dot(he, glm::abs(n)));
+    }
 
     Vec3 r = contact - b.pos;
     Vec3 velAtContact = b.linVel + glm::cross(b.angVel, r);
@@ -183,12 +299,10 @@ void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {
     float rn = glm::dot(glm::cross(b.invInertia * glm::cross(r, n), r), n);
     float denom = b.invMass + rn;
     if (denom <= 1e-8f) return;
-    // Restitution only for genuine impacts; resting boxes get zero bounce.
-    float e = (vn < -1.5f) ? b.restitution : 0.0f;
+    float e = (vn < -1.6f) ? b.restitution : 0.0f;
     float j = -(1.0f + e) * vn / denom;
     applyImpulse(b, n * j, contact);
 
-    // Coulomb friction clamped to the normal impulse.
     Vec3 vt = velAtContact - n * vn;
     float vtLen = glm::length(vt);
     if (vtLen > 1e-4f) {
@@ -198,25 +312,26 @@ void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {
         float mu = b.friction;
         jt = clampf(jt, -j * mu, j * mu);
         applyImpulse(b, t * jt, contact);
-        // Rolling resistance: bleed a little angular momentum while in contact so crates
-        // and barrels settle instead of spinning on the spot forever.
-        b.angVel *= 0.94f;
+        b.angVel *= 0.90f;
     }
-    // Extra damping for tiny residual motion in contact.
-    if (glm::length(b.linVel) < 0.12f) b.linVel *= 0.92f;
-    if (glm::length(b.angVel) < 0.6f) b.angVel *= 0.85f;
+    // Rolling resistance / settle damping for tiny residual motion in contact.
+    if (glm::length(b.linVel) < 0.14f) b.linVel *= 0.90f;
+    if (glm::length(b.angVel) < 0.7f) b.angVel *= 0.82f;
+    // Spheres and cylinders keep rolling: cap the spin, but never freeze it in mid-air.
+    if (b.shape != BodyShape::Box && b.grounded) b.angVel *= 0.94f;
+}
+
+void PhysicsWorld::resolveStatic(RigidBody& b, const StaticBox& sb) {
+    resolveStaticBox(b, sb.box);
 }
 
 void PhysicsWorld::resolvePair(RigidBody& a, RigidBody& b) {
     if (!a.dynamic && !b.dynamic) return;
-    // Oriented box vs oriented box through a conservative sphere bound is too coarse for
-    // crates (they visibly interpenetrate), so use the minimum-translation-vector between
-    // the two boxes along the world axes of their shared bounding volumes.
+    // Broadphase: quick AABB rejection.
     Vec3 ha = a.worldHalfExtents(), hb = b.worldHalfExtents();
     Vec3 delta = b.pos - a.pos;
     Vec3 overlap = ha + hb - glm::abs(delta);
     if (overlap.x <= 0 || overlap.y <= 0 || overlap.z <= 0) return;
-    // Smallest overlap axis
     int axis = 0;
     if (overlap.y < overlap[axis]) axis = 1;
     if (overlap.z < overlap[axis]) axis = 2;
@@ -229,6 +344,7 @@ void PhysicsWorld::resolvePair(RigidBody& a, RigidBody& b) {
     b.pos += n * (depth * b.invMass / totalInv);
     if (n.y > 0.5f) a.grounded = true;
     if (n.y < -0.5f) b.grounded = true;
+    a.contacts++; b.contacts++;
     Vec3 contact = (a.pos + b.pos) * 0.5f;
     Vec3 ra = contact - a.pos, rb = contact - b.pos;
     Vec3 rv = b.linVel + glm::cross(b.angVel, rb) - a.linVel - glm::cross(a.angVel, ra);
@@ -242,7 +358,6 @@ void PhysicsWorld::resolvePair(RigidBody& a, RigidBody& b) {
     float j = -(1.0f + e) * vn / denom;
     applyImpulse(a, -n * j, contact);
     applyImpulse(b,  n * j, contact);
-    // tangential friction between bodies
     Vec3 vt = rv - n * vn;
     float vtLen = glm::length(vt);
     if (vtLen > 1e-4f) {
@@ -251,7 +366,7 @@ void PhysicsWorld::resolvePair(RigidBody& a, RigidBody& b) {
         float rtB = glm::dot(glm::cross(b.invInertia * glm::cross(rb, t), rb), t);
         float dt = totalInv + rtA + rtB;
         if (dt > 1e-8f) {
-            float jt = clampf(-vtLen / dt, -j * 0.4f, j * 0.4f);
+            float jt = clampf(-vtLen / dt, -j * 0.45f, j * 0.45f);
             applyImpulse(a, -t * jt, contact);
             applyImpulse(b,  t * jt, contact);
         }
@@ -260,25 +375,31 @@ void PhysicsWorld::resolvePair(RigidBody& a, RigidBody& b) {
 
 void PhysicsWorld::step(float dt) {
     if (dt <= 0.0f) return;
-    // Fixed timestep with a bounded substep count: frame hitches (or a paused game with a
-    // huge dt) can no longer launch bodies across the map.
+    if (!gridBuilt_) buildGrid();
     dt = std::min(dt, 0.05f);
     int substeps = std::max(3, std::min(8, int(std::ceil(dt / 0.007f))));
     float h = dt / float(substeps);
     for (int s = 0; s < substeps; ++s) {
         for (auto& b : bodies_) {
+            if (b.kind == BodyKind::Static) continue;
             if (!b.dynamic) continue;
             if (b.sleeping) {
-                // Wake up when something moved the body since it went to sleep (a bullet
-                // impulse, a command, a teleport) or when the ground under it is gone.
                 if (glm::length(b.pos - b.sleepPos) > 0.02f) { b.sleeping = false; b.sleepTimer = 0; }
                 else if (b.collidesStatics) {
+                    // Still supported? Query only the statics under the body's footprint.
                     bool supported = false;
                     float bottom = b.bottom();
-                    for (const auto& box : statics_) {
+                    AABB q{b.pos - Vec3(2.0f, 0.5f, 2.0f), b.pos + Vec3(2.0f, 2.5f, 2.0f)};
+                    gridQuery(q, scratch_);
+                    for (int idx : scratch_) {
+                        const AABB& box = staticGeometry_[size_t(idx)].box;
                         if (b.pos.x + b.halfExtents.x >= box.min.x && b.pos.x - b.halfExtents.x <= box.max.x &&
                             b.pos.z + b.halfExtents.z >= box.min.z && b.pos.z - b.halfExtents.z <= box.max.z &&
                             std::abs(bottom - box.max.y) < 0.25f) { supported = true; break; }
+                    }
+                    if (!supported && terrain_) {
+                        float g = terrain_(b.pos.x, b.pos.z);
+                        if (g > -1e8f && std::abs(bottom - g) < 0.25f) supported = true;
                     }
                     if (!supported) { b.sleeping = false; b.sleepTimer = 0; }
                 }
@@ -287,7 +408,6 @@ void PhysicsWorld::step(float dt) {
             b.linVel += gravity_ * h;
             b.linVel *= std::max(0.0f, 1.0f - b.linearDamping * h);
             b.angVel *= std::max(0.0f, 1.0f - b.angularDamping * h);
-            // clamp ridiculous speeds (a bug or an enormous impulse must not tunnel through walls)
             float speed = glm::length(b.linVel);
             if (speed > 40.0f) b.linVel *= 40.0f / speed;
             float ang = glm::length(b.angVel);
@@ -295,7 +415,6 @@ void PhysicsWorld::step(float dt) {
             b.prevPos = b.pos;
             b.prevWorldHalfExtents = b.worldHalfExtents();
             b.pos += b.linVel * h;
-            // integrate quaternion: dq = 0.5 * omega_quat * q
             Quat wq(b.angVel.x, b.angVel.y, b.angVel.z, 0.0f);
             b.orient = glm::normalize(b.orient + 0.5f * h * (wq * b.orient));
             Mat3 R = b.rotationMatrix();
@@ -304,22 +423,29 @@ void PhysicsWorld::step(float dt) {
             b.contacts = 0;
             b.grounded = false;
             if (b.collidesStatics) {
-                for (const auto& box : statics_) resolveStatic(b, box);
+                // Broadphase: only the static cells the body's AABB touches.
+                Vec3 he = b.worldHalfExtents();
+                AABB q{b.pos - he - Vec3(0.05f), b.pos + he + Vec3(0.05f)};
+                gridQuery(q, scratch_);
+                for (int idx : scratch_) resolveStatic(b, staticGeometry_[size_t(idx)]);
+                for (int idx : scratch_) resolveStatic(b, staticGeometry_[size_t(idx)]);   // second pass for corners
                 resolveTerrain(b);
             }
             clampToBounds(b);
         }
+        // Body/body contacts (N is small: props and pickups only).
         for (size_t i = 0; i < bodies_.size(); ++i)
             for (size_t j = i + 1; j < bodies_.size(); ++j) {
+                if (bodies_[i].kind == BodyKind::Static && bodies_[j].kind == BodyKind::Static) continue;
                 if (!bodies_[i].dynamic && !bodies_[j].dynamic) continue;
                 resolvePair(bodies_[i], bodies_[j]);
             }
         for (auto& b : bodies_) {
-            if (!b.dynamic || b.sleeping) continue;
+            if (b.kind == BodyKind::Static || !b.dynamic || b.sleeping) continue;
             bool still = glm::length(b.linVel) < 0.08f && glm::length(b.angVel) < 0.35f;
             if (still && (b.contacts > 0 || b.grounded)) {
                 b.sleepTimer += h;
-                if (b.sleepTimer > 0.5f) {
+                if (b.sleepTimer > 0.45f) {
                     b.sleeping = true;
                     b.linVel = Vec3(0); b.angVel = Vec3(0);
                     b.sleepPos = b.pos;
@@ -332,9 +458,18 @@ void PhysicsWorld::step(float dt) {
 }
 
 bool PhysicsWorld::raycastStatic(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal) const {
+    if (!gridBuilt_) return false;
+    // March the ray through the grid cells (3D DDA) and test only the boxes in them.
+    Vec3 end = origin + dir * maxDist;
+    AABB seg{glm::min(origin, end), glm::max(origin, end)};
+    std::vector<int> cand;
+    gridQuery(seg, cand);
+    std::sort(cand.begin(), cand.end());
+    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
     bool found = false;
     float best = maxDist;
-    for (const auto& b : statics_) {
+    for (int idx : cand) {
+        const auto& b = staticGeometry_[size_t(idx)].box;
         float tmin = 0, tmax = best;
         Vec3 nrm(0,1,0);
         bool ok = true;
@@ -363,8 +498,9 @@ bool PhysicsWorld::raycastBodies(const Vec3& origin, const Vec3& dir, float maxD
     float best = maxDist;
     if (body) *body = nullptr;
     for (auto& rb : bodies_) {
+        if (rb.kind == BodyKind::Static) continue;
         Vec3 oc = origin - rb.pos;
-        float r = rb.supportRadius() * 0.9f;
+        float r = rb.supportRadius() * 0.95f;
         float bq = glm::dot(oc, dir), cq = glm::dot(oc, oc) - r*r;
         float disc = bq*bq - cq;
         if (disc < 0) continue;

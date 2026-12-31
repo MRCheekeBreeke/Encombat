@@ -54,6 +54,10 @@ uniform sampler2D uTex; uniform bool uTextured;
 uniform vec3 uLightDir; uniform vec3 uLightColor; uniform vec3 uCamPos;
 uniform vec3 uFogColor; uniform vec2 uFogRange;
 uniform float uCard;
+// Night vision: an image intensifier is a MONOCHROME (P43 phosphor) device fed by a
+// near-IR-weighted sensor, not a green tint over a colour image. The light term is
+// replaced by a gain-scaled, weighted luminance; a phosphor LUT is applied last.
+uniform float uNightGain;   // 0 = NVG off, 1 = NVG on
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
@@ -88,6 +92,14 @@ void main(){
   col += fres * 0.08 * vTint.rgb;
   float fogT = clamp((length(uCamPos - vWorldPos) - uFogRange.x) / max(0.001, uFogRange.y - uFogRange.x), 0.0, 1.0);
   col = mix(col, uFogColor, fogT);
+  if (uNightGain > 0.5) {
+    // NIR-weighted sensor response (leaves, fabric and skin reflect IR strongly), then an
+    // intensifier stage: gain -> soft shoulder (no hard clipping) -> phosphor P43 curve.
+    float y = dot(col, vec3(0.38, 0.50, 0.12));
+    float e = 1.0 - exp(-y * 2.6);
+    float g = pow(e, 0.80);
+    col = vec3(g * 0.34, g * 0.96, g * 0.42);
+  }
   frag = vec4(col, c.a * vTint.a);
 })";
 static const char* VS2D = R"(
@@ -128,6 +140,7 @@ uniform mat4 uInvVP;
 uniform vec3 uCamPos;
 uniform vec3 uTint;
 uniform float uHorizon;
+uniform float uNightGain;
 out vec4 frag;
 void main(){
   vec4 p = uInvVP * vec4(vNdc, 1.0, 1.0);
@@ -139,6 +152,14 @@ void main(){
   vec3 c = texture(uSky, vec2(u, v)).rgb * uTint;
   // Fade the bottom half into the horizon colour so the panorama seam is invisible.
   c = mix(c, uTint * 0.72, smoothstep(0.55, 1.0, v) * uHorizon);
+  if (uNightGain > 0.5) {
+    // Night sky through a gated intensifier: the sky is dim NIR, so it reads as a dark
+    // grey-green field with the brighter cloud structure retained (no flat green wash).
+    float y = dot(c, vec3(0.38, 0.50, 0.12));
+    float e = 1.0 - exp(-y * 2.2);
+    float g = pow(e, 0.85);
+    c = vec3(g * 0.30, g * 0.88, g * 0.38);
+  }
   frag = vec4(c, 1.0);
 }
 )";
@@ -242,9 +263,9 @@ bool Renderer::init(bool software) {
     // Non-zero default fog for the GL path: uninitialised uFogRange (0,0) makes the shader
     // treat every fragment as fully fogged with uFogColor = black.
     glUseProgram(prog3D_);
-    glUniform3f(glGetUniformLocation(prog3D_, "uFogColor"), fogColor_.r, fogColor_.g, fogColor_.b);
-    glUniform2f(glGetUniformLocation(prog3D_, "uFogRange"), fogStart_, fogEnd_);
-    glUniform3f(glGetUniformLocation(prog3D_, "uLightColor"), 1.0f, 1.0f, 1.0f);
+    glUniform3f(u3d_.fogColor, fogColor_.r, fogColor_.g, fogColor_.b);
+    glUniform2f(u3d_.fogRange, fogStart_, fogEnd_);
+    glUniform3f(u3d_.lightColor, 1.0f, 1.0f, 1.0f);
     glGenVertexArrays(1, &vao_);
     glBindVertexArray(vao_);
     glGenBuffers(1, &vbo_);
@@ -266,7 +287,44 @@ bool Renderer::setupShaders() {
     bool ok3 = true;
     progSky_ = makeProgram(VS_SKY, FS_SKY, ok3);
     if (!ok3 || progSky_ == 0) LOGC_W("render", "sky panorama shader failed; falling back to the sky colour");
+    resolveUniforms();
     return true;
+}
+
+void Renderer::resolveUniforms() {
+    if (prog3D_) {
+        u3d_.model = glGetUniformLocation(prog3D_, "uModel");
+        u3d_.view = glGetUniformLocation(prog3D_, "uView");
+        u3d_.proj = glGetUniformLocation(prog3D_, "uProj");
+        u3d_.tint = glGetUniformLocation(prog3D_, "uTint");
+        u3d_.useVC = glGetUniformLocation(prog3D_, "uUseVC");
+        u3d_.textured = glGetUniformLocation(prog3D_, "uTextured");
+        u3d_.tex = glGetUniformLocation(prog3D_, "uTex");
+        u3d_.lightDir = glGetUniformLocation(prog3D_, "uLightDir");
+        u3d_.lightColor = glGetUniformLocation(prog3D_, "uLightColor");
+        u3d_.camPos = glGetUniformLocation(prog3D_, "uCamPos");
+        u3d_.fogColor = glGetUniformLocation(prog3D_, "uFogColor");
+        u3d_.fogRange = glGetUniformLocation(prog3D_, "uFogRange");
+        u3d_.card = glGetUniformLocation(prog3D_, "uCard");
+        u3d_.nightGain = glGetUniformLocation(prog3D_, "uNightGain");
+    }
+    if (prog2D_) {
+        u2d_.res = glGetUniformLocation(prog2D_, "uRes");
+        u2d_.color = glGetUniformLocation(prog2D_, "uColor");
+        u2d_.color2 = glGetUniformLocation(prog2D_, "uColor2");
+        u2d_.gradient = glGetUniformLocation(prog2D_, "uGradient");
+        u2d_.textured = glGetUniformLocation(prog2D_, "uTextured");
+        u2d_.tex = glGetUniformLocation(prog2D_, "uTex");
+    }
+    if (progSky_) {
+        usky_.invVP = glGetUniformLocation(progSky_, "uInvVP");
+        usky_.tint = glGetUniformLocation(progSky_, "uTint");
+        usky_.horizon = glGetUniformLocation(progSky_, "uHorizon");
+        usky_.camPos = glGetUniformLocation(progSky_, "uCamPos");
+        usky_.sky = glGetUniformLocation(progSky_, "uSky");
+        usky_.nightGain = glGetUniformLocation(progSky_, "uNightGain");
+    }
+    uniformsResolved_ = true;
 }
 
 void Renderer::resize(int w, int h) {
@@ -282,6 +340,11 @@ void Renderer::beginFrame(const Color& clear) {
     if (software_) { cpuSky(clear); return; }
     glClearColor(clear.r, clear.g, clear.b, clear.a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Cache the view/projection matrices for the whole frame: the previous code rebuilt
+    // both (including the perspective call) for every draw call.
+    viewMat_ = cam_.view();
+    projMat_ = cam_.proj(float(w_) / float(std::max(1, h_)));
+    viewValid_ = true;
     if (skyTex_ && progSky_) {
         // Draw the panorama first with depth writes off.
         glDisable(GL_DEPTH_TEST);
@@ -289,14 +352,15 @@ void Renderer::beginFrame(const Color& clear) {
         {
             glUseProgram(progSky_);
             Mat4 invVP = glm::inverse(cam_.proj(float(w_) / float(std::max(1, h_))) * cam_.view());
-            glUniformMatrix4fv(glGetUniformLocation(progSky_, "uInvVP"), 1, GL_FALSE, &invVP[0][0]);
-            glUniform3f(glGetUniformLocation(progSky_, "uTint"), lightScale_ < 0.5f ? 0.30f : 1.0f,
+            glUniformMatrix4fv(usky_.invVP, 1, GL_FALSE, &invVP[0][0]);
+            glUniform3f(usky_.tint, lightScale_ < 0.5f ? 0.30f : 1.0f,
                         lightScale_ < 0.5f ? 0.34f : 1.0f, lightScale_ < 0.5f ? 0.42f : 1.0f);
-            glUniform1f(glGetUniformLocation(progSky_, "uHorizon"), 1.0f);
-            glUniform3f(glGetUniformLocation(progSky_, "uCamPos"), cam_.pos.x, cam_.pos.y, cam_.pos.z);
+            glUniform1f(usky_.horizon, 1.0f);
+            glUniform1f(usky_.nightGain, nightVision_ ? 1.0f : 0.0f);
+            glUniform3f(usky_.camPos, cam_.pos.x, cam_.pos.y, cam_.pos.z);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, glTexture(skyTex_));
-            glUniform1i(glGetUniformLocation(progSky_, "uSky"), 0);
+            glUniform1i(usky_.sky, 0);
             static const float quad[] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
             glBindVertexArray(vao_);
             glBindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -406,8 +470,129 @@ void Renderer::beginPass(int id) {
 }
 
 void Renderer::flushPass(int id) {
+    if (shadowBatchOpen_ && !shadowBatchPos_.empty()) flushShadowBatch();
     if (software_) { flushTriangles(); return; }
     (void)id;
+}
+
+void Renderer::frustumPlanes(std::vector<Vec4>& planes) const {
+    planes.clear();
+    Mat4 vp = cam_.proj(float(w_) / float(std::max(1, h_))) * cam_.view();
+    auto row = [&](int r) { return Vec4(vp[0][r], vp[1][r], vp[2][r], vp[3][r]); };
+    Vec4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+    planes.push_back(r3 + r0);  // left
+    planes.push_back(r3 - r0);  // right
+    planes.push_back(r3 + r1);  // bottom
+    planes.push_back(r3 - r1);  // top
+    planes.push_back(r3 + r2);  // near
+    planes.push_back(r3 - r2);  // far
+}
+
+// Night vision post process (software path). A real image intensifier is a monochrome
+// (P43 green phosphor) tube fed by a near-IR-biased sensor: it lifts the darkest tones with
+// an automatic gain control, blooms around light sources and adds its own tube noise and
+// circular vignette. The previous code was a flat green multiply over the colour image,
+// which looked like a green filter - this runs the actual luminance through the sensor.
+void Renderer::applyNightVisionPost() {
+    const int w = w_, h = h_;
+    if (w <= 0 || h <= 0) return;
+    std::vector<float> lum(size_t(w) * h);
+    // 1. NIR-weighted luminance + auto gain (the tube's AGC rides the scene brightness).
+    double sum = 0.0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t i = (size_t(y) * w + x) * 4;
+            float r = fb_[i] * (1.0f / 255.0f), g = fb_[i+1] * (1.0f / 255.0f), b = fb_[i+2] * (1.0f / 255.0f);
+            float yv = 0.38f * r + 0.50f * g + 0.12f * b;   // IR-biased sensor response
+            lum[size_t(y) * w + x] = yv;
+            sum += yv;
+        }
+    }
+    float mean = float(sum / double(w * h));
+    // Auto gain control done the way a tube does it: find the scene's black point and median
+    // from a luminance histogram, lift the black point to true black and scale so the median
+    // lands on mid grey. That keeps the night sky dark (it sits below the median) instead of
+    // washing the whole frame into flat green.
+    int hist[64] = {0};
+    for (size_t k = 0; k < lum.size(); ++k) {
+        int b = int(clampf(lum[k], 0.0f, 0.999f) * 64.0f);
+        hist[b]++;
+    }
+    const float total = float(w * h);
+    float acc = 0.0f, blackPt = 0.0f, median = 0.3f;
+    bool haveBlack = false, haveMed = false;
+    for (int b = 0; b < 64; ++b) {
+        acc += hist[b];
+        float frac = acc / total;
+        if (!haveBlack && frac > 0.08f) { blackPt = float(b) / 64.0f; haveBlack = true; }
+        if (!haveMed && frac > 0.55f) { median = float(b) / 64.0f; haveMed = true; }
+    }
+    blackPt = std::max(blackPt - 0.012f, 0.0f);        // keep a little shadow texture
+    float span = std::max(median - blackPt, 0.015f);
+    float gain = clampf(0.58f / span, 0.8f, 9.0f);
+    (void)mean;
+    // 2. Halation: light sources bleed through the tube's fibre-optic plate. A cheap box
+    //    blur of the bright end of the range, added back with a warm-green tint.
+    std::vector<float> bloom(size_t(w) * h, 0.0f);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float v = std::max(lum[size_t(y) * w + x] - blackPt, 0.0f) * gain;
+            v = 1.0f - std::exp(-v * 1.35f);
+            bloom[size_t(y) * w + x] = v > 0.62f ? (v - 0.62f) : 0.0f;
+        }
+    }
+    // separable box blur, radius scaled to the frame so it looks the same at any resolution
+    const int rad = std::max(2, w / 160);
+    std::vector<float> tmp(size_t(w) * h, 0.0f);
+    for (int y = 0; y < h; ++y) {
+        float acc = 0.0f;
+        for (int x = -rad; x <= rad; ++x) acc += bloom[size_t(y) * w + std::min(std::max(x, 0), w - 1)];
+        for (int x = 0; x < w; ++x) {
+            tmp[size_t(y) * w + x] = acc / float(2 * rad + 1);
+            int xa = std::min(x + rad + 1, w - 1), xb = std::max(x - rad, 0);
+            acc += bloom[size_t(y) * w + xa] - bloom[size_t(y) * w + xb];
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.0f;
+            for (int yy = -rad; yy <= rad; ++yy)
+                acc += tmp[size_t(std::min(std::max(y + yy, 0), h - 1)) * w + x];
+            bloom[size_t(y) * w + x] = acc / float(2 * rad + 1);
+        }
+    }
+    // 3. Compose: gain -> soft shoulder -> phosphor curve, plus bloom, shot noise, tube edge.
+    uint32_t rng = 0x1234567u + uint32_t(nvgFrame_++) * 2654435761u;
+    auto rnd = [&rng]() -> float {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        return float(rng & 0xFFFFFFu) / float(0xFFFFFFu);
+    };
+    const float cw = w * 0.5f, chh = h * 0.5f;
+    const float invR = 1.0f / std::max(cw, chh);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t p = size_t(y) * w + x;
+            float v = std::max(lum[p] - blackPt, 0.0f) * gain;
+            v = 1.0f - std::exp(-v * 1.35f);            // soft shoulder, no hard clip
+            v = std::pow(clampf(v, 0.0f, 1.0f), 0.90f); // phosphor screen gamma
+            v = clampf((v - 0.5f) * 1.22f + 0.5f, 0.0f, 1.0f);   // tube contrast
+            v += bloom[p] * 0.50f;                       // halation
+            // shot noise: strongest in the shadows where the tube runs at max gain
+            float n = (rnd() - 0.5f) * (0.055f + 0.05f * (1.0f - v));
+            v = clampf(v + n, 0.0f, 1.0f);
+            // circular tube vignette + slightly dark edge (fibre plate falloff)
+            float dx = (x - cw) * invR, dy = (y - chh) * invR;
+            float d = std::sqrt(dx * dx + dy * dy);
+            float vg = 1.0f - clampf((d - 0.55f) * 1.05f, 0.0f, 1.0f);
+            v *= (0.30f + 0.70f * vg);
+            size_t i = p * 4;
+            // P43 phosphor: dominant 545 nm green with a small blue-green pedestal
+            fb_[i]     = uint8_t(clampf(v * 0.30f, 0.0f, 1.0f) * 255.0f);
+            fb_[i + 1] = uint8_t(clampf(v * 0.97f, 0.0f, 1.0f) * 255.0f);
+            fb_[i + 2] = uint8_t(clampf(v * 0.42f, 0.0f, 1.0f) * 255.0f);
+            fb_[i + 3] = 255;
+        }
+    }
 }
 
 void Renderer::endFrame() {
@@ -424,13 +609,7 @@ void Renderer::endFrame() {
                 fb_[i+3] = 255;
             }
         };
-        if (nightVision_) {
-            post([](float& r, float& g, float& b, int, int) {
-                float lum = 0.30f * r + 0.59f * g + 0.11f * b;
-                lum = clampf(lum * 2.6f + 0.04f, 0.0f, 1.0f);
-                r = lum * 0.28f; g = lum * 0.92f; b = lum * 0.30f;
-            });
-        }
+        if (nightVision_) applyNightVisionPost();
         if (damageFlash_ > 0.001f) {
             float df = damageFlash_;
             post([df](float& r, float& g, float& b, int, int) {
@@ -451,10 +630,6 @@ void Renderer::endFrame() {
         }
         return;
     }
-    if (nightVision_) {
-        // GL post effect: green-tinted overlay over the rendered frame.
-        drawRect2D(0, 0, float(w_), float(h_), Color(0.0f, 0.55f, 0.12f, 0.42f));
-    }
     if (damageFlash_ > 0.001f) {
         drawRect2D(0, 0, float(w_), float(h_), Color(0.75f, 0.02f, 0.02f, std::min(0.75f, damageFlash_ * 0.7f)));
     }
@@ -469,7 +644,7 @@ void Renderer::endFrame() {
     glDisable(GL_DEPTH_TEST);
 }
 
-void Renderer::setCamera(const Camera& cam) { cam_ = cam; }
+void Renderer::setCamera(const Camera& cam) { cam_ = cam; viewValid_ = false; }
 
 void Renderer::drawMeshVC(const float* verts, int vertCount, const float* uvs, const float* normals,
                           const float* cols, const Mat4& model, const Color& tint, unsigned texId, bool textured) {
@@ -483,6 +658,8 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     if (vertCount <= 0) return;
     bool card = twoSidedNext_;
     twoSidedNext_ = false;
+    bool additive = additiveNext_;
+    additiveNext_ = false;
     const float* vc = vcNext_;
     vcNext_ = nullptr;
     if (software_) {
@@ -555,6 +732,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                 }
                 queueTriangle3D(sv[0], sv[1], sv[2], textured ? texId : 0, tint);
                 if (card && !tris_.empty()) tris_.back().twoSided = true;
+                if (additive && !tris_.empty()) tris_.back().additive = true;
                 stats_.triangles++;
             };
             for (int k = 1; k + 1 < pn; ++k) emit(poly[0], poly[k], poly[k + 1]);
@@ -563,25 +741,39 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         return;
     }
     glUseProgram(prog3D_);
-    glUniform1f(glGetUniformLocation(prog3D_, "uCard"), card ? 1.0f : 0.0f);
-    glUniform1f(glGetUniformLocation(prog3D_, "uUseVC"), vc ? 1.0f : 0.0f);
+    glUniform1f(u3d_.card, card ? 1.0f : 0.0f);
+    glUniform1f(u3d_.nightGain, nightVision_ ? 1.0f : 0.0f);
+    glUniform1f(u3d_.useVC, vc ? 1.0f : 0.0f);
+    if (additive) {
+        glBlendFunc(GL_ONE, GL_ONE);
+        glDepthMask(GL_FALSE);
+    }
     if (shadowPass_) {
-        glDisable(GL_DEPTH_TEST);
+        // Shadows must still be depth-tested against the already-rendered scene: the old
+        // code disabled the depth test so ground shadows were painted over walls and
+        // obstacles in front of them (visible through buildings). Keep GL_LESS, only drop
+        // the depth write and multiply the destination colour.
+        glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         glBlendFunc(GL_ZERO, GL_SRC_COLOR);
     }
-    Mat4 view = cam_.view();
-    Mat4 proj = cam_.proj(float(w_) / float(h_));
-    glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uModel"), 1, GL_FALSE, &model[0][0]);
-    glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uView"), 1, GL_FALSE, &view[0][0]);
-    glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uProj"), 1, GL_FALSE, &proj[0][0]);
-    glUniform4f(glGetUniformLocation(prog3D_, "uTint"), tint.r, tint.g, tint.b, tint.a);
+    if (!viewValid_) {
+        viewMat_ = cam_.view();
+        projMat_ = cam_.proj(float(w_) / float(std::max(1, h_)));
+        viewValid_ = true;
+    }
+    const Mat4& view = viewMat_;
+    const Mat4& proj = projMat_;
+    glUniformMatrix4fv(u3d_.model, 1, GL_FALSE, &model[0][0]);
+    glUniformMatrix4fv(u3d_.view, 1, GL_FALSE, &view[0][0]);
+    glUniformMatrix4fv(u3d_.proj, 1, GL_FALSE, &proj[0][0]);
+    glUniform4f(u3d_.tint, tint.r, tint.g, tint.b, tint.a);
     unsigned gid = textured ? glTexture(texId) : 0;
-    glUniform1i(glGetUniformLocation(prog3D_, "uTextured"), gid ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog3D_, "uTex"), 0);
-    glUniform3f(glGetUniformLocation(prog3D_, "uLightDir"), 0.4f, 0.8f, 0.3f);
-    glUniform3f(glGetUniformLocation(prog3D_, "uLightColor"), lightScale_, lightScale_, lightScale_);
-    glUniform3f(glGetUniformLocation(prog3D_, "uCamPos"), cam_.pos.x, cam_.pos.y, cam_.pos.z);
+    glUniform1i(u3d_.textured, gid ? 1 : 0);
+    glUniform1i(u3d_.tex, 0);
+    glUniform3f(u3d_.lightDir, 0.4f, 0.8f, 0.3f);
+    glUniform3f(u3d_.lightColor, lightScale_, lightScale_, lightScale_);
+    glUniform3f(u3d_.camPos, cam_.pos.x, cam_.pos.y, cam_.pos.z);
     if (gid) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gid);
@@ -619,11 +811,97 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     stats_.drawCalls++;
     stats_.triangles += vertCount / 3;
     glBindVertexArray(0);
+    if (additive) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+    }
     if (shadowPass_) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
     }
+}
+
+const Renderer::CachedMesh& Renderer::cachedMesh(const float* verts, int vertCount, const float* uvs,
+                                                 const float* normals, const float* cols) {
+    auto it = meshCache_.find((const void*)verts);
+    if (it != meshCache_.end()) return it->second;
+    CachedMesh cm;
+    cm.count = vertCount;
+    glGenVertexArrays(1, &cm.vao);
+    glBindVertexArray(cm.vao);
+    glGenBuffers(1, &cm.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, cm.vbo);
+    glBufferData(GL_ARRAY_BUFFER, vertCount * 3 * sizeof(float), verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    if (uvs) {
+        glGenBuffers(1, &cm.uvb);
+        glBindBuffer(GL_ARRAY_BUFFER, cm.uvb);
+        glBufferData(GL_ARRAY_BUFFER, vertCount * 2 * sizeof(float), uvs, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+    }
+    if (normals) {
+        glGenBuffers(1, &cm.nb);
+        glBindBuffer(GL_ARRAY_BUFFER, cm.nb);
+        glBufferData(GL_ARRAY_BUFFER, vertCount * 3 * sizeof(float), normals, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    }
+    if (cols) {
+        glGenBuffers(1, &cm.cb);
+        glBindBuffer(GL_ARRAY_BUFFER, cm.cb);
+        glBufferData(GL_ARRAY_BUFFER, vertCount * 3 * sizeof(float), cols, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    }
+    glBindVertexArray(0);
+    auto ins = meshCache_.emplace((const void*)verts, cm);
+    return ins.first->second;
+}
+
+void Renderer::drawMeshCached(const float* verts, int vertCount, const float* uvs, const float* normals,
+                              const float* cols, const Mat4& model, const Color& tint, unsigned texId,
+                              bool textured, bool card) {
+    if (vertCount <= 0) return;
+    if (software_ || !card) {
+        // Software path and non-card draws share the generic path (it also handles twoSided).
+        if (cols) drawMeshVC(verts, vertCount, uvs, normals, cols, model, tint, texId, textured);
+        else if (card) drawMeshCard(verts, vertCount, uvs, normals, model, tint, texId, textured);
+        else drawMesh(verts, vertCount, uvs, normals, model, tint, texId, textured);
+        return;
+    }
+    // GL + cached: bind the pre-uploaded VAO and draw with uniforms only.
+    const CachedMesh& cm = cachedMesh(verts, vertCount, uvs, normals, cols);
+    glUseProgram(prog3D_);
+    glUniform1f(u3d_.card, card ? 1.0f : 0.0f);
+    glUniform1f(u3d_.nightGain, nightVision_ ? 1.0f : 0.0f);
+    glUniform1f(u3d_.useVC, 0.0f);
+    if (!viewValid_) {
+        viewMat_ = cam_.view();
+        projMat_ = cam_.proj(float(w_) / float(std::max(1, h_)));
+        viewValid_ = true;
+    }
+    glUniformMatrix4fv(u3d_.model, 1, GL_FALSE, &model[0][0]);
+    glUniformMatrix4fv(u3d_.view, 1, GL_FALSE, &viewMat_[0][0]);
+    glUniformMatrix4fv(u3d_.proj, 1, GL_FALSE, &projMat_[0][0]);
+    glUniform4f(u3d_.tint, tint.r, tint.g, tint.b, tint.a);
+    unsigned gid = textured ? glTexture(texId) : 0;
+    glUniform1i(u3d_.textured, gid ? 1 : 0);
+    glUniform1i(u3d_.tex, 0);
+    glUniform3f(u3d_.lightDir, 0.4f, 0.8f, 0.3f);
+    glUniform3f(u3d_.lightColor, lightScale_, lightScale_, lightScale_);
+    glUniform3f(u3d_.camPos, cam_.pos.x, cam_.pos.y, cam_.pos.z);
+    if (gid) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gid);
+    }
+    glBindVertexArray(cm.vao);
+    glDrawArrays(GL_TRIANGLES, 0, vertCount);
+    stats_.drawCalls++;
+    stats_.triangles += vertCount / 3;
+    glBindVertexArray(0);
 }
 
 void Renderer::drawMeshCard(const float* verts, int vertCount, const float* uvs, const float* normals,
@@ -711,16 +989,42 @@ void Renderer::drawBoxTex(const Vec3& center, const Vec3& size, float yaw, const
     emit( nR, P( hx,-hy,-hz), P( hx,hy,-hz), P( hx,hy,hz), P( hx,-hy,hz), tS, txS);
 }
 
+void Renderer::beginShadowBatch() {
+    shadowBatchPos_.clear(); shadowBatchCol_.clear(); shadowBatchNrm_.clear();
+    shadowBatchOpen_ = true;
+}
+
+void Renderer::flushShadowBatch() {
+    shadowBatchOpen_ = false;
+    int vertCount = int(shadowBatchPos_.size() / 3);
+    if (vertCount < 3) { shadowBatchPos_.clear(); shadowBatchCol_.clear(); shadowBatchNrm_.clear(); return; }
+    // One submission for every ground shadow of the frame: shadowPass_ makes it a
+    // multiply-only blend with no depth write, and per-vertex colours carry each object's
+    // own darkness so a single tint no longer forces a draw call per shadow.
+    Mat4 model = glm::identity<Mat4>();
+    shadowPass_ = true;
+    if (software_) {
+        // Software path: queue triangles like the GL path so they rasterise in the same
+        // depth-sorted batch as the rest of the world pass.
+        drawMeshVC(shadowBatchPos_.data(), vertCount, nullptr, shadowBatchNrm_.data(),
+                   shadowBatchCol_.data(), model, Color(1, 1, 1, 1), 0, false);
+    } else {
+        drawMeshVC(shadowBatchPos_.data(), vertCount, nullptr, shadowBatchNrm_.data(),
+                   shadowBatchCol_.data(), model, Color(1, 1, 1, 1), 0, false);
+    }
+    shadowPass_ = false;
+    shadowBatchPos_.clear(); shadowBatchCol_.clear(); shadowBatchNrm_.clear();
+}
+
 void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength) {
     // Soft ground shadow for a box standing under the key light: two nested quads on the
     // floor, each pushed away from the light by an amount proportional to box height (so
-    // tall things throw longer shadows). Drawn through the shadow pass, which multiplies
-    // the floor colour and leaves the depth buffer untouched.
+    // tall things throw longer shadows). Quads are batched and submitted once per frame.
     if (strength <= 0.01f) return;
+    if (!shadowBatchOpen_) beginShadowBatch();
     const float hx = size.x * 0.5f, hz = size.z * 0.5f;
     const float cr = std::cos(yaw), sr = std::sin(yaw);
     const float groundY = center.y - size.y * 0.5f + 0.04f;
-    // Light arrives from (+0.4, +0.8, +0.3): the shadow falls the opposite way.
     const float L = 0.8f;
     const float ox = -0.4f / L, oz = -0.3f / L;
     const float reach = std::min(size.y, 12.0f) * 0.55f;
@@ -732,32 +1036,36 @@ void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float y
         Vec3 q[4];
         const float sx[4] = {-hx * grow, hx * grow, hx * grow, -hx * grow};
         const float sz[4] = {-hz * grow, -hz * grow, hz * grow, hz * grow};
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 4; ++i)
             q[i] = Vec3(center.x + sx[i] * cr + sz[i] * sr + ax, groundY,
                         center.z - sx[i] * sr + sz[i] * cr + az);
+        static const int tri[6] = {0, 1, 2, 0, 2, 3};
+        float shade = 1.0f - k;
+        for (int t = 0; t < 6; ++t) {
+            const Vec3& p = q[tri[t]];
+            shadowBatchPos_.push_back(p.x); shadowBatchPos_.push_back(p.y); shadowBatchPos_.push_back(p.z);
+            shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade);
+            shadowBatchNrm_.push_back(0.0f); shadowBatchNrm_.push_back(1.0f); shadowBatchNrm_.push_back(0.0f);
         }
-        float v[18] = {q[0].x,q[0].y,q[0].z, q[1].x,q[1].y,q[1].z, q[2].x,q[2].y,q[2].z,
-                       q[0].x,q[0].y,q[0].z, q[2].x,q[2].y,q[2].z, q[3].x,q[3].y,q[3].z};
-        float n[18] = {0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0};
-        Mat4 model = glm::identity<Mat4>();
-        shadowPass_ = true;
-        drawMesh(v, 6, nullptr, n, model, Color(1.0f - k, 1.0f - k, 1.0f - k, 1.0f), 0, false);
-        shadowPass_ = false;
     }
 }
 
+bool Renderer::shadowBatchPending() const { return shadowBatchOpen_ && !shadowBatchPos_.empty(); }
+
 void Renderer::drawShadowPoly3D(const Vec3* pts, int count, float strength) {
     if (!pts || count < 3 || strength <= 0.01f) return;
+    if (!shadowBatchOpen_) beginShadowBatch();
     float k = std::max(0.0f, 1.0f - strength);
-    Color col(k, k, k, 1.0f);
-    Mat4 model = glm::identity<Mat4>();
-    shadowPass_ = true;
     for (int i = 1; i + 1 < count; ++i) {
-        float v[9] = {pts[0].x,pts[0].y,pts[0].z, pts[i].x,pts[i].y,pts[i].z, pts[i+1].x,pts[i+1].y,pts[i+1].z};
-        float nn[9] = {0,1,0, 0,1,0, 0,1,0};
-        drawMesh(v, 3, nullptr, nn, model, col, 0, false);
+        const Vec3* tri = &pts[0];
+        const Vec3* tri2 = &pts[i];
+        const Vec3* tri3 = &pts[i + 1];
+        for (const Vec3* p : {tri, tri2, tri3}) {
+            shadowBatchPos_.push_back(p->x); shadowBatchPos_.push_back(p->y); shadowBatchPos_.push_back(p->z);
+            shadowBatchCol_.push_back(k); shadowBatchCol_.push_back(k); shadowBatchCol_.push_back(k);
+            shadowBatchNrm_.push_back(0.0f); shadowBatchNrm_.push_back(1.0f); shadowBatchNrm_.push_back(0.0f);
+        }
     }
-    shadowPass_ = false;
 }
 
 void Renderer::drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId, bool textured) {
@@ -831,15 +1139,43 @@ void Renderer::drawLine(const Vec3& a, const Vec3& b, const Color& color) {
 }
 
 void Renderer::drawQuad3D(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h, const Color& color, unsigned texId) {
+    drawQuad3DUV(center, right, up, w, h, 0.0f, 0.0f, 1.0f, 1.0f, color, texId);
+}
+
+void Renderer::billboardAxes(const Vec3& center, float roll, const Vec3& camRight, const Vec3& camUp, Vec3& outR, Vec3& outU) {
+    (void)center;
+    if (std::abs(roll) < 1e-4f) { outR = camRight; outU = camUp; return; }
+    float c = std::cos(roll), s = std::sin(roll);
+    outR = camRight * c + camUp * s;
+    outU = camUp * c - camRight * s;
+}
+
+void Renderer::drawQuad3DUV(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h,
+                            float u0, float v0, float u1, float v1, const Color& color, unsigned texId) {
     Vec3 r = right * (w * 0.5f), u = up * (h * 0.5f);
     Vec3 p[4] = {center - r - u, center + r - u, center + r + u, center - r + u};
     float v[18] = {p[0].x,p[0].y,p[0].z, p[1].x,p[1].y,p[1].z, p[2].x,p[2].y,p[2].z,
                    p[0].x,p[0].y,p[0].z, p[2].x,p[2].y,p[2].z, p[3].x,p[3].y,p[3].z};
-    float uv[12] = {0,0, 1,0, 1,1, 0,0, 1,1, 0,1};
+    float uv[12] = {u0,v0, u1,v0, u1,v1, u0,v0, u1,v1, u0,v1};
     Vec3 nrm = glm::normalize(glm::cross(right, up));
     float n[18]; for (int i = 0; i < 6; ++i) { n[i*3]=nrm.x; n[i*3+1]=nrm.y; n[i*3+2]=nrm.z; }
     Mat4 model = glm::identity<Mat4>();
     drawMesh(v, 6, uv, n, model, color, texId, texId != 0);
+}
+
+void Renderer::drawQuad3DAdd(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h,
+                             float u0, float v0, float u1, float v1, const Color& color, unsigned texId) {
+    Vec3 r = right * (w * 0.5f), u = up * (h * 0.5f);
+    Vec3 p[4] = {center - r - u, center + r - u, center + r + u, center - r + u};
+    float v[18] = {p[0].x,p[0].y,p[0].z, p[1].x,p[1].y,p[1].z, p[2].x,p[2].y,p[2].z,
+                   p[0].x,p[0].y,p[0].z, p[2].x,p[2].y,p[2].z, p[3].x,p[3].y,p[3].z};
+    float uv[12] = {u0,v0, u1,v0, u1,v1, u0,v0, u1,v1, u0,v1};
+    Vec3 nrm = glm::normalize(glm::cross(right, up));
+    float n[18]; for (int i = 0; i < 6; ++i) { n[i*3]=nrm.x; n[i*3+1]=nrm.y; n[i*3+2]=nrm.z; }
+    Mat4 model = glm::identity<Mat4>();
+    additiveNext_ = true;
+    drawMesh(v, 6, uv, n, model, color, texId, texId != 0);
+    additiveNext_ = false;
 }
 
 void Renderer::drawArrays2D(const float* verts, int count, const Color& color, unsigned texId, bool textured) {
@@ -853,13 +1189,13 @@ void Renderer::drawArrays2D(const float* verts, int count, const Color& color, u
     }
     glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
-    glUniform2f(glGetUniformLocation(prog2D_, "uRes"), float(w_), float(h_));
-    glUniform4f(glGetUniformLocation(prog2D_, "uColor"), color.r, color.g, color.b, color.a);
-    glUniform4f(glGetUniformLocation(prog2D_, "uColor2"), color.r, color.g, color.b, color.a);
-    glUniform1i(glGetUniformLocation(prog2D_, "uGradient"), 0);
+    glUniform2f(u2d_.res, float(w_), float(h_));
+    glUniform4f(u2d_.color, color.r, color.g, color.b, color.a);
+    glUniform4f(u2d_.color2, color.r, color.g, color.b, color.a);
+    glUniform1i(u2d_.gradient, 0);
     unsigned gid2 = textured ? glTexture(texId) : 0;
-    glUniform1i(glGetUniformLocation(prog2D_, "uTextured"), gid2 ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog2D_, "uTex"), 0);
+    glUniform1i(u2d_.textured, gid2 ? 1 : 0);
+    glUniform1i(u2d_.tex, 0);
     if (gid2) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gid2);
@@ -913,11 +1249,11 @@ void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& t
     if (software_) { cpuGradient(x, y, w, h, top, bottom); stats_.drawCalls++; return; }
     glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
-    glUniform2f(glGetUniformLocation(prog2D_, "uRes"), float(w_), float(h_));
-    glUniform4f(glGetUniformLocation(prog2D_, "uColor"), top.r, top.g, top.b, top.a);
-    glUniform4f(glGetUniformLocation(prog2D_, "uColor2"), bottom.r, bottom.g, bottom.b, bottom.a);
-    glUniform1i(glGetUniformLocation(prog2D_, "uGradient"), 1);
-    glUniform1i(glGetUniformLocation(prog2D_, "uTextured"), 0);
+    glUniform2f(u2d_.res, float(w_), float(h_));
+    glUniform4f(u2d_.color, top.r, top.g, top.b, top.a);
+    glUniform4f(u2d_.color2, bottom.r, bottom.g, bottom.b, bottom.a);
+    glUniform1i(u2d_.gradient, 1);
+    glUniform1i(u2d_.textured, 0);
     float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
     glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -1303,7 +1639,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
                     if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
-                        zbuf_[zi] = z;
+                        if (!t.additive) zbuf_[zi] = z;
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
                         if (pix) {
                             float invIw = 1.0f / iw;
@@ -1350,7 +1686,13 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                                 fg += (fogG - fg) * fogT;
                                 fb += (fogB - fb) * fogT;
                             }
-                            if (al >= 0.996f) {
+                            if (t.additive) {
+                                // Additive: hot effects (fire, sparks, muzzle flash) brighten
+                                // whatever is behind them instead of covering it.
+                                dst[0] = uint8_t(std::min(255.0f, dst[0] + fr * al));
+                                dst[1] = uint8_t(std::min(255.0f, dst[1] + fg * al));
+                                dst[2] = uint8_t(std::min(255.0f, dst[2] + fb * al));
+                            } else if (al >= 0.996f) {
                                 dst[0] = uint8_t(fr < 0 ? 0 : (fr > 255 ? 255 : fr));
                                 dst[1] = uint8_t(fg < 0 ? 0 : (fg > 255 ? 255 : fg));
                                 dst[2] = uint8_t(fb < 0 ? 0 : (fb > 255 ? 255 : fb));
@@ -1440,8 +1782,8 @@ void Renderer::setFog(const Color& color, float start, float end) {
     fogColor_ = color; fogStart_ = start; fogEnd_ = std::max(end, start + 0.01f);
     if (prog3D_) {
         glUseProgram(prog3D_);
-        glUniform3f(glGetUniformLocation(prog3D_, "uFogColor"), color.r, color.g, color.b);
-        glUniform2f(glGetUniformLocation(prog3D_, "uFogRange"), start, end);
+        glUniform3f(u3d_.fogColor, color.r, color.g, color.b);
+        glUniform2f(u3d_.fogRange, start, end);
     }
 }
 

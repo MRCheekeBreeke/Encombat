@@ -1,4 +1,7 @@
 #include "log.hpp"
+#if !defined(_WIN32)
+#include <execinfo.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -99,9 +102,17 @@ void enableCrashHandlers() {
     std::signal(SIGABRT, signalHandler);
 }
 #else
+// Linux/macOS: dump a symbolised backtrace into the crash report. Without this a SIGSEGV
+// only leaves "fatal signal 11" in the log, which says nothing about where it happened.
 void enableCrashHandlers() {
     std::signal(SIGSEGV, [](int sig) {
         Log::error("fatal signal " + std::to_string(sig), "crash");
+        void* frames[48];
+        int n = backtrace(frames, 48);
+        char** syms = backtrace_symbols(frames, n);
+        if (syms) {
+            for (int i = 0; i < n; ++i) Log::error(std::string("  bt: ") + syms[i], "crash");
+        }
         Log::shutdown();
         std::_Exit(3);
     });

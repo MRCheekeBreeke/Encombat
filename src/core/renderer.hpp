@@ -47,6 +47,12 @@ public:
     // submesh carry polymer/steel/wood tone variation instead of a single flat tint.
     void drawMeshVC(const float* verts, int vertCount, const float* uvs, const float* normals,
                     const float* cols, const Mat4& model, const Color& tint, unsigned texId, bool textured);
+    // Cached variants: the caller guarantees the vertex arrays stay alive and unchanged
+    // (ModelManager pre-bakes them once). On the GL path the buffers are uploaded once per
+    // mesh and reused every frame, instead of 4 glBufferData calls per draw per submesh.
+    void drawMeshCached(const float* verts, int vertCount, const float* uvs, const float* normals,
+                        const float* cols, const Mat4& model, const Color& tint, unsigned texId,
+                        bool textured, bool card);
     void drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId = 0, bool textured = false);
     // Box rotated around the Y axis with UVs in world units (so any rotation still tiles).
     // Used for trees/logs/rocks scattered on terrain, where axis-aligned boxes look stamped.
@@ -69,6 +75,24 @@ public:
                       unsigned texId = 0, bool textured = false);
     void drawLine(const Vec3& a, const Vec3& b, const Color& color);
     void drawQuad3D(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h, const Color& color, unsigned texId = 0);
+    // Sub-rectangle of a billboard (u0,v0)-(u1,v1): lets particles pick a cell out of an
+    // atlas (smoke/fire/dust variant sheets) instead of repeating one sprite for every puff.
+    void drawQuad3DUV(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h,
+                      float u0, float v0, float u1, float v1, const Color& color, unsigned texId);
+    // Additive billboard (fire, sparks, muzzle flash): drawn with GL_ONE, GL_ONE so hot
+    // effects brighten what is behind them.  In the software path it blends the same way.
+    void drawQuad3DAdd(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h,
+                       float u0, float v0, float u1, float v1, const Color& color, unsigned texId);
+    // 3D billboard rotation (roll in radians) around the view axis: wind-tumbled smoke.
+    static void billboardAxes(const Vec3& center, float roll, const Vec3& camRight, const Vec3& camUp, Vec3& outR, Vec3& outU);
+    // Current camera and its 6 frustum planes (for scenery culling).
+    const Camera& camera() const { return cam_; }
+    void frustumPlanes(std::vector<Vec4>& planes) const;
+    // Batched shadow quads: all ground shadows of a frame are accumulated and submitted as
+    // one draw call instead of two per object (hundreds of draw calls saved per frame).
+    void beginShadowBatch();
+    void flushShadowBatch();
+    bool shadowBatchPending() const;
 
     // 2D overlay (screen space, pixels)
     void drawRect2D(float x, float y, float w, float h, const Color& color);
@@ -101,6 +125,28 @@ private:
     RenderStats stats_;
     unsigned prog3D_ = 0, prog2D_ = 0, progSky_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
     unsigned uvbuf_ = 0, nbuf_ = 0, vcbuf_ = 0;
+    // Cached uniform locations. The old draw path called glGetUniformLocation with a
+    // string for every uniform of every draw: in maps with thousands of boxes/models that
+    // was thousands of driver string lookups per frame. Resolved once per program.
+    struct CachedMesh { unsigned vao = 0, vbo = 0, uvb = 0, nb = 0, cb = 0; int count = 0; };
+    // Shadow batch: per-vertex (pos3) and shade colour (3) + normal (3).
+    std::vector<float> shadowBatchPos_, shadowBatchCol_, shadowBatchNrm_;
+    bool shadowBatchOpen_ = false;
+    std::map<const void*, CachedMesh> meshCache_;
+    const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
+    struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
+                 lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1; } u3d_;
+    struct U2D { int res=-1, color=-1, color2=-1, gradient=-1, textured=-1, tex=-1; } u2d_;
+    struct USky { int invVP=-1, tint=-1, horizon=-1, camPos=-1, sky=-1, nightGain=-1; } usky_;
+    bool uniformsResolved_ = false;
+    void resolveUniforms();
+    void applyNightVisionPost();
+    int nvgFrame_ = 0;
+    // View-projection matrices cached once per frame (the old code recomputed the view and
+    // the projection for every single draw call).
+    Mat4 viewMat_ = Mat4(1.0f), projMat_ = Mat4(1.0f);
+    bool viewValid_ = false;
+    bool glStatesCached_ = false;
     bool nightVision_ = false;
     float damageFlash_ = 0, vignette_ = 0;
     bool blur_ = false;
@@ -140,11 +186,13 @@ private:
         bool opaque = false;
         bool shadow = false;      // multiply-only slab (no depth write, never occludes)
         bool twoSided = false;    // card: alpha-blended, thin geometry, softened shade
+        bool additive = false;    // fire / sparks / flash: blend += instead of alpha mix
         int pass = 0;
         Color tint;
     };
     bool shadowPass_ = false;
     bool twoSidedNext_ = false;   // set by drawMeshCard() for the following drawMesh call
+    bool additiveNext_ = false;   // set by drawQuad3DAdd() for the following drawMesh call
     const float* vcNext_ = nullptr;   // per-vertex colours for the following drawMesh call
     // Software path: pick the surface for a triangle and fill in its sampling state.
     void bindSurface(SoftTri& t, unsigned texId) const;

@@ -904,3 +904,342 @@ def tex_foliage_needles(size=256, seed=4):
                 px = int(x + ca * k) % size; py = int(y + sa * k) % size
                 img.put(px, py, r, g, b)
     return img
+
+
+# ------------------------------------------------------------------ particle sprites
+# The particle system used to draw single radial blobs ("circles"): one soft dot per sprite.
+# Real muzzle smoke, fire, dust and blood are fractal and irregular, so each effect gets a
+# dedicated sprite set built from periodic fbm noise with wispy filaments, lumps and holes.
+# All sprites are 128x128 RGBA with a clean alpha falloff to 0 at the borders (so quads never
+# show a square edge) and a bright core / soft body / ragged rim structure.
+
+def _clamp01(v):
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+
+
+def _smoothstep(e0, e1, x):
+    if e1 == e0:
+        return 0.0 if x < e0 else 1.0
+    t = _clamp01((x - e0) / (e1 - e0))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _radial_mask(u, v, r0=0.86, r1=1.0):
+    """Circular falloff used only as a clipping envelope, never as the whole sprite."""
+    d = math.sqrt(u * u + v * v)
+    return 1.0 - _smoothstep(r0, r1, d)
+
+
+def tex_smoke(seed=101, size=128, dense=False):
+    """Wispy smoke puff: fractal density with filaments, ragged edge and a few holes."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            # domain warp so the noise curls instead of looking like a blob of value noise
+            wx = pfbm(u * 0.5 + 1.3, v * 0.5 + 0.7, 3, seed + 5, 3) - 0.5
+            wy = pfbm(u * 0.5 + 4.1, v * 0.5 + 2.9, 3, seed + 9, 3) - 0.5
+            uu = u + wx * 0.55
+            vv = v + wy * 0.55
+            base = pfbm(uu * 0.5 + 0.5, vv * 0.5 + 0.5, 4, seed, 4, 0.55)
+            fine = pfbm(uu * 0.5 + 0.5, vv * 0.5 + 0.5, 14, seed + 31, 3, 0.5)
+            # billowy lobes + thin filaments
+            dens = base * 0.78 + fine * 0.22
+            dens = (dens - 0.34) / 0.42
+            dens = _clamp01(dens)
+            mask = _radial_mask(u * 1.04, v * 1.04, 0.52, 0.99)
+            a = _clamp01(dens * 1.35) * mask
+            # keep some pinholes in the body: real smoke is never a solid disc
+            hole = pfbm(uu * 0.5 + 9.1, vv * 0.5 + 3.3, 7, seed + 71, 2)
+            a *= _smoothstep(0.30, 0.42, hole + 0.22 * dens)
+            if a <= 0.004:
+                continue
+            # shading: the top-left of the puff catches light, the core is a bit brighter
+            shade = 0.70 + 0.30 * (0.5 + 0.5 * (-v * 0.6 + -u * 0.35)) + 0.12 * (fine - 0.5)
+            if dense:
+                r, g, b = 62 * shade, 60 * shade, 58 * shade
+            else:
+                r, g, b = 168 * shade, 168 * shade, 172 * shade
+            img.put(x, y, r, g, b, a * 255.0)
+    return img
+
+
+def tex_fire(seed=202, size=128):
+    """Flame tongue: hotter core, orange body, torn red edges and vertical streaking."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            # stretch vertically: flames are longer than they are wide, and the
+            # sprite is anchored low so the plume rises out of the muzzle
+            uu = u * 1.42
+            vv = (v - 0.18) * 0.60
+            wx = pfbm(uu * 0.6 + 2.2, vv * 0.6 + 1.1, 3, seed + 3, 3) - 0.5
+            base = pfbm(uu * 0.5 + 0.5 + wx * 0.5, vv * 0.5 + 0.5, 4, seed, 4, 0.55)
+            tongue = pfbm(uu * 0.5 + 5.0, vv * 0.5 + 5.0, 8, seed + 13, 3, 0.5)
+            dens = base * 0.72 + tongue * 0.28
+            dens = _clamp01((dens - 0.28) / 0.50)
+            mask = _radial_mask(u * 1.06, (v - 0.16) * 1.02, 0.42, 1.0)
+            body = dens * mask
+            # temperature: white-yellow core -> orange -> deep red rim
+            heat = _clamp01(body * 1.65 - 0.25 * (abs(v) ** 1.3))
+            if heat <= 0.01:
+                continue
+            core = _smoothstep(0.45, 0.92, heat)
+            r = 255.0
+            g = 70.0 + 170.0 * core + 30.0 * dens
+            b = 16.0 + 120.0 * _smoothstep(0.72, 1.0, heat)
+            # torn outer edge: erode the rim with fine noise
+            rim = _smoothstep(0.16, 0.34, body + 0.24 * (tongue - 0.5))
+            a = _clamp01(body * 1.9) * rim
+            img.put(x, y, r, g, b, a * 255.0)
+    return img
+
+
+def tex_flash(seed=303, size=128):
+    """Muzzle flash: a star of rays + a hot core, not a round blob."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    rays = []
+    rnd = random.Random(seed)
+    for i in range(9):
+        ang = (i + rnd.uniform(-0.22, 0.22)) / 9.0 * 2.0 * math.pi
+        ln = rnd.uniform(0.45, 0.95)
+        wd = rnd.uniform(0.06, 0.16)
+        rays.append((ang, ln, wd))
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            r = math.sqrt(u * u + v * v)
+            ang = math.atan2(v, u)
+            # core: compact gaussian-ish hot spot, slightly irregular
+            n = pfbm(u * 0.5 + 0.5, v * 0.5 + 0.5, 6, seed, 3)
+            core = max(0.0, 1.0 - r / (0.34 + 0.10 * n))
+            core = core ** 1.6
+            # rays: lobes that fade with distance
+            ray = 0.0
+            for (a0, ln, wd) in rays:
+                da = abs(((ang - a0 + math.pi) % (2.0 * math.pi)) - math.pi)
+                if da < wd * 3.0:
+                    k = max(0.0, 1.0 - da / (wd * (1.6 + 0.8 * n)))
+                    rr = max(0.0, 1.0 - r / (ln * (0.9 + 0.25 * n)))
+                    ray = max(ray, k * k * rr * rr)
+            spin = pfbm(u * 0.5 + 3.7, v * 0.5 + 8.1, 10, seed + 17, 3)
+            glow = max(0.0, 1.0 - r / (0.72 + 0.16 * spin)) ** 2.2
+            a = _clamp01(core * 1.35 + ray * 1.2 + glow * 0.35)
+            if a <= 0.004:
+                continue
+            hot = _clamp01(core * 1.5 + ray)
+            r = 255.0
+            g = 205.0 + 50.0 * hot
+            b = 120.0 + 135.0 * hot
+            img.put(x, y, r, g, b, a * 255.0)
+    return img
+
+
+def tex_spark(seed=404, size=64):
+    """Hot spark streak: an elongated glowing sliver with a white-hot head."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            # horizontal capsule: wide at the head (right), tapering into a tail (left)
+            t = (u + 1.0) * 0.5                     # 0 tail .. 1 head
+            head_r = 0.16 + 0.30 * t ** 2.2
+            d = math.sqrt((v * (1.25 + 0.9 * (1.0 - t))) ** 2 + 0.0)
+            body = max(0.0, 1.0 - d / max(0.05, head_r))
+            n = pfbm(u * 0.5 + 0.5, v * 0.5 + 0.5, 8, seed, 2)
+            tail = _smoothstep(0.0, 0.22, t) * _smoothstep(1.0, 0.86, t)
+            a = _clamp01(body ** 1.4 * tail * (0.75 + 0.5 * n))
+            if a <= 0.01:
+                continue
+            hot = _clamp01(body * 1.3 * t)
+            r = 255.0
+            g = 140.0 + 115.0 * hot
+            b = 40.0 + 150.0 * hot * hot
+            img.put(x, y, r, g, b, a * 255.0)
+    return img
+
+
+def tex_blood(seed=505, size=128):
+    """Blood spray: one ragged central splatter with radiating streaks and torn drops
+    (no round dots: every droplet is a stretched, noise-eroded blob)."""
+    img = Img(size, size, (0, 0, 0, 0))
+    rnd = random.Random(seed)
+    # (center, direction, length, width) streaks
+    streaks = []
+    for i in range(14):
+        ang = rnd.uniform(0, 2.0 * math.pi)
+        r0 = rnd.uniform(0.08, 0.30)
+        ln = rnd.uniform(0.28, 0.80)
+        wd = rnd.uniform(0.035, 0.085)
+        streaks.append((r0, ang, ln, wd))
+    # droplets: small stretched blobs at various radii
+    drops = []
+    for i in range(22):
+        ang = rnd.uniform(0, 2.0 * math.pi)
+        rad = rnd.uniform(0.30, 0.95) ** 0.9
+        drops.append((math.cos(ang) * rad, math.sin(ang) * rad, rnd.uniform(0.03, 0.075), ang))
+    S = float(size)
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            n = pfbm(u * 0.5 + 0.5, v * 0.5 + 0.5, 7, seed, 3)
+            fine = pfbm(u * 0.5 + 3.1, v * 0.5 + 1.7, 16, seed + 11, 2)
+            a = 0.0
+            # central ragged pool
+            rc = math.sqrt(u * u + v * v)
+            core = max(0.0, 1.0 - rc / (0.26 + 0.22 * n + 0.10 * (fine - 0.5)))
+            a = max(a, _clamp01(core ** 1.1) * 1.25)
+            # streaks: capsule along the ray, eroded by noise
+            for (r0, ang, ln, wd) in streaks:
+                dx, dy = math.cos(ang), math.sin(ang)
+                t = (u * dx + v * dy) - r0
+                if t < 0.0 or t > ln:
+                    continue
+                perp = abs(-u * dy + v * dx)
+                w = wd * (1.0 - 0.75 * t / ln) * (0.7 + 0.6 * n)
+                if perp < w:
+                    k = (1.0 - perp / w) * (1.0 - t / ln) ** 0.7
+                    a = max(a, _clamp01(k * 1.5) * (0.65 + 0.5 * fine))
+            # droplets: elongated along the radial direction, jagged edge
+            for (dx, dy, rr, ang) in drops:
+                ex, ey = math.cos(ang), math.sin(ang)
+                px, py = u - dx, v - dy
+                tx = px * ex + py * ey
+                ty = -px * ey + py * ex
+                d = math.sqrt((tx * 0.45) ** 2 + ty * ty)
+                rr2 = rr * (0.75 + 0.5 * n)
+                if d < rr2:
+                    a = max(a, _clamp01((1.0 - d / rr2) ** 0.7) * (0.7 + 0.4 * fine))
+            if a <= 0.01:
+                continue
+            shade = 0.5 + 0.5 * _clamp01(a)
+            r = 142.0 * shade
+            g = 8.0 * shade
+            b = 8.0 * shade
+            img.put(x, y, r, g, b, _clamp01(a) * 255.0)
+    return img
+
+
+def tex_dust(seed=606, size=128):
+    """Ground dust / concrete powder: a low, wide, grainy cloud with a soft top."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            wx = pfbm(u * 0.5 + 1.1, v * 0.5 + 3.3, 3, seed + 2, 3) - 0.5
+            base = pfbm(u * 0.5 + 0.5 + wx * 0.6, v * 0.5 + 0.5, 5, seed, 4, 0.55)
+            fine = pfbm(u * 0.5 + 2.0, v * 0.5 + 7.0, 18, seed + 23, 2)
+            dens = _clamp01((base * 0.8 + fine * 0.2 - 0.26) / 0.44)
+            # flatten vertically and pull sideways: dust spreads along the surface
+            mask = _radial_mask(u * 0.88, (v + 0.10) * 1.7, 0.42, 1.0)
+            a = _clamp01(dens * 1.3) * mask
+            if a <= 0.004:
+                continue
+            shade = 0.78 + 0.22 * (fine - 0.5) * 2.0 + 0.14 * (-v)
+            r, g, b = 176 * shade, 163 * shade, 140 * shade
+            img.put(x, y, r, g, b, a * 235.0)
+    return img
+
+
+def tex_debris(seed=707, size=64):
+    """Small angular chip (stone/wood splinter) with a lit top-left face."""
+    img = Img(size, size, (0, 0, 0, 0))
+    S = float(size)
+    rnd = random.Random(seed)
+    verts = []
+    nv = 5
+    for i in range(nv):
+        ang = i / float(nv) * 2.0 * math.pi + rnd.uniform(-0.25, 0.25)
+        rad = rnd.uniform(0.5, 0.92)
+        verts.append((math.cos(ang) * rad, math.sin(ang) * rad * rnd.uniform(0.55, 1.0)))
+    for y in range(size):
+        for x in range(size):
+            u = (x + 0.5) / S * 2.0 - 1.0
+            v = (y + 0.5) / S * 2.0 - 1.0
+            # point-in-polygon (convex-ish fan)
+            inside = True
+            n = len(verts)
+            for i in range(n):
+                ax, ay = verts[i]
+                bx, by = verts[(i + 1) % n]
+                if (bx - ax) * (v - ay) - (by - ay) * (u - ax) < 0:
+                    inside = False
+                    break
+            if not inside:
+                continue
+            # bevel shading: lighter towards the top-left
+            edge = 1.0
+            for i in range(n):
+                ax, ay = verts[i]
+                bx, by = verts[(i + 1) % n]
+                ex, ey = bx - ax, by - ay
+                el = math.hypot(ex, ey) or 1.0
+                dist = ((u - ax) * ey - (v - ay) * ex) / el
+                edge = min(edge, abs(dist) / 0.25)
+            edge = _clamp01(edge)
+            nz = pfbm(u * 0.5 + 0.5, v * 0.5 + 0.5, 6, seed, 2)
+            shade = 0.62 + 0.30 * _clamp01(0.5 - u * 0.35 - v * 0.35) + 0.18 * (nz - 0.5)
+            shade *= 0.72 + 0.28 * edge
+            img.put(x, y, 128 * shade, 120 * shade, 104 * shade, 255)
+    return img
+
+
+def combine_atlas(cells, size=256):
+    """Pack 2x2 sprite variants of (size/2) into one square atlas (alpha preserved)."""
+    out = Img(size, size, (0, 0, 0, 0))
+    half = size // 2
+    k = 0
+    for j in range(2):
+        for i in range(2):
+            if k >= len(cells):
+                break
+            c = cells[k]
+            k += 1
+            sx = c.w / float(half)
+            sy = c.h / float(half)
+            for y in range(half):
+                sy_f = (y + 0.5) * sy - 0.5
+                y0 = min(c.h - 1, max(0, int(sy_f)))
+                for x in range(half):
+                    sx_f = (x + 0.5) * sx - 0.5
+                    x0 = min(c.w - 1, max(0, int(sx_f)))
+                    si = (y0 * c.w + x0) * 4
+                    di = ((j * half + y) * size + (i * half + x)) * 4
+                    # box filter 2x2 for softness when down-scaled
+                    r = g = b = aa = 0.0
+                    wt = 0.0
+                    for oy in (0, 1):
+                        for ox in (0, 1):
+                            yy = min(c.h - 1, y0 + oy); xx = min(c.w - 1, x0 + ox)
+                            oi = (yy * c.w + xx) * 4
+                            wv = (c.px[oi + 3] / 255.0) + 0.001
+                            r += c.px[oi] * wv; g += c.px[oi + 1] * wv; b += c.px[oi + 2] * wv; aa += wv
+                            wt += wv
+                    wt = max(wt, 1e-6)
+                    out.px[di] = int(r / wt); out.px[di + 1] = int(g / wt); out.px[di + 2] = int(b / wt)
+                    out.px[di + 3] = int(min(255.0, c.px[si + 3] * 1.06)) if c.px[si + 3] > 0 else 0
+    return out
+
+
+def tex_smoke_atlas(size=256, seed=101):
+    return combine_atlas([tex_smoke(seed + i * 37, 64, dense=False) for i in range(4)], size)
+
+
+def tex_fire_atlas(size=256, seed=202):
+    return combine_atlas([tex_fire(seed + i * 41, 64) for i in range(4)], size)
+
+
+def tex_dust_atlas(size=256, seed=606):
+    return combine_atlas([tex_dust(seed + i * 29, 64) for i in range(4)], size)

@@ -11,6 +11,12 @@ struct SubMesh {
     std::vector<Vertex> verts;
     std::vector<uint32_t> indices;
     std::string texture;
+    // Flattened render-ready copies of the vertex data. Building these on every draw (as
+    // the old code did) allocated four arrays and converted every vertex per frame for every
+    // model instance - the single biggest CPU cost in dense maps. Filled once at load.
+    std::vector<float> fPos, fNrm, fUV, fCol;
+    bool hasVC = false;
+    void prepare();
 };
 
 // .emd: "ENCEMD1" + uint32 submeshCount
@@ -20,7 +26,10 @@ struct Model {
     std::string name;
     std::vector<SubMesh> submeshes;
     Vec3 boundsMin{0}, boundsMax{0};
+    float boundRadius = 0.0f;
     void computeBounds();
+    // Conservative sphere-in-world frustum test used by the scenery paths.
+    bool sphereCull(const Vec3& pos, float scale, const std::vector<Vec4>& planes) const;
 };
 
 class ModelManager {

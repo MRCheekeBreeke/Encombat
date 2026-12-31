@@ -247,13 +247,14 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
                 // Rotated box: collide with its enclosing world-aligned box.
                 float c = std::abs(std::cos(b.yaw)), sn = std::abs(std::sin(b.yaw));
                 Vec3 sz(b.size.x * c + b.size.z * sn, b.size.y, b.size.x * sn + b.size.z * c);
-                g_physics->addStaticBox(b.pos, sz, b.visible ? "level" : "boundary");
+                g_physics->addStaticBox(b.pos, sz, b.visible ? "level" : "boundary", b.visible ? b.material : -1);
             } else {
-                g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary");
+                g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary", b.visible ? b.material : -1);
             }
         }
         for (auto& pr : level_.props) {
             RigidBody rb;
+            rb.kind = pr.mass <= 0.0f ? BodyKind::Static : BodyKind::Dynamic;
             rb.shape = pr.shape == 1 ? BodyShape::Sphere : (pr.shape == 2 ? BodyShape::Cylinder : BodyShape::Box);
             rb.halfExtents = pr.size * 0.5f;
             rb.radius = std::max(pr.size.x, pr.size.z) * 0.5f;
@@ -261,14 +262,22 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
             else if (rb.shape == BodyShape::Cylinder) rb.halfExtents = Vec3(rb.radius, pr.size.y * 0.5f, rb.radius);
             rb.pos = pr.pos;
             rb.setMass(pr.mass);
-            rb.restitution = 0.15f; rb.friction = 0.65f;
+            rb.restitution = 0.12f; rb.friction = 0.72f;
+            rb.linearDamping = 0.10f; rb.angularDamping = 0.30f;
             rb.model = pr.model; rb.material = pr.texture;
             rb.color = Color(0.6f,0.6f,0.6f).rgb();
             rb.homePos = pr.pos;
+            if (rb.kind == BodyKind::Static) {
+                // Static props are part of the collision world: register their box so
+                // bullets and capsules hit them like any other solid geometry.
+                Vec3 sz = pr.shape == 1 ? Vec3(rb.radius * 2.0f) : pr.size;
+                g_physics->addStaticBox(pr.pos, sz, "prop", pr.material);
+            }
             g_physics->addBody(rb);
         }
         if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
         else g_physics->clearBounds();
+        g_physics->rebuildBroadphase();
     }
     LOGI_C("world", "loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
          (std::to_string(level_.terrain.nx) + "x" + std::to_string(level_.terrain.nz)) : std::string("no")) +
@@ -348,12 +357,32 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         }
     }
     // Static decorative models (trees, vehicles, towers): visual only, no collision.
+    // Frustum + distance culling: forest maps have 650+ trees and most of them are behind
+    // the camera or far past the fog wall, so skipping them saves hundreds of draws.
+    std::vector<Vec4> planes;
+    r.frustumPlanes(planes);
+    const Camera& cam = r.camera();
+    const float cullDist = std::max(level_.fogEnd, 120.0f) * 1.15f;
     for (auto& d : level_.decos) {
         if (d.model.empty()) continue;
+        Vec3 toCam = d.pos - cam.pos;
+        if (glm::dot(toCam, toCam) > cullDist * cullDist) continue;
+        const Model* mdl = models.load(d.model);
+        if (!mdl) continue;
+        // model-space bounds centre, rotated by yaw and scaled into world space
+        Vec3 bc = (mdl->boundsMin + mdl->boundsMax) * 0.5f * d.scale;
+        float cs = std::cos(d.yaw), sn = std::sin(d.yaw);
+        Vec3 wc = d.pos + Vec3(bc.x * cs + bc.z * sn, bc.y, -bc.x * sn + bc.z * cs);
+        float rad = mdl->boundRadius * d.scale;
+        bool cut = false;
+        for (const auto& pl : planes) {
+            if (pl.x * wc.x + pl.y * wc.y + pl.z * wc.z + pl.w < -rad) { cut = true; break; }
+        }
+        if (cut) continue;
         Mat4 m = glm::translate(glm::identity<Mat4>(), d.pos);
         if (d.yaw != 0.0f) m = glm::rotate(m, d.yaw, Vec3(0, 1, 0));
         if (d.scale != 1.0f) m = glm::scale(m, Vec3(d.scale));
-        if (const Model* mdl = models.load(d.model)) models.draw(mdl, m, Color(1, 1, 1, 1));
+        models.draw(mdl, m, Color(1, 1, 1, 1));
     }
     if (g_physics) {
         for (auto& rb : g_physics->bodies()) {
@@ -375,17 +404,23 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
     }
     // Contact shadows: emitted last so they multiply over the floor, buildings and props
     // already drawn in this pass and never get overdrawn by the geometry they belong to.
+    r.beginShadowBatch();
+    const float shadowRange = 90.0f;
     for (auto& b : level_.boxes) {
         if (!b.visible || !b.solid) continue;
         if (b.size.y < 1.2f || b.size.y > 60.0f) continue;
         if (std::max(b.size.x, b.size.z) > 40.0f) continue;
         float ground = b.pos.y - b.size.y * 0.5f;
         if (ground > 2.5f || ground < -2.0f) continue;
+        Vec3 toCam = b.pos - cam.pos;
+        if (glm::dot(toCam, toCam) > shadowRange * shadowRange) continue;
         float area = b.size.x * b.size.z;
         float k = std::min(0.55f, 0.22f + b.size.y * 0.045f + area * 0.004f);
         r.drawBoxGroundShadow(b.pos, b.size, b.yaw, k);
     }
-    // Trees, lamps and towers get a soft radial blob instead of a box shadow.
+    // Trees, lamps and towers get a soft blob instead of a box shadow. The blob sits on the
+    // ground at the object's base (the old code offset it up by half the object height,
+    // which floated the shadow in mid-air and let it bleed onto walls and roofs).
     for (auto& d : level_.decos) {
         if (d.model.empty()) continue;
         bool tree = d.model.find("tree") != std::string::npos;
@@ -393,11 +428,13 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         bool lamp = d.model.find("lamp") != std::string::npos || d.model.find("watchtower") != std::string::npos;
         if (!tree && !bush && !lamp) continue;
         if (d.pos.y > 4.0f) continue;                     // skip things sitting on roofs
+        Vec3 toCam = d.pos - cam.pos;
+        if (glm::dot(toCam, toCam) > shadowRange * shadowRange) continue;
         float rad = tree ? 1.6f * d.scale : (bush ? 0.9f * d.scale : 0.5f * d.scale);
-        float h = tree ? 7.0f * d.scale : (bush ? 1.2f * d.scale : 6.0f * d.scale);
-        r.drawBoxGroundShadow(d.pos + Vec3(0, h * 0.5f, 0), Vec3(rad * 2.0f, 0.6f, rad * 2.0f), 0.0f,
+        r.drawBoxGroundShadow(d.pos + Vec3(0, 0.3f, 0), Vec3(rad * 2.0f, 0.6f, rad * 2.0f), 0.0f,
                               tree ? 0.42f : (bush ? 0.28f : 0.24f));
     }
+    r.flushShadowBatch();
 }
 
 bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const {
@@ -408,11 +445,16 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
     bool hit = false;
     float best = len;
 
-    // static AABBs
+    // static AABBs (broadphase grid query: only the boxes the segment's bounds touch)
     if (g_physics) {
-        const auto& statics = g_physics->statics();
-        for (size_t si = 0; si < statics.size(); ++si) {
-            const auto& box = statics[si];
+        const auto& geom = g_physics->staticGeometry();
+        // Pad the query box slightly so grazing hits on a box face are never missed.
+        AABB seg{glm::min(a, b) - Vec3(0.02f), glm::max(a, b) + Vec3(0.02f)};
+        static thread_local std::vector<int> cand;
+        g_physics->queryStatics(seg, cand);
+        for (int si : cand) {
+            const auto& sb = geom[size_t(si)];
+            const auto& box = sb.box;
             float tmin = 0, tmax = best;
             Vec3 nrm(0,1,0);
             bool ok = true;
@@ -431,18 +473,9 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
             if (ok && tmin <= best) {
                 best = tmin; hit = true;
                 point = a + dir * tmin; normal = nrm;
-                // Look up the level box so the impact can pick the right decal/particles.
-                // Invisible boundary walls report material -1 (hard, no decals).
-                material = 0;
-                for (auto& lb : level_.boxes) {
-                    if (!lb.solid) continue;
-                    Vec3 lo = lb.pos - lb.size * 0.5f - Vec3(0.03f), hi = lb.pos + lb.size * 0.5f + Vec3(0.03f);
-                    if (point.x >= lo.x && point.x <= hi.x && point.y >= lo.y && point.y <= hi.y && point.z >= lo.z && point.z <= hi.z &&
-                        lb.pos.y - lb.size.y * 0.5f <= point.y) {
-                        material = lb.visible ? lb.material : -1;
-                        break;
-                    }
-                }
+                // The static record carries the surface material; invisible boundary
+                // walls report -1 so they leave no decals and make no impact sound.
+                material = sb.boundary ? -1 : sb.material;
                 if (body) *body = nullptr;
             }
         }
@@ -520,9 +553,13 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
     // every push-out stops overlapping anything.
     for (int iter = 0; iter < 4; ++iter) {
         bool any = false;
-        for (const auto& b : g_physics->statics()) {
+        AABB q{resolved - Vec3(radius + 0.1f, 0.0f, radius + 0.1f),
+               resolved + Vec3(radius + 0.1f, height + 0.1f, radius + 0.1f)};
+        std::vector<int> cand;
+        g_physics->queryStatics(q, cand);
+        for (int idx : cand) {
             Vec3 push;
-            if (capsuleVsAABB(resolved, radius, height, b, push)) {
+            if (capsuleVsAABB(resolved, radius, height, g_physics->staticGeometry()[size_t(idx)].box, push)) {
                 resolved += push;
                 any = true; collided = true;
             }
@@ -543,9 +580,12 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
 
 bool World::overlapsSolid(const Vec3& foot, float radius, float height) const {
     if (!g_physics) return false;
-    for (const auto& b : g_physics->statics()) {
+    AABB q{foot - Vec3(radius + 0.1f, 0.1f, radius + 0.1f), foot + Vec3(radius + 0.1f, height + 0.1f, radius + 0.1f)};
+    std::vector<int> cand;
+    g_physics->queryStatics(q, cand);
+    for (int idx : cand) {
         Vec3 push;
-        if (capsuleVsAABB(foot, radius, height, b, push)) return true;
+        if (capsuleVsAABB(foot, radius, height, g_physics->staticGeometry()[size_t(idx)].box, push)) return true;
     }
     return false;
 }
@@ -554,7 +594,11 @@ bool World::floorBelow(const Vec3& foot, float radius, float maxDrop, float& flo
     if (!g_physics) return false;
     bool found = false;
     float best = -1e9f;
-    for (const auto& b : g_physics->statics()) {
+    AABB q{Vec3(foot.x - radius, foot.y - maxDrop, foot.z - radius), Vec3(foot.x + radius, foot.y + 0.05f, foot.z + radius)};
+    std::vector<int> cand;
+    g_physics->queryStatics(q, cand);
+    for (int idx : cand) {
+        const auto& b = g_physics->staticGeometry()[size_t(idx)].box;
         // Must overlap horizontally
         if (foot.x + radius <= b.min.x || foot.x - radius >= b.max.x) continue;
         if (foot.z + radius <= b.min.z || foot.z - radius >= b.max.z) continue;
@@ -583,7 +627,11 @@ bool World::grounded(const Vec3& foot, float radius, float height, float tol) co
         if (g > -1e8f && std::abs(foot.y - g) <= tol + radius * 0.5f) return true;
     }
     if (!g_physics) return false;
-    for (const auto& b : g_physics->statics()) {
+    AABB q{Vec3(foot.x - radius, foot.y - tol - 0.05f, foot.z - radius), Vec3(foot.x + radius, foot.y + tol + 0.05f, foot.z + radius)};
+    std::vector<int> cand;
+    g_physics->queryStatics(q, cand);
+    for (int idx : cand) {
+        const auto& b = g_physics->staticGeometry()[size_t(idx)].box;
         if (foot.x + radius <= b.min.x + 0.001f || foot.x - radius >= b.max.x - 0.001f) continue;
         if (foot.z + radius <= b.min.z + 0.001f || foot.z - radius >= b.max.z - 0.001f) continue;
         if (b.max.y <= foot.y + tol && b.max.y >= foot.y - tol) return true;

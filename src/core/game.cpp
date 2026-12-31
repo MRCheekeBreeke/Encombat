@@ -232,6 +232,9 @@ bool Game::startMap(const std::string& name) {
         (void)gain;
         LOGD_C("audio", "footstep on " + surf);
     };
+    // Key 1/2 drops the gun in hand on the floor (physics body) and switches, so nothing
+    // in the player's hands ever disappears.
+    player_.onSwitchRequest = [this]() { dropAndSwitchWeapon(); };
     // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
     auto w1 = weaponLib_.create("AK-M82");
     auto w2 = weaponLib_.create("Kestrel .45");
@@ -261,6 +264,11 @@ bool Game::startMap(const std::string& name) {
 }
 
 void Game::spawnGroundWeapons() {
+    // Remove the bodies of any weapons from the previous map before clearing the list.
+    if (g_physics) {
+        for (auto& gw : groundWeapons_)
+            if (gw.hasBody) g_physics->removeBodyById(gw.bodyId, 1);
+    }
     groundWeapons_.clear();
     const auto& wdefs = world_.groundWeapons();
     for (size_t i = 0; i < wdefs.size(); ++i) {
@@ -269,7 +277,108 @@ void Game::spawnGroundWeapons() {
         gw.weapon.pos = wdefs[i].pos;
         gw.weapon.onGround = true;
         gw.bob = float(i) * 0.7f;
+        // Map-placed weapons are physical bodies too: they rest on whatever is underneath.
+        gw.weapon.vel = Vec3(0);
         groundWeapons_.push_back(gw);
+        spawnGroundWeaponBody(groundWeapons_.back());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Dropped weapons as physical objects
+// ---------------------------------------------------------------------------------------
+// Switching weapons or swapping a pickup used to just overwrite the slot, so the previous
+// gun vanished. Now the displaced weapon becomes a GroundWeapon backed by a RigidBody: it
+// leaves the hand with the player's velocity, tumbles, lands and can be picked up again.
+static void weaponBodySize(const WeaponDef* d, Vec3& halfExtents, float& mass) {
+    // Long guns are a long thin box, pistols a short one; mass scaled by class so a sniper
+    // rifle thuds down heavier than a sidearm.
+    switch (d ? d->cls : WeaponClass::AssaultRifle) {
+        case WeaponClass::Pistol:         halfExtents = Vec3(0.035f, 0.075f, 0.13f); mass = 1.1f; break;
+        case WeaponClass::MachinePistol:  halfExtents = Vec3(0.040f, 0.080f, 0.16f); mass = 1.4f; break;
+        case WeaponClass::PDW:            halfExtents = Vec3(0.035f, 0.070f, 0.30f); mass = 2.4f; break;
+        case WeaponClass::Shotgun:        halfExtents = Vec3(0.035f, 0.060f, 0.42f); mass = 3.4f; break;
+        case WeaponClass::Sniper:         halfExtents = Vec3(0.038f, 0.065f, 0.52f); mass = 5.0f; break;
+        case WeaponClass::LMG:            halfExtents = Vec3(0.050f, 0.090f, 0.46f); mass = 7.0f; break;
+        case WeaponClass::Launcher:       halfExtents = Vec3(0.070f, 0.070f, 0.50f); mass = 6.0f; break;
+        default:                          halfExtents = Vec3(0.035f, 0.070f, 0.36f); mass = 3.2f; break;
+    }
+}
+
+void Game::spawnGroundWeaponBody(GroundWeapon& gw) {
+    if (!g_physics) return;
+    const WeaponDef* d = weaponLib_.get(gw.weapon.defName);
+    Vec3 he; float mass = 3.0f;
+    weaponBodySize(d, he, mass);
+    RigidBody rb;
+    rb.shape = BodyShape::Box;
+    rb.halfExtents = he;
+    rb.setMass(mass);
+    rb.pos = gw.weapon.pos;
+    rb.orient = gw.weapon.orient;
+    rb.linVel = gw.weapon.vel;
+    rb.restitution = 0.14f;
+    rb.friction = 0.78f;
+    rb.linearDamping = 0.10f;
+    rb.angularDamping = 0.35f;
+    rb.model = d ? d->model : std::string();
+    rb.color = Color(0.22f, 0.24f, 0.27f).rgb();
+    rb.ownerKind = 1;                 // ground weapon
+    rb.ownerId = gw.weapon.uid ? gw.weapon.uid : uint32_t(groundWeapons_.size() + 1);
+    // uid collisions are possible across maps; find a free one
+    while (g_physics->bodyById(rb.ownerId, 1)) rb.ownerId++;
+    gw.bodyId = rb.ownerId;
+    g_physics->addBody(rb);
+    gw.hasBody = true;
+}
+
+size_t Game::dropWeapon(const WeaponInstance& w, const Vec3& pos, const Vec3& vel) {
+    GroundWeapon gw;
+    gw.weapon = w;
+    gw.weapon.pos = pos;
+    gw.weapon.vel = vel;
+    gw.weapon.onGround = false;
+    gw.active = true;
+    gw.bob = 0;
+    groundWeapons_.push_back(gw);
+    spawnGroundWeaponBody(groundWeapons_.back());
+    LOGC_I("game", "dropped " + gw.weapon.defName + " as body #" + std::to_string(gw.bodyId));
+    return groundWeapons_.size() - 1;
+}
+
+void Game::dropAndSwitchWeapon() {
+    WeaponInstance* a = player_.active();
+    if (!a) return;
+    WeaponInstance old = *a;
+    Camera c = player_.camera();
+    Vec3 right = c.right();
+    Vec3 p = player_.pos + Vec3(0, 0.95f, 0) + c.forward() * 0.45f + right * 0.28f;
+    Vec3 v = player_.vel * 0.85f + Vec3(0, 0.6f, 0) + right * 0.35f;
+    // Empty the hand, then let Player::switchWeapon move to the other slot (if any).
+    player_.hasWeapon[player_.activeSlot] = false;
+    player_.switchWeapon();
+    dropWeapon(old, p, v);
+    hud_.setMessage("ВЫБРОШЕНО: " + old.defName, now_);
+    audio_.play("snd/weapon_drop.ews", 0.55f);
+}
+
+void Game::giveWeaponDropping(const WeaponInstance& w, int slot) {
+    // Work out which slot the new gun lands in (Player::giveWeapon picks it the same way).
+    int s = slot;
+    if (s < 0 || s > 1) s = !player_.hasWeapon[0] ? 0 : (!player_.hasWeapon[1] ? 1 : player_.activeSlot);
+    bool displaced = player_.hasWeapon[s] && !player_.slots[s].identicalTo(w);
+    WeaponInstance old = player_.slots[s];
+    player_.giveWeapon(w, s);
+    if (displaced) {
+        // Drop forward and slightly down from the hands: the old gun falls in front of the
+        // player instead of teleporting to their feet.
+        Camera c = player_.camera();
+        Vec3 right = c.right();
+        Vec3 p = player_.pos + Vec3(0, 0.95f, 0) + c.forward() * 0.45f + right * 0.28f;
+        Vec3 v = player_.vel * 0.85f + Vec3(0, 0.6f, 0) + right * 0.35f;
+        dropWeapon(old, p, v);
+        hud_.setMessage("ВЫБРОШЕНО: " + old.defName, now_);
+        audio_.play("snd/weapon_drop.ews", 0.55f);
     }
 }
 
@@ -451,11 +560,13 @@ void Game::interactPickup() {
             }
             return;
         }
-        // Dissimilar weapon: own distinct instance; its magazine ammo is never inherited
-        if (!a || !player_.hasWeapon[1] || player_.active() == &player_.slots[player_.activeSlot]) {
-            player_.giveWeapon(gw.weapon, player_.hasWeapon[0] && player_.hasWeapon[1] ? player_.activeSlot : -1);
-        }
+        // Dissimilar weapon: own distinct instance; its magazine ammo is never inherited.
+        // The gun it replaces is dropped on the ground as a physical body, so the swap is
+        // visible instead of the old weapon evaporating.
+        if (gw.hasBody && g_physics) g_physics->removeBodyById(gw.bodyId, 1);
+        gw.hasBody = false;
         gw.active = false;
+        giveWeaponDropping(gw.weapon, player_.hasWeapon[0] && player_.hasWeapon[1] ? player_.activeSlot : -1);
         audio_.play("snd/pickup.ews");
         hud_.setMessage("ПОДОБРАНО: " + gd->name, now_);
         LOGC_I("game", "picked up " + gd->name);
@@ -629,13 +740,29 @@ void Game::render() {
         // Pass 0: world geometry, props, decals, particles and bullet impacts.
         r.beginPass(0);
         world_.render(r, *g_textureManager, *g_modelManager);
-        // ground weapons
+        // ground weapons: physical bodies. Position and orientation come from the rigid
+        // body (they fall, tumble and settle on the floor); a weapon placed in the map with
+        // no body yet keeps the old resting pose.
         for (auto& gw : groundWeapons_) {
             if (!gw.active) continue;
             const WeaponDef* d = weaponLib_.get(gw.weapon.defName);
             if (!d) continue;
             Mat4 m = glm::translate(glm::identity<Mat4>(), gw.weapon.pos + Vec3(0, 0.18f + std::sin(now_*2 + gw.bob)*0.02f, 0));
             m = glm::rotate(m, now_ * 0.4f + gw.bob, Vec3(0,1,0));
+            if (gw.hasBody && g_physics) {
+                // Sync the instance from its body (also used by the pickup prompt).
+                const RigidBody* rb = g_physics->bodyById(gw.bodyId, 1);
+                if (rb) {
+                    gw.weapon.pos = rb->pos;
+                    gw.weapon.orient = rb->orient;
+                    gw.weapon.vel = rb->linVel;
+                    gw.weapon.onGround = rb->grounded || rb->sleeping;
+                    // The mesh is modelled with the barrel down -Z and the origin at the
+                    // receiver, so the body's centre is the gun's centre of mass: draw it
+                    // straight from the body transform.
+                    m = rb->transform();
+                }
+            }
             const Model* model = g_modelManager->load(d->model);
             if (model) g_modelManager->draw(model, m);
             else r.drawBox(gw.weapon.pos + Vec3(0, 0.18f, 0), Vec3(0.12f, 0.14f, 0.55f), Color(0.25f,0.27f,0.30f));

@@ -7,6 +7,22 @@
 
 namespace enc {
 
+void SubMesh::prepare() {
+    size_t n = verts.size();
+    fPos.resize(n * 3); fNrm.resize(n * 3); fUV.resize(n * 2); fCol.resize(n * 3);
+    bool vc = false;
+    for (size_t i = 0; i < n; ++i) {
+        const Vertex& v = verts[i];
+        fPos[i*3] = v.pos.x; fPos[i*3+1] = v.pos.y; fPos[i*3+2] = v.pos.z;
+        fNrm[i*3] = v.normal.x; fNrm[i*3+1] = v.normal.y; fNrm[i*3+2] = v.normal.z;
+        fUV[i*2] = v.uv.x; fUV[i*2+1] = v.uv.y;
+        fCol[i*3] = v.color.x; fCol[i*3+1] = v.color.y; fCol[i*3+2] = v.color.z;
+        if (i > 0 && (v.color.x != verts[0].color.x || v.color.y != verts[0].color.y ||
+                      v.color.z != verts[0].color.z)) vc = true;
+    }
+    hasVC = vc;
+}
+
 void Model::computeBounds() {
     boundsMin = Vec3(1e9f); boundsMax = Vec3(-1e9f);
     for (auto& sm : submeshes) for (auto& v : sm.verts) {
@@ -14,6 +30,18 @@ void Model::computeBounds() {
         boundsMax = glm::max(boundsMax, v.pos);
     }
     if (boundsMin.x > boundsMax.x) boundsMin = boundsMax = Vec3(0);
+    Vec3 c = (boundsMin + boundsMax) * 0.5f;
+    boundRadius = glm::length(boundsMax - c);
+}
+
+bool Model::sphereCull(const Vec3& pos, float scale, const std::vector<Vec4>& planes) const {
+    Vec3 c = pos + Vec3(0, 0, 0);
+    float r = boundRadius * scale;
+    for (const auto& pl : planes) {
+        float d = pl.x * c.x + pl.y * c.y + pl.z * c.z + pl.w;
+        if (d < -r) return true;
+    }
+    return false;
 }
 
 bool ModelManager::init(const std::string& dataDir, TextureManager* tex) {
@@ -57,6 +85,7 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
         m.submeshes.push_back(std::move(sm));
     }
     m.computeBounds();
+    for (auto& sm : m.submeshes) sm.prepare();
     return true;
 }
 
@@ -75,41 +104,22 @@ void ModelManager::draw(const Model* m, const Mat4& model, const Color& tint) co
     if (!g_renderer) return;
     for (auto& sm : m->submeshes) {
         int n = int(sm.verts.size());
-        std::vector<float> verts(n * 3), norms(n * 3), uvs(n * 2);
-        for (int i = 0; i < n; ++i) {
-            verts[i*3] = sm.verts[i].pos.x; verts[i*3+1] = sm.verts[i].pos.y; verts[i*3+2] = sm.verts[i].pos.z;
-            norms[i*3] = sm.verts[i].normal.x; norms[i*3+1] = sm.verts[i].normal.y; norms[i*3+2] = sm.verts[i].normal.z;
-            uvs[i*2] = sm.verts[i].uv.x; uvs[i*2+1] = sm.verts[i].uv.y;
-        }
+        if (n == 0 || sm.fPos.empty()) continue;
         unsigned tex = 0;
         bool textured = !sm.texture.empty();
         if (textured && tex_) tex = tex_->get(sm.texture);
         Color c = tint;
-        // Per-vertex colours: a submesh can carry several tones (polymer / steel / wood).
-        // When present they multiply the model tint; the legacy single-colour path is kept
-        // for models whose vertices all share one colour.
-        std::vector<float> cols(n * 3);
-        bool vc = false;
-        for (int i = 0; i < n; ++i) {
-            cols[i*3] = sm.verts[i].color.x; cols[i*3+1] = sm.verts[i].color.y; cols[i*3+2] = sm.verts[i].color.z;
-            if (sm.verts[i].color.x != sm.verts[0].color.x || sm.verts[i].color.y != sm.verts[0].color.y ||
-                sm.verts[i].color.z != sm.verts[0].color.z) vc = true;
-        }
-        if (!vc && !sm.verts.empty() && (sm.verts[0].color.r + sm.verts[0].color.g + sm.verts[0].color.b > 0.001f))
+        if (!sm.hasVC && !sm.verts.empty() && (sm.verts[0].color.r + sm.verts[0].color.g + sm.verts[0].color.b > 0.001f))
             c = Color(tint.r * sm.verts[0].color.r, tint.g * sm.verts[0].color.g, tint.b * sm.verts[0].color.b, tint.a);
         bool card = false;
         if (textured && tex) {
             const Texture* ti = tex_->info(tex);
             card = ti && ti->hasAlpha;
         }
-        if (vc) {
-            g_renderer->drawMeshVC(verts.data(), n, textured ? uvs.data() : nullptr, norms.data(), cols.data(),
-                                   model, c, tex, textured);
-        } else if (card) {
-            g_renderer->drawMeshCard(verts.data(), n, uvs.data(), norms.data(), model, c, tex, textured);
-        } else {
-            g_renderer->drawMesh(verts.data(), n, textured ? uvs.data() : nullptr, norms.data(), model, c, tex, textured);
-        }
+        // Use the cached-buffer path: vertex buffers are uploaded to the GPU once per
+        // submesh and reused for every instance (trees, lamps, buildings, weapons).
+        g_renderer->drawMeshCached(sm.fPos.data(), n, textured ? sm.fUV.data() : nullptr, sm.fNrm.data(),
+                                   sm.hasVC ? sm.fCol.data() : nullptr, model, c, tex, textured, card);
     }
 }
 

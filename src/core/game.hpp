@@ -14,10 +14,16 @@
 
 namespace enc {
 
+// A weapon lying in the world. It is a first-class physical object (rigid body) rather
+// than a floating pickup: switching weapons or picking up a different gun drops the old one
+// and it tumbles, slides and settles on the ground. `bodyId`/`ownerId` link it to its
+// RigidBody in the physics world (ownerKind 1 = ground weapon).
 struct GroundWeapon {
     WeaponInstance weapon;
     bool active = true;
     float bob = 0;
+    uint32_t bodyId = 0;     // ownerId of the linked RigidBody (0 = not spawnable yet)
+    bool hasBody = false;
 };
 
 class Game {
@@ -46,6 +52,17 @@ public:
     WeaponLibrary& weapons() { return weaponLib_; }
     Menus& menus() { return menus_; }
     std::vector<GroundWeapon>& groundWeapons() { return groundWeapons_; }
+    // Drops a weapon into the world as a physical body (used on weapon switch and when
+    // swapping a picked-up gun for the one in hand). Returns the new ground entry's index.
+    size_t dropWeapon(const WeaponInstance& w, const Vec3& pos, const Vec3& vel);
+    // Gives `w` to the player and makes sure whatever it displaces ends up on the ground
+    // instead of vanishing.
+    void giveWeaponDropping(const WeaponInstance& w, int slot = -1);
+    void spawnGroundWeaponBody(GroundWeapon& gw);
+    // Key 1/2: put the gun in hand on the floor (as a physics body), then swap to the other
+    // slot — or pick up the other slot fresh. One gun in hand at a time: swapping leaves
+    // the previous one lying where it fell instead of it vanishing into a second slot.
+    void dropAndSwitchWeapon();
     void registerCommands();
     void applyCvars();
 

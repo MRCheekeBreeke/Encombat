@@ -1,3 +1,4 @@
+#include <set>
 #include "main.hpp"
 #include "core/game.hpp"
 #include "core/globals.hpp"
@@ -59,6 +60,41 @@ int main(int argc, char** argv) {
     check(wl.names(enc::WeaponClass::Launcher).size() == 8, "8 launchers");
     check(wl.attachmentCount() == 38, "attachment catalog complete (38 modules)");
     check(wl.create("AK-M82").uid != wl.create("AK-M82").uid, "weapons are distinct objects with unique UIDs");
+
+    // 2b. Unique models: every weapon and every attachment has its own mesh in the pack,
+    //     and every weapon carries its own authored attachment anchor table.
+    {
+        int uniqModels = 0, withMounts = 0;
+        std::set<std::string> modelPaths;
+        for (int ci = 0; ci < 8; ++ci) {
+            for (auto& nm : wl.names(enc::WeaponClass(ci))) {
+                const enc::WeaponDef* d = wl.get(nm);
+                if (!d) continue;
+                modelPaths.insert(d->model);
+                if (enc::g_modelManager->load(d->model)) uniqModels++;
+                if (d->mounts.size() == 5) withMounts++;
+            }
+        }
+        check(modelPaths.size() == 76, "each of the 76 weapons has its own model path");
+        check(uniqModels == 76, "all 76 weapon meshes load from the pack");
+        check(withMounts == 76, "all 76 weapons carry 5 per-weapon attachment anchors");
+        int attModels = 0;
+        std::set<std::string> attPaths;
+        for (auto& [k, v] : enc::g_script->attachDefs) {
+            const enc::AttachmentDef* a = wl.attachment(k);
+            if (!a) continue;
+            attPaths.insert(a->model);
+            if (enc::g_modelManager->load(a->model)) attModels++;
+            (void)v;
+        }
+        check(attPaths.size() == 38 && attModels == 38, "all 38 attachments have their own 3-D model");
+        // Per-weapon anchors really differ (a shared table would defeat the point).
+        enc::Vec3 a1, a2;
+        wl.get("AK-M82")->hasMount("optic", a1);
+        wl.get("M24-V2")->hasMount("optic", a2);
+        check(std::abs(a1.z - a2.z) > 0.0005f || std::abs(a1.y - a2.y) > 0.0005f,
+              "attachment anchors differ between weapons");
+    }
 
     // 3. Attachment effects & identity
     auto wBase = wl.create("AK-M82");
@@ -130,6 +166,41 @@ int main(int argc, char** argv) {
         int after = pl.reserve.count("5.56x45") ? pl.reserve["5.56x45"] : 0;
         check(after == before + 6, "F scavenges magazine ammo from same-class weapon");
         check(g2.groundWeapons()[0].weapon.magAmmo == 0, "scavenged magazine is emptied");
+    }
+
+    // 4c. Dropped weapons are physical bodies: switching leaves the old gun on the floor
+    //     (a RigidBody that falls under gravity) instead of deleting it.
+    {
+        auto& g2 = game;
+        g2.startMap("proving_ground");
+        g2.tick(1.0f/60.0f);
+        auto& pl = g2.player();
+        pl.giveWeapon(wl.create("AK-M82"), 0);
+        pl.giveWeapon(wl.create("M4-V3"), 1);
+        pl.activeSlot = 0;
+        size_t before = g2.groundWeapons().size();
+        int bodiesBefore = enc::g_physics ? enc::g_physics->bodyCount() : 0;
+        g2.dropAndSwitchWeapon();
+        check(g2.groundWeapons().size() == before + 1, "switching drops the old weapon as a ground item");
+        auto& dropped = g2.groundWeapons().back();
+        check(dropped.active && dropped.weapon.defName == "AK-M82", "dropped weapon keeps its identity");
+        check(dropped.hasBody && dropped.bodyId != 0, "dropped weapon has a linked rigid body");
+        if (enc::g_physics) {
+            check(enc::g_physics->bodyCount() == bodiesBefore + 1, "dropped weapon adds one physics body");
+            const enc::RigidBody* rb = enc::g_physics->bodyById(dropped.bodyId, 1);
+            check(rb != nullptr && rb->dynamic && rb->mass > 0.5f, "dropped weapon body is dynamic with real mass");
+            if (rb) check(rb->linVel.y > 0.0f || rb->pos.y > pl.pos.y + 0.5f, "dropped weapon leaves the hands, not the feet");
+        }
+        // Let it fall and settle: after two seconds it must be resting on the floor.
+        for (int i = 0; i < 120; ++i) g2.tick(1.0f/60.0f);
+        if (enc::g_physics) {
+            const enc::RigidBody* rb = enc::g_physics->bodyById(dropped.bodyId, 1);
+            check(rb && (rb->grounded || rb->sleeping || rb->linVel.y > -0.6f),
+                  "dropped weapon settles on the ground instead of falling forever");
+            check(dropped.weapon.pos.y < pl.pos.y + 1.2f, "dropped weapon ended up near floor level");
+        }
+        check(pl.hasWeapon[1] && pl.activeSlot == 1 && pl.active() && pl.active()->defName == "M4-V3",
+              "the other slot is now in hand");
     }
 
     // 5. 6DOF physics: falling box tilts and settles on ground

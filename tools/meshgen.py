@@ -403,3 +403,122 @@ def ridge(center, radius_x, radius_z, height, rings=5, segs=12, seed=7, color=(1
             tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), shade(a))
             tris += _tri(a, c, d, na, nc, nd, uv(a), uv(c), uv(d), shade(a))
     return tris
+
+
+# ------------------------------------------------------------------ helpers for detail
+def extrude_2d(pts, z0, z1, color=(1, 1, 1), cap=True, side_color=None, side_only=False, cap_color=None):
+    """Extrude a convex-ish 2D outline (list of (x,y), counter-clockwise) along Z.
+
+    Used for weapon silhouettes: receivers, stocks and handguards are extruded profiles
+    instead of stacked boxes, which is what makes a gun read as machined hardware rather
+    than a pile of bricks.
+    """
+    if len(pts) < 3:
+        return []
+    # ensure CCW
+    area = 0.0
+    for i in range(len(pts)):
+        x0, y0 = pts[i]; x1, y1 = pts[(i + 1) % len(pts)]
+        area += x0 * y1 - x1 * y0
+    if area < 0:
+        pts = list(reversed(pts))
+    n = len(pts)
+    tris = []
+    side_col = side_color if side_color is not None else color
+    cap_col = cap_color if cap_color is not None else color
+    # side quads
+    for i in range(n):
+        x0, y0 = pts[i]; x1, y1 = pts[(i + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        ln = math.hypot(dx, dy)
+        if ln < 1e-9:
+            continue
+        nx, ny = dy / ln, -dx / ln            # outward normal for CCW outline
+        a = (x0, y0, z0); b = (x1, y1, z0); c = (x1, y1, z1); d = (x0, y0, z1)
+        u0, u1 = 0.0, ln
+        nrm = (nx, ny, 0.0)
+        if not side_only:
+            tris += _tri(a, b, c, nrm, nrm, nrm, (u0, z0), (u1, z0), (u1, z1), side_col)
+            tris += _tri(a, c, d, nrm, nrm, nrm, (u0, z0), (u1, z1), (u0, z1), side_col)
+        else:
+            tris += _tri(a, b, c, nrm, nrm, nrm, (u0, z0), (u1, z0), (u1, z1), side_col)
+            tris += _tri(a, c, d, nrm, nrm, nrm, (u0, z0), (u1, z1), (u0, z1), side_col)
+    if cap:
+        # fan triangulation around the centroid (works for convex and mildly concave outlines)
+        cx = sum(p[0] for p in pts) / n
+        cy = sum(p[1] for p in pts) / n
+        for zz, nz in ((z1, (0, 0, 1)), (z0, (0, 0, -1))):
+            for i in range(n):
+                x0, y0 = pts[i]; x1, y1 = pts[(i + 1) % n]
+                p0 = (cx, cy, zz); p1 = (x0, y0, zz); p2 = (x1, y1, zz)
+                if nz[2] > 0:
+                    tris += _tri(p0, p1, p2, nz, nz, nz, (cx, cy), (x0, y0), (x1, y1), cap_col)
+                else:
+                    tris += _tri(p0, p2, p1, nz, nz, nz, (cx, cy), (x1, y1), (x0, y0), cap_col)
+    return tris
+
+
+def lathe(profile, axis='z', center=(0, 0, 0), segs=14, color=(1, 1, 1), uvscale=1.0, cap_start=True, cap_end=True):
+    """Surface of revolution around X, Y or Z from a (radius, along) profile list.
+
+    `profile` points: (r, t) where t runs along the axis. Used for barrels, muzzle brakes,
+    scope tubes, suppressors and grenade bodies (rounded tips instead of flat cylinders).
+    """
+    tris = []
+    cx, cy, cz = center
+    n = len(profile)
+    def P(r, t, ang):
+        ca, sa = math.cos(ang), math.sin(ang)
+        if axis == 'z':
+            return (cx + r * ca, cy + r * sa, cz + t)
+        if axis == 'y':
+            return (cx + r * ca, cz + r * sa, cy + t)
+        return (cx + t, cy + r * ca, cz + r * sa)
+    def N(r, t, ang):
+        ca, sa = math.cos(ang), math.sin(ang)
+        if axis == 'z':
+            return (ca, sa, 0.0)
+        if axis == 'y':
+            return (ca, 0.0, sa)
+        return (0.0, ca, sa)
+    for i in range(n - 1):
+        r0, t0 = profile[i]; r1, t1 = profile[i + 1]
+        for s in range(segs):
+            a0 = s / float(segs) * 2.0 * math.pi
+            a1 = (s + 1) / float(segs) * 2.0 * math.pi
+            p00 = P(r0, t0, a0); p01 = P(r0, t0, a1)
+            p10 = P(r1, t1, a0); p11 = P(r1, t1, a1)
+            n00 = N(r0, t0, a0); n01 = N(r0, t0, a1)
+            n10 = N(r1, t1, a0); n11 = N(r1, t1, a1)
+            uv00 = (t0 * uvscale, a0 * 0.35); uv01 = (t0 * uvscale, a1 * 0.35)
+            uv10 = (t1 * uvscale, a0 * 0.35); uv11 = (t1 * uvscale, a1 * 0.35)
+            tris += _tri(p00, p01, p11, n00, n01, n11, uv00, uv01, uv11, color)
+            tris += _tri(p00, p11, p10, n00, n11, n10, uv00, uv11, uv10, color)
+    if cap_start and profile[0][0] > 1e-5:
+        r, t = profile[0]
+        nrm = (0, 0, -1) if axis == 'z' else ((0, -1, 0) if axis == 'y' else (-1, 0, 0))
+        c = P(0.0, t, 0.0)
+        for s in range(segs):
+            a0 = s / float(segs) * 2.0 * math.pi
+            a1 = (s + 1) / float(segs) * 2.0 * math.pi
+            p0 = P(r, t, a0); p1 = P(r, t, a1)
+            tris += _tri(c, p1, p0, nrm, nrm, nrm, (0, 0), (1, 0), (0, 1), color)
+    if cap_end and profile[-1][0] > 1e-5:
+        r, t = profile[-1]
+        nrm = (0, 0, 1) if axis == 'z' else ((0, 1, 0) if axis == 'y' else (1, 0, 0))
+        c = P(0.0, t, 0.0)
+        for s in range(segs):
+            a0 = s / float(segs) * 2.0 * math.pi
+            a1 = (s + 1) / float(segs) * 2.0 * math.pi
+            p0 = P(r, t, a0); p1 = P(r, t, a1)
+            tris += _tri(c, p0, p1, nrm, nrm, nrm, (0, 0), (0, 1), (1, 0), color)
+    return tris
+
+
+def tube(p0, p1, radius, segs=12, color=(1, 1, 1), uvscale=1.0, cap=True):
+    """Hollow ring / cylinder sleeve between two points (used for sight windows, rails)."""
+    dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+    ln = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if ln < 1e-6:
+        return []
+    return cyl(p0, p1, radius, radius, segs, color, uvscale, caps=cap)
