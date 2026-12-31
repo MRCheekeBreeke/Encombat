@@ -86,7 +86,9 @@ public:
         std::string underbarrel;
         int zoom = 1;
     };
-    Effective effective(const WeaponInstance& w) const;
+    // `stowedSlot` (optional): the module the player put away with key "3". It is skipped
+    // for stat modification and reported as absent, so stowing a module has a visible effect.
+    Effective effective(const WeaponInstance& w, int stowedSlot = -1) const;
     size_t weaponCount() const { return weapons_.size(); }
     size_t attachmentCount() const { return attachments_.size(); }
 private:

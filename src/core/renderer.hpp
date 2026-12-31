@@ -40,6 +40,13 @@ public:
     void drawMesh(const float* verts, int vertCount, const float* uvs, const float* normals,
                   const Mat4& model, const Color& tint, unsigned texId, bool textured);
     void drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId = 0, bool textured = false);
+    // Box rotated around the Y axis with UVs in world units (so any rotation still tiles).
+    // Used for trees/logs/rocks scattered on terrain, where axis-aligned boxes look stamped.
+    void drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId = 0, bool textured = false);
+    // Box in an arbitrary parent space (model matrix), e.g. an attachment rigidly attached to
+    // the weapon view model: it follows every rotation of the weapon and the camera.
+    void drawBoxModel(const Vec3& localCenter, const Vec3& size, const Mat4& model, const Color& color,
+                      unsigned texId = 0, bool textured = false);
     void drawLine(const Vec3& a, const Vec3& b, const Color& color);
     void drawQuad3D(const Vec3& center, const Vec3& right, const Vec3& up, float w, float h, const Color& color, unsigned texId = 0);
 
@@ -50,6 +57,8 @@ public:
     void drawImageUV2D(float x, float y, float w, float h, unsigned texId,
                        float u0, float v0, float u1, float v1, const Color& tint = Color(1,1,1,1));
     void drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom);
+    // Filled convex polygon in screen space (minimap shapes, rotated footprints, arrows).
+    void drawPoly2D(const Vec2* pts, int count, const Color& color);
 
     // post / fx
     void setNightVision(bool on);

@@ -43,6 +43,19 @@ struct Player {
     float reloadTimer = 0, fireCooldown = 0, recoilPitch = 0, recoilYaw = 0;
     float adsBlend = 0, bobPhase = 0, meleeTimer = 0;
     bool nightVision = false;
+    // Key "3": cycles which weapon module is fitted/active — Off -> Muzzle -> Optic ->
+    // Magazine -> Grip -> Underbarrel -> Off. Only modules the gun allows are cycled;
+    // Off means the module is detached from the model (and its stats are not applied
+    // while it is stowed, so the toggle is visible and gameplay-meaningful).
+    // Key "3": switch the trigger to the underbarrel module fitted on the active weapon
+    // (shotgun / grenade launcher / flamethrower). Toggles between the host weapon and
+    // the module; the module recharges its shells automatically.
+    bool underbarrelActive = false;
+    const AttachmentDef* underbarrelModule(const WeaponLibrary& lib) const;
+    bool toggleUnderbarrel(const WeaponLibrary& lib);   // key 3, returns true if toggled
+    int wModuleAmmo = 0, moduleCap = 0;
+    float moduleRegen = 0, moduleCooldown = 0;
+    void fireModule(const WeaponLibrary& lib, Ballistics& ball, class ParticleSystem* fx, class AudioEngine& audio);
     int fragCount = 4, flashCount = 2;
     std::map<std::string, int> reserve;   // ammoName -> reserve rounds
     WeaponInstance slots[2];

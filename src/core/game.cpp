@@ -16,6 +16,8 @@ namespace fs = std::filesystem;
 
 // Shared with player.cpp (which pushes thrown grenades into it)
 std::vector<Grenade>* g_grenades = nullptr;
+// Shared with hud.cpp (minimap shows pickups on the ground)
+std::vector<GroundWeapon>* g_groundWeapons = nullptr;
 
 void Game::updateConsoleFromLog(Log::Level lvl, const std::string& line) {
     // Mirror every engine log line into the in-game console so warnings/errors are visible
@@ -68,6 +70,7 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     g_audio = new AudioEngine();
     g_audio->init(dataDir_);
     g_grenades = &grenades_;
+    g_groundWeapons = &groundWeapons_;
 
     if (!dedicated) {
         g_renderer = new Renderer();
@@ -99,6 +102,7 @@ void Game::shutdown() {
     delete g_textureManager; g_textureManager = nullptr;
     delete g_renderer; g_renderer = nullptr;
     g_grenades = nullptr;
+    g_groundWeapons = nullptr;
     LOGI("shutdown complete", "core");
     // Drop the console sink before the Game object dies: the window/renderer retry path
     // logs (window creation) after a failed init, and a stale sink would call into a

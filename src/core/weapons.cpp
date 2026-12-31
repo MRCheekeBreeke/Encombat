@@ -158,7 +158,7 @@ WeaponInstance WeaponLibrary::create(const std::string& defName, const std::vect
     w.magAmmo = e.magSize;
     return w;
 }
-WeaponLibrary::Effective WeaponLibrary::effective(const WeaponInstance& w) const {
+WeaponLibrary::Effective WeaponLibrary::effective(const WeaponInstance& w, int stowedSlot) const {
     Effective e;
     const WeaponDef* d = get(w.defName);
     if (d) {
@@ -168,6 +168,7 @@ WeaponLibrary::Effective WeaponLibrary::effective(const WeaponInstance& w) const
     for (auto& a : w.attachments) {
         const AttachmentDef* ad = attachment(a);
         if (!ad) continue;
+        if (stowedSlot >= 0 && int(ad->slot) == stowedSlot) continue;
         e.spread *= ad->spreadMult; e.adsSpread *= ad->spreadMult;
         e.recoil *= ad->recoilMult; e.adsTimeMult *= ad->adsTimeMult;
         e.velocityMult *= ad->velocityMult;

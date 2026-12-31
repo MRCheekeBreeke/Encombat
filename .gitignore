@@ -14,3 +14,4 @@ __pycache__/
 
 # local cross-build dir
 build-win64/
+data/encombat.log.previous

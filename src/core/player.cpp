@@ -52,6 +52,8 @@ void Player::giveWeapon(const WeaponInstance& w, int slot) {
     hasWeapon[s] = true;
     activeSlot = s;
     reloadTimer = 0; reloading = false;
+    underbarrelActive = false;
+    wModuleAmmo = 0; moduleRegen = 0; moduleCooldown = 0; moduleCap = 0;
 }
 
 void Player::switchWeapon() {
@@ -59,6 +61,8 @@ void Player::switchWeapon() {
     activeSlot = 1 - activeSlot;
     reloadTimer = 0; reloading = false;
     ads = false;
+    underbarrelActive = false;          // the other gun starts on its own trigger
+    wModuleAmmo = 0; moduleRegen = 0; moduleCooldown = 0; moduleCap = 0;
 }
 
 bool Player::reload(const WeaponLibrary& lib) {
@@ -90,12 +94,63 @@ void Player::takeDamage(float amount, float now, ParticleSystem* fx) {
     }
 }
 
+void Player::fireModule(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx, AudioEngine& audio) {
+    const AttachmentDef* m = underbarrelModule(lib);
+    if (!m) return;
+    Camera c = camera();
+    Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
+    Vec3 muzzle = c.pos + fwd * 0.50f + right * (adsBlend > 0.5f ? 0.0f : 0.14f) - up * 0.16f;
+    wModuleAmmo--;                 // reloaded slowly by Player::update
+    moduleCooldown = 0.85f;        // one shell at a time; works for all three module kinds
+    if (m->underbarrel == "shotgun") {
+        for (int i = 0; i < 8; ++i) {
+            Vec3 dir = glm::normalize(fwd + right * randf(-0.06f, 0.06f) + up * randf(-0.06f, 0.06f));
+            AmmoType a; a.name = "12/70"; a.caliberMM = 18.5f; a.muzzleVelocity = 400.0f;
+            a.massGrams = 32.0f; a.dragCoeff = 0.004f; a.damage = 15.0f;
+            ball.fire(muzzle, dir, a, id);
+        }
+        audio.play("snd/gunshot.ews", 0.9f, 0.82f);
+        recoilPitch += 0.045f;
+    } else if (m->underbarrel == "grenade") {
+        // Lofted 40mm grenade: high arc, slower velocity, lands ~40-90 m out.
+        AmmoType a; a.name = "40mm"; a.caliberMM = 40.0f; a.muzzleVelocity = 76.0f;
+        a.massGrams = 230.0f; a.dragCoeff = 0.002f; a.damage = 90.0f;
+        ball.fire(muzzle, glm::normalize(fwd + up * 0.085f), a, id);
+        audio.play("snd/gunshot.ews", 0.8f, 0.55f);
+        recoilPitch += 0.06f;
+        if (fx) for (int i = 0; i < 4; ++i) fx->spawn(ParticleKind::Smoke, muzzle, fwd * randf(1, 3), 0.5f);
+    } else {   // flamethrower
+        for (int i = 0; i < 3; ++i) {
+            Vec3 dir = glm::normalize(fwd + right * randf(-0.05f, 0.05f) + up * randf(-0.03f, 0.06f));
+            AmmoType a; a.name = "flame"; a.caliberMM = 0.0f; a.muzzleVelocity = 24.0f;
+            a.massGrams = 10.0f; a.dragCoeff = 0.02f; a.damage = 18.0f;
+            ball.fire(muzzle, dir, a, id);
+        }
+        if (fx) for (int i = 0; i < 5; ++i)
+            fx->spawn(ParticleKind::Fire, muzzle + fwd * randf(0.2f, 1.2f), fwd * randf(6, 14) + Vec3(randf(-1,1), randf(0,1.5f), randf(-1,1)), 0.8f);
+        audio.play("snd/flamer.ews", 0.55f, 0.9f);
+        recoilPitch += 0.012f;
+    }
+    if (fx && m->underbarrel != "flamethrower") fx->spawnMuzzleFlash(muzzle, fwd);
+    bobPhase += 0.5f;
+}
+
 void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx, AudioEngine& audio, float now) {
     (void)now;
     WeaponInstance* w = active();
     if (!w || reloading || fireCooldown > 0) return;
     const WeaponDef* d = lib.get(w->defName);
     if (!d) return;
+    // Key "3" switched the trigger to the underbarrel module: fire that instead of the
+    // host weapon until the player switches back.
+    if (underbarrelActive) {
+        const AttachmentDef* m = underbarrelModule(lib);
+        if (m) {
+            if (moduleCooldown <= 0 && wModuleAmmo > 0) fireModule(lib, ball, fx, audio);
+            return;
+        }
+        underbarrelActive = false;
+    }
     if (w->magAmmo <= 0) { reload(lib); return; }
     w->magAmmo--;
     fireCooldown = 60.0f / float(d->fireRateRPM);
@@ -148,6 +203,21 @@ void Player::update(float dt, float now, Input& input, World& world,
     recoilPitch = lerpf(recoilPitch, 0.0f, std::min(1.0f, dt * 9.0f));
     recoilYaw = lerpf(recoilYaw, 0.0f, std::min(1.0f, dt * 9.0f));
     meleeTimer = std::max(0.0f, meleeTimer - dt);
+    moduleCooldown = std::max(0.0f, moduleCooldown - dt);
+    // Underbarrel modules (shotgun / grenade launcher / flamethrower) recharge one round
+    // every 1.6 s up to their capacity; no manual reload for the module.
+    {
+        const AttachmentDef* m = underbarrelModule(lib);
+        if (!m) underbarrelActive = false;
+        int cap = m ? (m->underbarrel == "shotgun" ? 4 : (m->underbarrel == "grenade" ? 2 : 4)) : 0;
+        moduleCap = cap;
+        if (wModuleAmmo > cap) wModuleAmmo = cap;
+        if (cap > 0 && wModuleAmmo < cap) {
+            moduleRegen += dt;
+            if (moduleRegen >= 1.6f) { moduleRegen = 0; wModuleAmmo++; }
+        } else moduleRegen = 0;
+        if (cap == 0) wModuleAmmo = 0;
+    }
 
     // CoD health regen after 5s out of combat
     if (health < maxHealth && now - lastDamageTime > 5.0f)
@@ -236,6 +306,7 @@ void Player::update(float dt, float now, Input& input, World& world,
         if (allowInput) {
             ads = input.mouseDown(MouseBtn::Right);
             if (input.pressed(Key::Num1) || input.pressed(Key::Num2)) switchWeapon();
+            if (input.pressed(Key::Num3)) toggleUnderbarrel(lib);
             if (input.pressed(Key::R)) reload(lib);
             if (input.pressed(Key::G)) throwGrenade(false, fx);
             if (input.pressed(Key::Q)) throwGrenade(true, fx);
@@ -323,6 +394,7 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (allowInput) {
         ads = input.mouseDown(MouseBtn::Right) && !sprinting;
         if (input.pressed(Key::Num1) || input.pressed(Key::Num2)) switchWeapon();
+        if (input.pressed(Key::Num3)) toggleUnderbarrel(lib);
         if (input.pressed(Key::R)) reload(lib);
         if (input.pressed(Key::G)) throwGrenade(false, fx);
         if (input.pressed(Key::Q)) throwGrenade(true, fx);
@@ -339,39 +411,123 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (glm::length(Vec2(vel.x, vel.z)) > 0.5f && onGround) bobPhase += dt * (sprinting ? 13 : 9);
 }
 
+const AttachmentDef* Player::underbarrelModule(const WeaponLibrary& lib) const {
+    WeaponInstance* w = const_cast<Player*>(this)->active();
+    if (!w) return nullptr;
+    for (auto& a : w->attachments) {
+        const AttachmentDef* ad = lib.attachment(a);
+        if (ad && ad->slot == AttachSlot::Underbarrel && !ad->underbarrel.empty()) return ad;
+    }
+    return nullptr;
+}
+
+bool Player::toggleUnderbarrel(const WeaponLibrary& lib) {
+    const AttachmentDef* m = underbarrelModule(lib);
+    if (!m) { underbarrelActive = false; return false; }     // nothing fitted to switch to
+    underbarrelActive = !underbarrelActive;
+    return true;
+}
+
 void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& tex,
                              const WeaponLibrary& lib, float aspect) const {
     WeaponInstance* w = const_cast<Player*>(this)->active();
     if (!w) return;
     const WeaponDef* d = lib.get(w->defName);
     if (!d) return;
-    // View-model rendered in camera space, then transformed by inverse view? Simpler:
-    // build a world transform offset from camera eye along forward/right/up.
+
+    // The view model lives in a rigid "weapon space" bolted to the camera. The gun mesh AND
+    // every attachment share the same viewModel matrix, so modules follow the weapon through
+    // every camera pitch/yaw, bob and reload as one solid piece (they used to be drawn as
+    // separate world-space boxes that drifted away from the gun when the camera turned).
+    // Weapon space: +X = right, +Y = up, -Z = forward (the barrel points down -Z).
     Camera c = camera();
     Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
     float bob = std::sin(bobPhase) * 0.006f * (1.0f - adsBlend);
     Vec3 base = c.pos + fwd * (0.62f + adsBlend * 0.06f)
               + right * (0.22f - adsBlend * 0.22f) - up * (0.21f - adsBlend * 0.05f)
               + right * bob - up * (reloading ? 0.15f : 0.0f);
-    Mat4 orient = glm::lookAt(Vec3(0), fwd, up);
-    Mat4 m = glm::translate(glm::identity<Mat4>(), base) * glm::inverse(orient);
-    // Viewmodel scale: gun meshes are authored ~1 m long; 0.5 gives a believable on-screen size.
-    m = m * glm::scale(glm::identity<Mat4>(), Vec3(0.40f));
+    Mat4 basis = Mat4(1.0f);
+    basis[0] = Vec4(right, 0);
+    basis[1] = Vec4(up, 0);
+    basis[2] = Vec4(-fwd, 0);
+    basis[3] = Vec4(base, 1);
+    const float scale = 0.40f;
+    Mat4 vm = basis * glm::scale(Mat4(1.0f), Vec3(scale));
+    if (reloading) vm = vm * glm::rotate(Mat4(1.0f), -0.35f, Vec3(1, 0, 0));
+
+    // Attachment positions are derived from the actual mesh bounds (barrel tip / receiver
+    // top / magazine well), so a rail module sits on the gun instead of floating in space.
     const Model* model = models.load(d->model);
+    Vec3 bmin(-0.03f, -0.05f, -0.35f), bmax(0.03f, 0.05f, 0.35f);
+    if (model) { bmin = model->boundsMin; bmax = model->boundsMax; }
+    const float zFront = bmin.z, zRear = bmax.z;
+    const float len = zRear - zFront;
+    const float yTop = bmax.y, yBot = bmin.y;
+    // Class-specific mounting rails. Pistols carry no fore-end rail (underbarrel has nothing
+    // to sit on), long guns do.
+    const bool pistol = d->cls == WeaponClass::Pistol || d->cls == WeaponClass::MachinePistol;
+
     if (model) {
-        models.draw(model, m, Color(1.55f,1.55f,1.60f,1));
+        models.draw(model, vm, Color(1.55f, 1.55f, 1.60f, 1));
     } else {
-        r.drawBox(base, Vec3(0.06f, 0.09f, 0.55f), Color(0.22f,0.24f,0.26f));
-        r.drawBox(base + fwd * 0.35f, Vec3(0.025f, 0.025f, 0.3f), Color(0.1f));
+        r.drawBoxModel(Vec3(0, 0, 0), Vec3(0.06f, 0.09f, len), vm, Color(0.22f, 0.24f, 0.26f));
     }
-    // attachments visual indicators
+
+    auto mountPos = [&](AttachSlot sl) -> Vec3 {
+        switch (sl) {
+            case AttachSlot::Muzzle:     return Vec3(0, 0.005f, zFront - 0.055f);
+            case AttachSlot::Optic:      return Vec3(0, yTop + 0.028f, zFront + len * 0.34f);
+            case AttachSlot::Magazine:   return Vec3(0, yBot - 0.06f, zFront + len * 0.44f);
+            case AttachSlot::Grip:       return Vec3(0, yBot - 0.045f, zFront + len * 0.72f);
+            case AttachSlot::Underbarrel:return Vec3(0, yBot - 0.045f, zFront + len * 0.22f);
+        }
+        return Vec3(0);
+    };
+    auto mountSize = [&](AttachSlot sl) -> Vec3 {
+        switch (sl) {
+            case AttachSlot::Muzzle:     return Vec3(0.045f, 0.045f, 0.15f);
+            case AttachSlot::Optic:      return Vec3(0.05f, 0.05f, 0.17f);
+            case AttachSlot::Magazine:   return Vec3(0.05f, 0.16f, 0.075f);
+            case AttachSlot::Grip:       return Vec3(0.035f, 0.09f, 0.045f);
+            case AttachSlot::Underbarrel:return Vec3(0.055f, 0.055f, 0.26f);
+        }
+        return Vec3(0.04f);
+    };
+    auto mountColor = [&](const AttachmentDef* ad, bool active) -> Color {
+        if (ad->slot == AttachSlot::Optic && ad->thermal) return active ? Color(0.16f, 0.62f, 0.58f) : Color(0.10f, 0.36f, 0.36f);
+        if (ad->slot == AttachSlot::Underbarrel) {
+            if (ad->underbarrel == "grenade") return active ? Color(0.42f, 0.38f, 0.22f) : Color(0.28f, 0.26f, 0.17f);
+            if (ad->underbarrel == "flamethrower") return active ? Color(0.33f, 0.30f, 0.22f) : Color(0.22f, 0.20f, 0.16f);
+            return active ? Color(0.30f, 0.33f, 0.26f) : Color(0.20f, 0.22f, 0.18f);
+        }
+        float g = active ? 0.30f : 0.15f;
+        return Color(g, g + 0.01f, g + 0.02f);
+    };
+
+    // Every fitted attachment is bolted to the gun; the underbarrel module is highlighted
+    // while it is the active trigger target (key "3").
     for (auto& a : w->attachments) {
         const AttachmentDef* ad = lib.attachment(a);
         if (!ad) continue;
-        Vec3 off = base + fwd * (ad->slot == AttachSlot::Muzzle ? 0.30f : (ad->slot == AttachSlot::Optic ? 0.0f : 0.05f));
-        off += up * (ad->slot == AttachSlot::Optic ? 0.06f : -0.03f);
-        r.drawBox(off, Vec3(0.035f, 0.035f, ad->slot == AttachSlot::Muzzle ? 0.14f : 0.05f),
-                  ad->thermal ? Color(0.1f,0.4f,0.4f) : Color(0.12f,0.13f,0.15f));
+        bool active = underbarrelActive && ad->slot == AttachSlot::Underbarrel;
+        Vec3 lp = mountPos(ad->slot);
+        Vec3 ls = mountSize(ad->slot);
+        if (ad->slot == AttachSlot::Underbarrel && pistol) {
+            // No fore-end rail on pistols: the module hangs under the dust cover.
+            lp.z = zFront + len * 0.30f;
+            ls.z = std::min(ls.z, len * 0.42f);
+        }
+        r.drawBoxModel(lp, ls, vm, mountColor(ad, active));
+        // Extra cues so module types read apart at a glance.
+        if (ad->slot == AttachSlot::Underbarrel) {
+            r.drawBoxModel(lp + Vec3(0, -0.012f, -ls.z * 0.55f), Vec3(0.032f, 0.032f, ls.z * 0.5f), vm,
+                           Color(0.09f, 0.09f, 0.10f));
+            if (ad->underbarrel == "grenade")
+                r.drawBoxModel(lp + Vec3(0, 0.045f, -ls.z * 0.12f), Vec3(0.045f, 0.035f, 0.07f), vm, Color(0.12f, 0.12f, 0.10f));
+        }
+        if (ad->slot == AttachSlot::Optic) {
+            r.drawBoxModel(lp + Vec3(0, 0.012f, -ls.z * 0.5f), Vec3(0.034f, 0.034f, 0.03f), vm, Color(0.05f, 0.05f, 0.06f));
+        }
     }
     (void)tex; (void)aspect;
 }

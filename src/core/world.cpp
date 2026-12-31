@@ -22,6 +22,72 @@ static std::vector<uint8_t> readLevelFile(const std::string& dataDir, const std:
     return raw;
 }
 
+float Terrain::heightAt(float x, float z) const {
+    if (!present || nx < 2 || nz < 2) return -1e9f;
+    float fx = (x - originX) / cell, fz = (z - originZ) / cell;
+    if (fx < 0.0f || fz < 0.0f || fx > float(nx - 1) || fz > float(nz - 1)) return -1e9f;
+    int ix = int(fx), iz = int(fz);
+    if (ix >= nx - 1) ix = nx - 2;
+    if (iz >= nz - 1) iz = nz - 2;
+    float tx = fx - float(ix), tz = fz - float(iz);
+    float h00 = heights[size_t(iz) * nx + ix];
+    float h10 = heights[size_t(iz) * nx + ix + 1];
+    float h01 = heights[size_t(iz + 1) * nx + ix];
+    float h11 = heights[size_t(iz + 1) * nx + ix + 1];
+    return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), tz);
+}
+
+Vec3 Terrain::normalAt(float x, float z) const {
+    float hx = heightAt(x + cell, z), hx2 = heightAt(x - cell, z);
+    float hz = heightAt(x, z + cell), hz2 = heightAt(x, z - cell);
+    if (hx < -1e8f) hx = heightAt(x, z);
+    if (hx2 < -1e8f) hx2 = hx;
+    if (hz < -1e8f) hz = heightAt(x, z);
+    if (hz2 < -1e8f) hz2 = hz;
+    return glm::normalize(Vec3(-(hx - hx2) / (2.0f * cell), 1.0f, -(hz - hz2) / (2.0f * cell)));
+}
+
+void Terrain::buildMesh() {
+    meshVerts.clear(); meshUVs.clear(); meshNorms.clear();
+    rockVerts.clear(); rockUVs.clear(); rockNorms.clear();
+    if (!present || nx < 2 || nz < 2) return;
+    normals.assign(size_t(nx) * nz * 3, 0.0f);
+    for (int z = 0; z < nz; ++z) for (int x = 0; x < nx; ++x) {
+        Vec3 n = normalAt(originX + x * cell, originZ + z * cell);
+        size_t i = (size_t(z) * nx + x) * 3;
+        normals[i] = n.x; normals[i + 1] = n.y; normals[i + 2] = n.z;
+    }
+    // Steep triangles (average vertex normal pointing sideways) use the rock texture.
+    auto isSteep = [&](int x0, int z0, int x1, int z1, int x2, int z2) {
+        if (texture2.empty()) return false;
+        float ny = (normals[(size_t(z0) * nx + x0) * 3 + 1] + normals[(size_t(z1) * nx + x1) * 3 + 1] +
+                    normals[(size_t(z2) * nx + x2) * 3 + 1]) / 3.0f;
+        return ny < 0.80f;
+    };
+    auto emit = [&](int x0, int z0, int x1, int z1, int x2, int z2) {
+        bool rock = isSteep(x0, z0, x1, z1, x2, z2);
+        auto& V = rock ? rockVerts : meshVerts;
+        auto& U = rock ? rockUVs : meshUVs;
+        auto& N = rock ? rockNorms : meshNorms;
+        int xs[3] = {x0, x1, x2}, zs[3] = {z0, z1, z2};
+        for (int k = 0; k < 3; ++k) {
+            size_t i = size_t(zs[k]) * nx + xs[k];
+            V.push_back(originX + xs[k] * cell);
+            V.push_back(heights[i]);
+            V.push_back(originZ + zs[k] * cell);
+            U.push_back((originX + xs[k] * cell) / tile);
+            U.push_back((originZ + zs[k] * cell) / tile);
+            N.push_back(normals[i * 3]);
+            N.push_back(normals[i * 3 + 1]);
+            N.push_back(normals[i * 3 + 2]);
+        }
+    };
+    for (int z = 0; z + 1 < nz; ++z) for (int x = 0; x + 1 < nx; ++x) {
+        emit(x, z, x, z + 1, x + 1, z);
+        emit(x + 1, z, x, z + 1, x + 1, z + 1);
+    }
+}
+
 bool World::load(const std::string& dataDir, const std::string& mapName) {
     Archive* ar = g_textureManager ? &g_textureManager->archive() : nullptr;
     std::vector<uint8_t> raw = readLevelFile(dataDir, mapName, ar);
@@ -37,7 +103,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version < 1 || version > 2) { LOGE("unsupported level version " + std::to_string(version)); return false; }
+    if (version < 1 || version > 4) { LOGE("unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -68,6 +134,31 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         level_.skyTex = level_.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
     }
 
+    if (version >= 3) {
+        uint32_t hasTerrain = u32();
+        if (hasTerrain) {
+            Terrain& t = level_.terrain;
+            t.present = true;
+            t.originX = f32(); t.originZ = f32();
+            t.cell = f32();
+            t.nx = int(u32()); t.nz = int(u32());
+            t.texture = str();
+            t.texture2 = str();
+            t.tile = f32();
+            if (t.nx < 2 || t.nz < 2 || t.nx > 512 || t.nz > 512 || t.cell <= 0.05f) {
+                LOGE("bad terrain header in level " + mapName);
+                t.present = false;
+                return false;
+            }
+            size_t n = size_t(t.nx) * t.nz;
+            if (p + n * 4 > raw.size()) { LOGE("truncated terrain heights"); return false; }
+            t.heights.resize(n);
+            std::memcpy(t.heights.data(), raw.data() + p, n * 4);
+            p += n * 4;
+            t.buildMesh();
+        }
+    }
+
     uint32_t boxCount = u32();
     for (uint32_t i = 0; i < boxCount; ++i) {
         LevelBox b;
@@ -79,6 +170,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         uint32_t bf = u32();
         b.solid = (bf & 1) != 0;
         b.visible = (bf & 2) == 0;   // bit 1 = never rendered (invisible boundary wall)
+        if (version >= 4) b.yaw = f32();
         level_.boxes.push_back(b);
     }
     uint32_t propCount = u32();
@@ -133,8 +225,21 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
 
     if (g_physics) {
         g_physics->clear();
-        for (auto& b : level_.boxes)
-            if (b.solid) g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary");
+        if (level_.terrain.present) {
+            const Terrain* tp = &level_.terrain;
+            g_physics->setTerrain([tp](float x, float z) { return tp->heightAt(x, z); });
+        }
+        for (auto& b : level_.boxes) {
+            if (!b.solid) continue;
+            if (b.yaw != 0.0f) {
+                // Rotated box: collide with its enclosing world-aligned box.
+                float c = std::abs(std::cos(b.yaw)), sn = std::abs(std::sin(b.yaw));
+                Vec3 sz(b.size.x * c + b.size.z * sn, b.size.y, b.size.x * sn + b.size.z * c);
+                g_physics->addStaticBox(b.pos, sz, b.visible ? "level" : "boundary");
+            } else {
+                g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary");
+            }
+        }
         for (auto& pr : level_.props) {
             RigidBody rb;
             rb.shape = pr.shape == 1 ? BodyShape::Sphere : (pr.shape == 2 ? BodyShape::Cylinder : BodyShape::Box);
@@ -153,7 +258,9 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
         else g_physics->clearBounds();
     }
-    LOGI("loaded map '" + level_.name + "' boxes=" + std::to_string(level_.boxes.size()) +
+    LOGI("loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
+         (std::to_string(level_.terrain.nx) + "x" + std::to_string(level_.terrain.nz)) : std::string("no")) +
+         " boxes=" + std::to_string(level_.boxes.size()) +
          " props=" + std::to_string(level_.props.size()) +
          " weapons=" + std::to_string(level_.weapons.size()) +
          " spawns=" + std::to_string(level_.spawns.size()) +
@@ -165,10 +272,27 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
 }
 
 void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const {
+    if (level_.terrain.present) {
+        const Terrain& t = level_.terrain;
+        Mat4 identity = glm::identity<Mat4>();
+        if (!t.meshVerts.empty()) {
+            unsigned tid = t.texture.empty() ? 0 : tex.get(t.texture);
+            r.drawMesh(t.meshVerts.data(), int(t.meshVerts.size() / 3), t.meshUVs.data(), t.meshNorms.data(),
+                       identity, Color(1, 1, 1), tid, tid != 0);
+        }
+        if (!t.rockVerts.empty()) {
+            unsigned tid2 = t.texture2.empty() ? 0 : tex.get(t.texture2);
+            r.drawMesh(t.rockVerts.data(), int(t.rockVerts.size() / 3), t.rockUVs.data(), t.rockNorms.data(),
+                       identity, Color(1, 1, 1), tid2, tid2 != 0);
+        }
+    }
     for (auto& b : level_.boxes) {
         if (!b.visible) continue;               // invisible boundary walls
         unsigned tid = b.texture.empty() ? 0 : tex.get(b.texture);
-        r.drawBox(b.pos, b.size, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
+        if (b.yaw != 0.0f)
+            r.drawBoxRot(b.pos, b.size, b.yaw, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
+        else
+            r.drawBox(b.pos, b.size, Color(b.color.x, b.color.y, b.color.z), tid, tid != 0);
     }
     if (g_physics) {
         for (auto& rb : g_physics->bodies()) {
@@ -247,6 +371,40 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
             }
         }
     }
+    // terrain heightfield: march the segment and bisect the crossing of the surface
+    if (level_.terrain.present) {
+        const Terrain& tr = level_.terrain;
+        float t0 = 0.0f, t1 = best;
+        auto hAt = [&](float tt) { Vec3 q = a + dir * tt; return q.y - tr.heightAt(q.x, q.z); };
+        float step = std::max(0.25f, tr.cell * 0.5f);
+        float prevT = t0, prevD = hAt(t0);
+        if (prevD > 1e8f) prevD = 1e9f;   // outside terrain footprint
+        for (float tt = t0 + step; tt <= t1 + step; tt += step) {
+            float ct = std::min(tt, t1);
+            float cd = hAt(ct);
+            bool insidePrev = prevD < 1e8f && prevD >= 0.0f;
+            bool insideCur = cd < 1e8f && cd < 0.0f;
+            if (insidePrev && insideCur) {
+                float lo = prevT, hi = ct;
+                for (int k = 0; k < 18; ++k) {
+                    float mid = (lo + hi) * 0.5f;
+                    if (hAt(mid) > 0.0f) lo = mid; else hi = mid;
+                }
+                float ht = hi;
+                if (ht < best) {
+                    best = ht; hit = true;
+                    point = a + dir * ht;
+                    Vec3 hp = point;
+                    normal = tr.normalAt(hp.x, hp.z);
+                    material = 5;          // ground/dirt: dust + soil decals
+                    if (body) *body = nullptr;
+                }
+                break;
+            }
+            prevT = ct; prevD = cd;
+            if (ct >= t1 - 1e-4f) break;
+        }
+    }
     // shooting targets
     for (auto& t : level_.targets) {
         Vec3 mn = t.pos - Vec3(t.size.x*0.5f, t.size.y*0.5f, 0.1f);
@@ -283,6 +441,15 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
                 any = true; collided = true;
             }
         }
+        // Terrain: the capsule's feet may not sink below the ground. A steep slope pushes
+        // the body out along the surface normal's horizontal part so it slides, not sticks.
+        if (level_.terrain.present) {
+            float g = level_.terrain.heightAt(resolved.x, resolved.z);
+            if (g > -1e8f && resolved.y < g) {
+                resolved.y = g;
+                any = true; collided = true;
+            }
+        }
         if (!any) break;
     }
     return collided;
@@ -310,12 +477,25 @@ bool World::floorBelow(const Vec3& foot, float radius, float maxDrop, float& flo
         if (b.max.y < foot.y - maxDrop) continue;
         if (b.max.y > best) { best = b.max.y; found = true; }
     }
+    // Terrain: on a slope the ground rises away from the foot centre, so only the height
+    // directly under the capsule is a valid floor candidate (sampling a radius would reject
+    // the uphill side and make steep slopes behave like air).
+    if (level_.terrain.present) {
+        float gh = level_.terrain.heightAt(foot.x, foot.z);
+        if (gh > -1e8f && gh <= foot.y + 0.06f && gh >= foot.y - maxDrop && gh > best) {
+            best = gh; found = true;
+        }
+    }
     if (found) floorY = best;
     return found;
 }
 
 bool World::grounded(const Vec3& foot, float radius, float height, float tol) const {
     (void)height;
+    if (level_.terrain.present) {
+        float g = level_.terrain.heightAt(foot.x, foot.z);
+        if (g > -1e8f && std::abs(foot.y - g) <= tol + radius * 0.5f) return true;
+    }
     if (!g_physics) return false;
     for (const auto& b : g_physics->statics()) {
         if (foot.x + radius <= b.min.x + 0.001f || foot.x - radius >= b.max.x - 0.001f) continue;

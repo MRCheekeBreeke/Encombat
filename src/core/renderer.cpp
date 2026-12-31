@@ -589,6 +589,54 @@ void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color,
     drawMesh(v, 36, textured ? uv : nullptr, n, model, color, texId, textured);
 }
 
+void Renderer::drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId, bool textured) {
+    float hx = size.x * 0.5f, hy = size.y * 0.5f, hz = size.z * 0.5f;
+    const float cr = std::cos(yaw), sr = std::sin(yaw);
+    // The old drawBox multiplied per-face UVs by a flat 0.5 factor, so rotating the model
+    // would also rotate/skew the texture. Here UVs are in world metres scaled by the same
+    // 0.5 texel-per-metre factor, which keeps arbitrary yaw tiles seamlessly.
+    auto P = [&](float x, float y, float z) -> Vec3 {
+        return center + Vec3(x * cr + z * sr, y, -x * sr + z * cr);
+    };
+    // 6 faces with local corners; winding is irrelevant (culling is disabled everywhere).
+    const float uvk = 0.5f;
+    auto emit = [&](Vec3 n, Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, float uw, float uh) {
+        float v[18] = {p0.x,p0.y,p0.z, p1.x,p1.y,p1.z, p2.x,p2.y,p2.z,
+                       p0.x,p0.y,p0.z, p2.x,p2.y,p2.z, p3.x,p3.y,p3.z};
+        float uv[12] = {0,0, uw*uvk,0, uw*uvk,uh*uvk, 0,0, uw*uvk,uh*uvk, 0,uh*uvk};
+        float nn[18]; for (int i = 0; i < 6; ++i) { nn[i*3]=n.x; nn[i*3+1]=n.y; nn[i*3+2]=n.z; }
+        Mat4 model = glm::identity<Mat4>();
+        drawMesh(v, 6, textured ? uv : nullptr, nn, model, color, texId, textured);
+    };
+    Vec3 nF = Vec3(sr, 0, cr), nR = Vec3(cr, 0, -sr);
+    emit(-nF, P(-hx,-hy,-hz), P(hx,-hy,-hz), P(hx,hy,-hz), P(-hx,hy,-hz), size.x, size.y);
+    emit( nF, P(-hx,-hy, hz), P(hx,-hy, hz), P(hx,hy, hz), P(-hx,hy, hz), size.x, size.y);
+    emit(Vec3(0,-1,0), P(-hx,-hy,-hz), P(hx,-hy,-hz), P(hx,-hy,hz), P(-hx,-hy,hz), size.x, size.z);
+    emit(Vec3(0, 1,0), P(-hx, hy,-hz), P(hx, hy,-hz), P(hx, hy,hz), P(-hx, hy,hz), size.x, size.z);
+    emit(-nR, P(-hx,-hy,-hz), P(-hx,hy,-hz), P(-hx,hy,hz), P(-hx,-hy,hz), size.z, size.y);
+    emit( nR, P( hx,-hy,-hz), P( hx,hy,-hz), P( hx,hy,hz), P( hx,-hy,hz), size.z, size.y);
+}
+
+void Renderer::drawBoxModel(const Vec3& c, const Vec3& size, const Mat4& model, const Color& color,
+                            unsigned texId, bool textured) {
+    float hx = size.x * 0.5f, hy = size.y * 0.5f, hz = size.z * 0.5f;
+    const float uvk = 0.5f;
+    auto emit = [&](Vec3 n, Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, float uw, float uh) {
+        float v[18] = {p0.x,p0.y,p0.z, p1.x,p1.y,p1.z, p2.x,p2.y,p2.z,
+                       p0.x,p0.y,p0.z, p2.x,p2.y,p2.z, p3.x,p3.y,p3.z};
+        float uv[12] = {0,0, uw*uvk,0, uw*uvk,uh*uvk, 0,0, uw*uvk,uh*uvk, uw*0,uh*uvk};
+        float nn[18]; for (int i = 0; i < 6; ++i) { nn[i*3]=n.x; nn[i*3+1]=n.y; nn[i*3+2]=n.z; }
+        drawMesh(v, 6, textured ? uv : nullptr, nn, model, color, texId, textured);
+    };
+    Vec3 lc = c;
+    emit(Vec3(0,0,-1), lc + Vec3(-hx,-hy,-hz), lc + Vec3(hx,-hy,-hz), lc + Vec3(hx,hy,-hz), lc + Vec3(-hx,hy,-hz), size.x, size.y);
+    emit(Vec3(0,0, 1), lc + Vec3(-hx,-hy, hz), lc + Vec3(hx,-hy, hz), lc + Vec3(hx,hy, hz), lc + Vec3(-hx,hy, hz), size.x, size.y);
+    emit(Vec3(0,-1,0), lc + Vec3(-hx,-hy,-hz), lc + Vec3(hx,-hy,-hz), lc + Vec3(hx,-hy,hz), lc + Vec3(-hx,-hy,hz), size.x, size.z);
+    emit(Vec3(0, 1,0), lc + Vec3(-hx, hy,-hz), lc + Vec3(hx, hy,-hz), lc + Vec3(hx, hy,hz), lc + Vec3(-hx, hy,hz), size.x, size.z);
+    emit(Vec3(-1,0,0), lc + Vec3(-hx,-hy,-hz), lc + Vec3(-hx,hy,-hz), lc + Vec3(-hx,hy,hz), lc + Vec3(-hx,-hy,hz), size.z, size.y);
+    emit(Vec3( 1,0,0), lc + Vec3( hx,-hy,-hz), lc + Vec3( hx,hy,-hz), lc + Vec3( hx,hy,hz), lc + Vec3( hx,-hy,hz), size.z, size.y);
+}
+
 void Renderer::drawLine(const Vec3& a, const Vec3& b, const Color& color) {
     // Thin camera-facing ribbon (two triangles). Previously this pushed 2 vertices
     // with GL_TRIANGLES, which rasterises nothing at all.
@@ -669,6 +717,17 @@ void Renderer::drawRectOutline2D(float x, float y, float w, float h, const Color
     drawRect2D(x, y, t, h, color);
     drawRect2D(x + w - t, y, t, h, color);
 }
+void Renderer::drawPoly2D(const Vec2* pts, int count, const Color& color) {
+    if (count < 3) return;
+    // Fan triangulation (convex polygons only, which is all the minimap uses).
+    for (int i = 1; i + 1 < count; ++i) {
+        float v[12] = {pts[0].x, pts[0].y, 0, 0,
+                       pts[i].x, pts[i].y, 0, 0,
+                       pts[i + 1].x, pts[i + 1].y, 0, 0};
+        drawArrays2D(v, 3, color, 0, false);
+    }
+}
+
 void Renderer::drawImage2D(float x, float y, float w, float h, unsigned texId, const Color& tint) {
     drawImageUV2D(x, y, w, h, texId, 0, 0, 1, 1, tint);
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include <functional>
 
 namespace enc {
 
@@ -129,6 +130,9 @@ public:
     // they fall out of the level, so props can never "fly off the map" forever.
     void setBounds(const Vec3& min, const Vec3& max) { boundsMin_ = min; boundsMax_ = max; hasBounds_ = true; }
     void clearBounds() { hasBounds_ = false; }
+    // Terrain heightfield support: returns the ground height at (x,z), or <= -1e8 where there
+    // is no terrain. Rigid bodies resolve against it (props settle on hills, not through them).
+    void setTerrain(std::function<float(float, float)> fn) { terrain_ = std::move(fn); }
     int respawns() const { return respawnCount_; }
     bool raycastBodies(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal, RigidBody** body) const;
 private:
@@ -139,6 +143,8 @@ private:
     Vec3 boundsMin_{-1e9f}, boundsMax_{1e9f};
     bool hasBounds_ = false;
     int respawnCount_ = 0;
+    std::function<float(float, float)> terrain_;
+    void resolveTerrain(RigidBody& b);
     void applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint);
     void resolveStatic(RigidBody& b, const AABB& box);
     void resolvePair(RigidBody& a, RigidBody& b);

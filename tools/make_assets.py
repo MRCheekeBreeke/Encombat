@@ -72,6 +72,13 @@ def synth_sound(kind, seed=1):
             t = i / n
             freq = 620 + 420 * t
             out.append(math.sin(2*math.pi*freq*i/44100) * math.exp(-t*18) * 10000)
+    elif kind == 'flamer':
+        n = int(0.6 * n)
+        for i in range(n):
+            t = i / n
+            roar = rnd.uniform(-1,1) * math.sin(min(1, t*8)*math.pi) * 0.5
+            hiss = math.sin(2*math.pi*240*i/44100) * 0.1
+            out.append((roar + hiss) * math.exp(-t*2.2) * 15000)
     elif kind == 'melee':
         n = int(0.3 * n)
         for i in range(n):
@@ -175,7 +182,7 @@ def soldier_model():
 # Version 2 adds: sky panorama texture name, fog start/end, and a per-box flag bit
 # "invisible" (bit 1) for solid boundary walls that must never be rendered.
 def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets,
-              sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None):
+              sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None, terrain=None):
     strings = []
     def sid(s):
         if s not in strings: strings.append(s)
@@ -187,9 +194,25 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     body += struct.pack('<ff', fog_start, fog_end)
     bmin, bmax = bounds if bounds else ((-100.0, -50.0, -100.0), (100.0, 200.0, 100.0))
     body += struct.pack('<6f', *bmin, *bmax)
+    # v3: heightfield terrain (optional). 0 = flat level, 1 = terrain follows.
+    if terrain:
+        body += struct.pack('<I', 1)
+        body += struct.pack('<2f', float(terrain['origin'][0]), float(terrain['origin'][1]))
+        body += struct.pack('<f', float(terrain['cell']))
+        body += struct.pack('<2I', int(terrain['nx']), int(terrain['nz']))
+        body += struct.pack('<II', sid(terrain['tex']), sid(terrain.get('tex2', '')))
+        body += struct.pack('<f', float(terrain['tile']))
+        hs = terrain['heights']
+        assert len(hs) == terrain['nx'] * terrain['nz']
+        body += struct.pack('<%df' % len(hs), *hs)
+    else:
+        body += struct.pack('<I', 0)
     body += struct.pack('<I', len(boxes))
     for box in boxes:
-        if len(box) == 7:
+        yaw = 0.0
+        if len(box) == 8:
+            pos, size, color, tex, mat, solid, visible, yaw = box
+        elif len(box) == 7:
             pos, size, color, tex, mat, solid, visible = box
         else:
             pos, size, color, tex, mat, solid = box
@@ -198,6 +221,7 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         body += struct.pack('<II', sid(tex), mat)
         bflags = (1 if solid else 0) | (0 if visible else 2)
         body += struct.pack('<I', bflags)
+        body += struct.pack('<f', float(yaw))
     body += struct.pack('<I', len(props))
     for pos, size, model, tex, mass, mat, shape in props:
         body += struct.pack('<6f', *pos, *size)
@@ -215,7 +239,7 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         body += struct.pack('<6fI', *pos, size[0], size[1], 0.0, typ)
     # string table is emitted after all ids have been assigned
     b = bytearray(b'ENCELVL1')
-    b += struct.pack('<II', 2, len(strings))
+    b += struct.pack('<II', 4, len(strings))   # v4: terrain block + per-box yaw
     for s in strings:
         sb = s.encode(); b += struct.pack('<I', len(sb)) + sb
     b += body
@@ -408,19 +432,19 @@ register_command("lua_version", function() return "Lua 5.4.7 / Encombat bridge v
 def ground(w, d, tex='tex/concrete.etx', thickness=1.0, y=-0.5):
     return ([(0,y,0),(w,thickness,d),(0.55,0.56,0.56),tex,0,1])
 
-def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), mat=0, solid=1, visible=True):
-    return ([(x,y,z),(sx,sy,sz),color,tex,mat,solid,visible])
+def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), mat=0, solid=1, visible=True, yaw=0.0):
+    return ([(x,y,z),(sx,sy,sz),color,tex,mat,solid,visible,yaw])
 
 
-def deco(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67)):
+def deco(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), yaw=0.0):
     """Visible, non-solid decorative box (backdrop buildings, distant mountains, terrain)."""
-    return ([(x,y,z),(sx,sy,sz),color,tex,0,0])
+    return ([(x,y,z),(sx,sy,sz),color,tex,0,0,True,yaw])
 
 
 # ------------------------------------------------------------------ world extents (v2 levels)
 def _visible_box(box):
     """Unpack a level box; returns (pos, size, visible)."""
-    if len(box) == 7:
+    if len(box) >= 7:
         return box[0], box[1], box[6]
     return box[0], box[1], True
 
@@ -464,6 +488,118 @@ def wrap_level(base_boxes, base_props, base_weapons, base_spawns, base_targets,
         boxes += boundary_walls(xmin, xmax, zmin, zmax)
     props = list(base_props) + (extra_props or [])
     return boxes, props, list(base_weapons), list(base_spawns), list(base_targets)
+
+
+# ------------------------------------------------------------------ heightfield terrain (v3)
+def terrain_grid(xmin, xmax, zmin, zmax, cell):
+    """Returns (nx, nz) grid sizes covering the rectangle with the given cell size."""
+    nx = int(round((xmax - xmin) / cell)) + 1
+    nz = int(round((zmax - zmin) / cell)) + 1
+    return nx, nz
+
+
+def make_terrain(xmin, xmax, zmin, zmax, cell, tex, tile, height_fn, flat_rect=None):
+    """Samples height_fn(x, z) on a regular grid. `flat_rect` = (x0, x1, z0, z1, base_h)
+    forces the play area to a constant height (buildings need a flat pad)."""
+    nx, nz = terrain_grid(xmin, xmax, zmin, zmax, cell)
+    hs = []
+    for iz in range(nz):
+        z = zmin + iz * cell
+        row = []
+        for ix in range(nx):
+            x = xmin + ix * cell
+            h = height_fn(x, z)
+            if flat_rect:
+                fx0, fx1, fz0, fz1, fh = flat_rect
+                # smooth blend from the pad edge out to the wild terrain
+                dx = max(fx0 - x, 0.0, x - fx1)
+                dz = max(fz0 - z, 0.0, z - fz1)
+                d = math.hypot(dx, dz)
+                k = max(0.0, min(1.0, d / 26.0))
+                k = k * k * (3 - 2 * k)
+                h = fh + (h - fh) * k
+            row.append(round(h, 3))
+        hs.append(row)
+    flat = [v for r in hs for v in r]
+    return dict(origin=(xmin, zmin), cell=cell, nx=nx, nz=nz, tex=tex, tex2='', tile=tile, heights=flat)
+
+
+def fbm(x, z, seed, scale=1.0, octaves=4, amp=1.0):
+    """Deterministic value-noise fBm (hash based, no external deps)."""
+    def h2(ix, iz):
+        n = (ix * 374761393 + iz * 668265263 + seed * 1274126177) & 0xffffffff
+        n = (n ^ (n >> 13)) * 1274126177 & 0xffffffff
+        return ((n ^ (n >> 16)) & 0xffff) / 65535.0
+    def vnoise(px, pz):
+        ix, iz = math.floor(px), math.floor(pz)
+        fx, fz = px - ix, pz - iz
+        ux = fx * fx * (3 - 2 * fx); uz = fz * fz * (3 - 2 * fz)
+        a = h2(ix, iz); b = h2(ix + 1, iz); c = h2(ix, iz + 1); d = h2(ix + 1, iz + 1)
+        return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz
+    total, norm, freq, a = 0.0, 0.0, 1.0 / scale, 1.0
+    for _ in range(octaves):
+        total += vnoise(x * freq, z * freq) * a
+        norm += a
+        freq *= 2.07; a *= 0.5
+    return (total / norm) * 2.0 - 1.0
+
+
+# ------------------------------------------------------------------ outdoor terrain height functions
+def forest_h(x, z):
+    """Rolling forest valley: gentle hills in the play area, rising to the north (mountain
+    foot), a lower rise to the east, fading below the far apron at the mesh border."""
+    h = fbm(x, z, 91, scale=60.0, octaves=3, amp=1.0) * 2.4
+    h += fbm(x, z, 133, scale=20.0, octaves=2, amp=1.0) * 0.55
+    if z < -45.0:
+        t = min(1.0, (-45.0 - z) / 75.0)
+        h += (t ** 1.7) * 14.0
+    if x > 55.0:
+        t = min(1.0, (x - 55.0) / 65.0)
+        h += (t ** 1.8) * 6.0
+    e = max(abs(x), abs(z))
+    if e > 96.0:
+        k = min(1.0, (e - 96.0) / 24.0); k = k * k * (3 - 2 * k)
+        h = h * (1 - k) + (-0.9) * k
+    return h
+
+
+def winter_h(x, z):
+    """Snow valley: flat-ish drifts near the base, rising to a ridge rim at the edges."""
+    h = fbm(x, z, 211, scale=70.0, octaves=3, amp=1.0) * 2.0
+    r = max(abs(x), abs(z))
+    if r > 50.0:
+        t = min(1.0, (r - 50.0) / 55.0)
+        h += (t ** 1.9) * 13.0 + fbm(x, z, 7, scale=14.0, octaves=2, amp=1.0) * 1.6 * t
+    if r > 96.0:
+        k = min(1.0, (r - 96.0) / 14.0); k = k * k * (3 - 2 * k)
+        h = h * (1 - k) + 11.0 * k
+    return h
+
+
+def terrain_sample(t, x, z):
+    """Bilinear height lookup on a make_terrain() dict (mirrors Terrain::heightAt in C++)."""
+    ox, oz = t['origin']; cell = t['cell']; nx = t['nx']; nz = t['nz']; hs = t['heights']
+    fx = (x - ox) / cell; fz = (z - oz) / cell
+    fx = max(0.0, min(nx - 1.0001, fx)); fz = max(0.0, min(nz - 1.0001, fz))
+    ix = int(fx); iz = int(fz)
+    tx = fx - ix; tz = fz - iz
+    h00 = hs[iz * nx + ix]; h10 = hs[iz * nx + ix + 1]
+    h01 = hs[(iz + 1) * nx + ix]; h11 = hs[(iz + 1) * nx + ix + 1]
+    a = h00 + (h10 - h00) * tx; b = h01 + (h11 - h01) * tx
+    return a + (b - a) * tz
+
+
+def terrain_forest():
+    t = make_terrain(-120, 120, -120, 120, 5.0, 'tex/forest_ground.etx', 6.0, forest_h)
+    t['tex2'] = 'tex/cliff_rock.etx'
+    return t
+
+
+def terrain_winter():
+    t = make_terrain(-110, 110, -110, 110, 5.0, 'tex/snow_ground.etx', 7.0, winter_h,
+                     flat_rect=(-46, 46, -46, 46, 0.0))
+    t['tex2'] = 'tex/snow_rock.etx'
+    return t
 
 
 def level_proving_ground():
@@ -527,7 +663,7 @@ def level_night_proving_ground():
     return boxes, props, [], spawns, targets
 
 def level_city_block():
-    boxes = [ground(120, 120, 'tex/asphalt.etx', 1.0)]
+    boxes = [ground(120, 120, 'tex/asphalt_cracked.etx', 1.0)]
     # The old 4 m brick box around the block is replaced by invisible boundary walls; the
     # visible edge is a low kerb, and the city continues beyond it (see skyline below).
     boxes += [wall(0,0.3,-59.5,120,0.6,0.6,'tex/concrete.etx',(0.60,0.60,0.58)),
@@ -545,7 +681,7 @@ def level_city_block():
             boxes.append(wall(bx-5,6,z,6,12,1,'tex/brick.etx',(0.55,0.50,0.48)))
             boxes.append(wall(bx+5,6,z,6,12,1,'tex/brick.etx',(0.55,0.50,0.48)))
             boxes.append(wall(bx,10.5,z,4,3,1,'tex/brick.etx',(0.55,0.50,0.48)))
-        boxes.append(wall(bx-12,6,bz,1,12,24,'tex/brick.etx',(0.5,0.46,0.44)))
+        boxes.append(wall(bx-12,6,bz,1,12,24,'tex/concrete_panel.etx',(0.5,0.46,0.44)))
         boxes.append(wall(bx+12,6,bz,1,12,24,'tex/brick.etx',(0.5,0.46,0.44)))
         # floors + roof
         for fy in (0.1, 4.0, 8.0, 12.1):
@@ -558,7 +694,7 @@ def level_city_block():
     # and rows of buildings + towers fill the horizon (visible, non-solid decoration).
     decor = []
     for (x, z, w, d) in [(-90, 0, 60, 118), (90, 0, 60, 118), (0, -90, 120, 60), (0, 90, 120, 60)]:
-        decor.append(deco(x, -0.55, z, w, 1.0, d, 'tex/asphalt.etx', (0.50, 0.52, 0.55)))
+        decor.append(deco(x, -0.55, z, w, 1.0, d, 'tex/asphalt_cracked.etx', (0.50, 0.52, 0.55)))
     rnd = random.Random(2082)
     def skyline_ring(radius, count, hmin, hmax):
         for i in range(count):
@@ -584,6 +720,27 @@ def level_city_block():
     for z in (-35,-15,5,25,40):
         boxes.append(wall(-4+ (z%6), 0.6, z, 2.2, 1.2, 4.5, 'tex/metal.etx',(0.35,0.38,0.42)))
         boxes.append(wall(5-(z%4), 0.6, z+4, 2.2, 1.2, 4.5, 'tex/metal.etx',(0.3,0.33,0.37)))
+    # small park / courthouse square in the middle of the block: raised plaza, trees, benches
+    boxes.append(wall(0, 0.12, 0, 16, 0.24, 16, 'tex/concrete.etx', (0.66, 0.66, 0.62)))
+    crnd = random.Random(77)
+    for i in range(8):
+        ang = i / 8.0 * math.pi * 2 + 0.3
+        px, pz = math.sin(ang) * 6.2, math.cos(ang) * 6.2
+        boxes.append(wall(px, 0.9, pz, 0.5, 1.8, 0.5, 'tex/wood.etx', (0.28, 0.20, 0.13), yaw=crnd.uniform(0, 3.1)))
+        boxes.append(wall(px, 2.5, pz, 3.6, 2.2, 3.6, 'tex/forest_ground.etx', (0.26, 0.48, 0.22), yaw=crnd.uniform(0, 3.1)))
+        boxes.append(wall(px, 3.9, pz, 2.4, 1.4, 2.4, 'tex/forest_ground.etx', (0.30, 0.54, 0.26), yaw=crnd.uniform(0, 3.1)))
+    # benches and a fountain plinth
+    for i in range(4):
+        ang = i / 4.0 * math.pi * 2
+        boxes.append(wall(math.sin(ang) * 3.2, 0.55, math.cos(ang) * 3.2, 2.4, 0.12, 0.6,
+                          'tex/wood.etx', (0.42, 0.32, 0.22), yaw=ang))
+    boxes.append(wall(0, 0.55, 0, 1.8, 0.9, 1.8, 'tex/marble.etx' if False else 'tex/concrete.etx', (0.72, 0.72, 0.70)))
+    # parked cars along the kerb
+    for cz in (-30, -8, 14, 34):
+        boxes.append(wall(-24.5, 0.75, cz, 1.9, 1.3, 4.4, 'tex/metal.etx', (0.30, 0.33, 0.38), yaw=0.04))
+        boxes.append(wall(-24.5, 1.52, cz - 0.3, 1.7, 0.22, 2.1, 'tex/metal.etx', (0.22, 0.24, 0.28), yaw=0.04))
+        boxes.append(wall(24.5, 0.75, cz + 6, 1.9, 1.3, 4.4, 'tex/metal.etx', (0.36, 0.30, 0.26), yaw=-0.03))
+        boxes.append(wall(24.5, 1.52, cz + 5.7, 1.7, 0.22, 2.1, 'tex/metal.etx', (0.22, 0.24, 0.28), yaw=-0.03))
     props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
              for x,z in [(-20,-10),(-20,10),(20,-10),(20,10),(0,30)]]
     spawns = [([0,1.7,50], 0.0), ([4,1.7,50], 0.0)]
@@ -594,82 +751,155 @@ def level_city_block():
     return boxes, props, wps, spawns, targets
 
 def level_forest_mountain():
-    boxes = [ground(160, 160, 'tex/grass.etx', 1.0)]
-    # Invisible boundary walls replace the old 4 m rock box; the visible forest and mountain
-    # ranges continue far past the playable square. Surrounding terrain plane below.
-    boxes += [deco(0, -0.6, 0, 900, 1.0, 900, 'tex/grass.etx', (0.32, 0.46, 0.26))]
+    """Summer mountain valley: heightfield terrain (rolling hills, northern slope, cliffs),
+    dense mixed forest, dirt track, boulders, bunkers. Playable area stays within +-80 m."""
+    ter = terrain_forest()
+    th = lambda x, z: terrain_sample(ter, x, z)
+    boxes = []
+    # far apron beyond the terrain mesh (fades into fog), well below the terrain border
+    boxes += [deco(0, -6.0, 0, 1400, 1.0, 1400, 'tex/forest_ground.etx', (0.30, 0.40, 0.25))]
     rnd = random.Random(2082)
-    # mountain ridges: playable edge slopes (close) plus a far ring of big peaks
-    for i in range(14):
-        x = -70 + i*11
-        h = 12 + rnd.randint(0,22)
-        boxes.append(wall(x, h*0.5-1, -62, 14, h, 12, 'tex/rock.etx', (0.42,0.44,0.39)))
+
+    # near mountain escarpment along the north edge: wide, low, tilted rock strata seated
+    # on the slope (the heightfield climbs underneath them, so they read as the rock face
+    # of the hill rather than freestanding blocks)
+    for i in range(18):
+        x = -76 + i * 8.6 + rnd.uniform(-2, 2)
+        z = -70 + rnd.uniform(-5, 4)
+        w = rnd.uniform(10, 18); h = rnd.uniform(5, 13); d = rnd.uniform(8, 14)
+        hb = th(x, z)
+        boxes.append(wall(x, hb + h * 0.30 - 1.0, z, w, h, d, 'tex/cliff_rock.etx',
+                          (0.44 + rnd.uniform(-0.05, 0.05), 0.46, 0.42), yaw=rnd.uniform(-0.5, 0.5)))
+    # eastern rocky ridge
     for i in range(10):
-        z = -50 + i*12
-        boxes.append(wall(68, 5+i*0.5, z, 16, 10+i, 12, 'tex/rock.etx', (0.40,0.43,0.38)))
-    for i in range(18):
-        x = -150 + i*18
-        h = 46 + rnd.randint(0, 46)
-        boxes.append(deco(x, h*0.5-2, -112 - rnd.uniform(0, 22), 34, h, 22, 'tex/rock.etx', (0.36,0.38,0.35)))
+        z = -52 + i * 12 + rnd.uniform(-3, 3)
+        x = 72 + rnd.uniform(-4, 4)
+        w = rnd.uniform(10, 17); h = rnd.uniform(5, 11); d = rnd.uniform(9, 15)
+        hb = th(x, z)
+        boxes.append(wall(x, hb + h * 0.30 - 0.8, z, w, h, d, 'tex/cliff_rock.etx',
+                          (0.42 + rnd.uniform(-0.04, 0.04), 0.44, 0.40), yaw=rnd.uniform(-0.5, 0.5)))
+    # far mountain ranges outside the terrain mesh: each peak is a stack of shrinking,
+    # rotated slabs so the silhouette reads as a mountain, not a tower block
+    def peak(x, z, h, w, d, shade):
+        n = 4
+        for k in range(n):
+            f = 1.0 - k * (0.72 / n)
+            ww, dd = w * f, d * f
+            hh = h / n * 1.15
+            yy = (k + 0.5) * h / n - 10.0
+            boxes.append(deco(x + rnd.uniform(-w * 0.04, w * 0.04), yy, z + rnd.uniform(-d * 0.04, d * 0.04),
+                              ww, hh, dd, 'tex/cliff_rock.etx',
+                              (shade + rnd.uniform(-0.02, 0.02), shade + 0.02, shade - 0.01),
+                              yaw=rnd.uniform(-0.5, 0.5)))
+        # rocky shoulder slab on one side
+        boxes.append(deco(x + w * rnd.uniform(0.25, 0.45), h * 0.26 - 10.0, z + rnd.uniform(-d * 0.2, d * 0.2),
+                          w * 0.5, h * 0.55, d * 0.5, 'tex/cliff_rock.etx',
+                          (shade - 0.02, shade + 0.01, shade - 0.03), yaw=rnd.uniform(-0.7, 0.7)))
     for i in range(16):
-        z = -120 + i*18
-        h = 40 + rnd.randint(0, 40)
-        boxes.append(deco(126 + rnd.uniform(0, 20), h*0.5-2, z, 24, h, 34, 'tex/rock.etx', (0.37,0.40,0.36)))
-        boxes.append(deco(-126 - rnd.uniform(0, 20), h*0.5-2, z, 24, h, 34, 'tex/rock.etx', (0.37,0.40,0.36)))
-    for i in range(18):
-        x = -150 + i*18
-        h = 38 + rnd.randint(0, 40)
-        boxes.append(deco(x, h*0.5-2, 116 + rnd.uniform(0, 22), 34, h, 22, 'tex/rock.etx', (0.36,0.38,0.35)))
-    # outer forest belt: trees scattered over the surrounding terrain (decorative)
-    for i in range(150):
-        ang = rnd.uniform(0, math.pi * 2)
-        dist = rnd.uniform(86, 210)
-        x = math.sin(ang) * dist; z = math.cos(ang) * dist
-        if abs(x) < 82 and abs(z) < 82: continue
-        h = rnd.uniform(9, 17)
-        boxes.append(deco(x, h*0.4, z, 0.9, h*0.8, 0.9, 'tex/wood.etx', (0.30,0.22,0.15)))
-        boxes.append(deco(x, h*0.95, z, rnd.uniform(4.5, 7.5), h*0.5, rnd.uniform(4.5, 7.5), 'tex/grass.etx', (0.18,0.32,0.15)))
-    # trees (trunk + canopy as simple boxes)
-    for i in range(70):
-        x = rnd.uniform(-60,60); z = rnd.uniform(-52,55)
-        if abs(x) < 8 and z > 20: continue
-        h = rnd.uniform(6,12)
-        boxes.append(wall(x, h*0.4, z, 0.7, h*0.8, 0.7, 'tex/wood.etx', (0.30,0.22,0.15)))
-        boxes.append(wall(x, h*0.9, z, rnd.uniform(2.5,4.0), h*0.45, rnd.uniform(2.5,4.0), 'tex/grass.etx', (0.20,0.34,0.16)))
-    # rocks & bunkers
-    for i in range(20):
-        x = rnd.uniform(-55,55); z = rnd.uniform(-45,45)
-        if abs(x) < 6 and z > 20: continue
-        s = rnd.uniform(1.5,4.0)
-        boxes.append(wall(x, s*0.35, z, s, s*0.7, s*0.8, 'tex/rock.etx', (0.44,0.45,0.43)))
-    boxes.append(wall(-12,1.5,-10,8,3,6,'tex/concrete.etx',(0.55,0.55,0.53)))
-    boxes.append(wall(14,1.5,-25,6,3,8,'tex/concrete.etx',(0.55,0.55,0.53)))
-    props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
-             for x,z in [(-10,-8),(12,-22),(0,15)]]
-    spawns = [([0,1.7,55], 0.0), ([4,1.7,55], 0.0)]
+        x = -170 + i * 22 + rnd.uniform(-5, 5)
+        peak(x, -136 - rnd.uniform(0, 30), 34 + rnd.randint(0, 34), rnd.uniform(40, 60), rnd.uniform(28, 40), 0.34)
+    for i in range(14):
+        z = -136 + i * 21
+        h = 28 + rnd.randint(0, 30)
+        for sx in (1, -1):
+            peak(sx * (146 + rnd.uniform(0, 26)), z, h, rnd.uniform(34, 48), rnd.uniform(34, 46), 0.35)
+    for i in range(14):
+        x = -162 + i * 22 + rnd.uniform(-5, 5)
+        peak(x, 132 + rnd.uniform(0, 26), 26 + rnd.randint(0, 30), rnd.uniform(40, 58), rnd.uniform(28, 40), 0.34)
+
+    # forest: conifers and broadleaf trees built from a trunk + two stacked canopy boxes,
+    # randomly rotated and scaled; denser on the slopes, clearing around spawn and track.
+    def tree(x, z, scale):
+        hb = th(x, z)
+        yaw = rnd.uniform(0, math.pi * 2)
+        trunk_h = 3.2 * scale
+        wid = rnd.uniform(0.45, 0.75) * scale
+        boxes.append(wall(x, hb + trunk_h * 0.5, z, wid, trunk_h, wid, 'tex/wood.etx', (0.28, 0.20, 0.13), yaw=yaw))
+        if rnd.random() < 0.55:      # conifer: three shrinking tiers
+            cw = rnd.uniform(2.4, 3.6) * scale
+            for tier in range(3):
+                yy = hb + trunk_h + (0.6 + tier * 1.35) * scale
+                boxes.append(wall(x, yy, z, cw * (1.0 - tier * 0.22), 1.7 * scale, cw * (1.0 - tier * 0.22),
+                                  'tex/forest_ground.etx', (0.26, 0.50 + tier * 0.04, 0.24), yaw=yaw))
+        else:                        # broadleaf: wide rounded crown from two slabs
+            cw = rnd.uniform(3.0, 4.6) * scale
+            boxes.append(wall(x, hb + trunk_h + 1.2 * scale, z, cw, 2.2 * scale, cw, 'tex/forest_ground.etx',
+                              (0.30, 0.54, 0.25), yaw=yaw))
+            boxes.append(wall(x, hb + trunk_h + 2.6 * scale, z, cw * 0.7, 1.6 * scale, cw * 0.7, 'tex/forest_ground.etx',
+                              (0.35, 0.60, 0.28), yaw=yaw + 0.6))
+
+    placed = 0
+    for i in range(190):
+        x = rnd.uniform(-76, 76); z = rnd.uniform(-62, 78)
+        # keep the spawn meadow and the dirt track clear
+        if abs(x) < 10 and z > 26: continue
+        if abs(x - 3.0 * math.sin(z * 0.045)) < 6.5: continue
+        if placed > 150: break
+        tree(x, z, rnd.uniform(0.75, 1.45))
+        placed += 1
+    # bushes and low scrub
+    for i in range(120):
+        x = rnd.uniform(-78, 78); z = rnd.uniform(-64, 78)
+        if abs(x) < 7 and z > 30: continue
+        s = rnd.uniform(0.8, 1.9)
+        boxes.append(wall(x, th(x, z) + s * 0.28, z, s * 1.3, s * 0.55, s * 1.1, 'tex/forest_ground.etx',
+                          (0.24, 0.46, 0.22), yaw=rnd.uniform(0, 3.1)))
+    # boulders
+    for i in range(46):
+        x = rnd.uniform(-74, 74); z = rnd.uniform(-60, 74)
+        if abs(x) < 6 and z > 30: continue
+        s = rnd.uniform(1.2, 3.6)
+        boxes.append(wall(x, th(x, z) + s * 0.26, z, s * rnd.uniform(0.9, 1.4), s * 0.64, s * rnd.uniform(0.8, 1.2),
+                          'tex/cliff_rock.etx', (0.46 + rnd.uniform(-0.05, 0.05), 0.47, 0.44), yaw=rnd.uniform(0, 3.1)))
+    # fallen logs
+    for i in range(14):
+        x = rnd.uniform(-60, 60); z = rnd.uniform(-50, 60)
+        boxes.append(wall(x, th(x, z) + 0.32, z, 0.55, 0.55, rnd.uniform(2.8, 5.5), 'tex/wood.etx',
+                          (0.26, 0.19, 0.13), yaw=rnd.uniform(0, 3.1)))
+    # two concrete bunkers on the valley floor
+    for (bx, bz, bw, bd) in [(-14, -10, 8, 6), (16, -28, 6, 8)]:
+        hb = th(bx, bz)
+        boxes.append(wall(bx, hb + 1.1, bz, bw, 3, bd, 'tex/concrete_panel.etx', (0.55, 0.55, 0.52)))
+        boxes.append(wall(bx, hb + 2.9, bz, bw * 0.8, 0.5, bd * 0.8, 'tex/rust.etx', (0.42, 0.36, 0.30)))
+    # wooden watch platform
+    wx, wz = -28, -34
+    hb = th(wx, wz)
+    for dx, dz in ((-1.6, -1.6), (1.6, -1.6), (-1.6, 1.6), (1.6, 1.6)):
+        boxes.append(wall(wx + dx, hb + 1.8, wz + dz, 0.3, 3.6, 0.3, 'tex/wood.etx', (0.30, 0.22, 0.15)))
+    boxes.append(wall(wx, hb + 3.7, wz, 4.0, 0.25, 4.0, 'tex/wood_planks.etx', (0.34, 0.26, 0.18)))
+    boxes.append(wall(wx, hb + 4.3, wz - 1.85, 4.0, 1.0, 0.15, 'tex/wood.etx', (0.30, 0.22, 0.15)))
+
+    props = [([(x, th(x, z) + 0.55, z), (0.62, 1.0, 0.62), 'models/barrel.emd', 'tex/metal.etx', 12, 0, 2])
+             for x, z in [(-10, -8), (12, -24), (3, 15), (-22, 24), (18, 34)]]
+    spawns = [([0.0, th(0, 55) + 1.7, 55.0], 0.0), ([4.0, th(4, 55) + 1.7, 55.0], 0.0)]
     boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-80.0, -50.0, -80.0), (80.0, 260.0, 80.0)))
-    return boxes, props, wps, spawns, targets
+    return boxes, props, wps, spawns, targets, ter
+
 
 def level_winter_base():
-    boxes = [ground(120, 120, 'tex/snow.etx', 1.0, -0.5)]
-    # Outer snowfield continues the terrain far past the base; invisible walls bound play.
-    boxes += [deco(0, -0.6, 0, 900, 1.0, 900, 'tex/snow.etx', (0.80, 0.86, 0.92))]
+    # Snow valley heightfield: a flat pad under the base (|x|,|z| <= 46), drifts and a
+    # climbing ridge rim outside it. The old flat snow box is gone.
+    ter = terrain_winter()
+    th = lambda x, z: terrain_sample(ter, x, z)
+    boxes = []
+    # far snowfield beyond the terrain mesh; invisible walls bound play
+    boxes += [deco(0, -6.0, 0, 1200, 1.0, 1200, 'tex/snow_ground.etx', (0.80, 0.86, 0.92))]
     # ice ridges and rock walls ring the valley well outside the playable base
     rnd = random.Random(2082)
     for i in range(24):
         ang = i / 24.0 * math.pi * 2 + rnd.uniform(-0.08, 0.08)
-        r = 92 + rnd.uniform(0, 26)
+        r = 80 + rnd.uniform(0, 22)
         x = math.sin(ang) * r; z = math.cos(ang) * r
         h = rnd.uniform(26, 62)
-        tex = 'tex/ice.etx' if rnd.random() < 0.6 else 'tex/rock.etx'
+        tex = 'tex/ice.etx' if rnd.random() < 0.6 else 'tex/snow_rock.etx'
         col = (0.70, 0.82, 0.90) if tex == 'tex/ice.etx' else (0.60, 0.65, 0.70)
-        boxes.append(deco(x, h * 0.5 - 1, z, rnd.uniform(18, 30), h, rnd.uniform(18, 30), tex, col))
+        boxes.append(deco(x, th(x, z) + h * 0.5 - 4, z, rnd.uniform(18, 30), h, rnd.uniform(18, 30), tex, col))
     for i in range(20):
         ang = i / 20.0 * math.pi * 2 + rnd.uniform(-0.1, 0.1)
-        r = 165 + rnd.uniform(0, 40)
+        r = 135 + rnd.uniform(0, 30)
         x = math.sin(ang) * r; z = math.cos(ang) * r
         h = rnd.uniform(60, 130)
-        boxes.append(deco(x, h * 0.5 - 2, z, rnd.uniform(30, 48), h, rnd.uniform(30, 48), 'tex/ice.etx', (0.74, 0.84, 0.92)))
+        boxes.append(deco(x, h * 0.5 + 2, z, rnd.uniform(30, 48), h, rnd.uniform(30, 48), 'tex/ice.etx', (0.74, 0.84, 0.92)))
     # distant fuel tanks / antenna masts on the periphery (decor)
     for (x, z) in [(-78, -20), (-78, 26), (78, -30), (76, 18), (10, 84)]:
         boxes.append(deco(x, 3.5, z, 7, 7, 7, 'tex/metal.etx', (0.48, 0.54, 0.60)))
@@ -693,15 +923,30 @@ def level_winter_base():
     for x in (-32,32):
         boxes.append(wall(x,4,-4,3,8,3,'tex/metal.etx',(0.45,0.50,0.55)))
         boxes.append(wall(x,8.2,-4,5,0.4,5,'tex/metal.etx',(0.45,0.50,0.55)))
-    # perimeter sandbag/concrete barriers
+    # perimeter sandbag/concrete barriers, partially covered with camo netting
+    wrnd = random.Random(31)
     for z in range(-40,45,10):
         boxes.append(wall(-38,0.7,z,1.5,1.4,6,'tex/concrete.etx',(0.7,0.72,0.75)))
         boxes.append(wall(38,0.7,z,1.5,1.4,6,'tex/concrete.etx',(0.7,0.72,0.75)))
+        if wrnd.random() < 0.6:
+            boxes.append(wall(-38, 1.62, z + wrnd.uniform(-1, 1), 2.0, 0.22, 6.2, 'tex/camo_net.etx', (0.62, 0.66, 0.58), yaw=wrnd.uniform(-0.06, 0.06)))
+            boxes.append(wall(38, 1.62, z + wrnd.uniform(-1, 1), 2.0, 0.22, 6.2, 'tex/camo_net.etx', (0.62, 0.66, 0.58), yaw=wrnd.uniform(-0.06, 0.06)))
+    # low snow-crusted barriers by the gate (winter palette, no warm sand boxes)
+    for (sx, sz) in [(-7.5, 36.0), (7.5, 36.0)]:
+        boxes.append(wall(sx, 0.40, sz, 2.4, 0.80, 1.0, 'tex/damaged_concrete.etx', (0.66, 0.70, 0.74), yaw=wrnd.uniform(-0.08, 0.08)))
+        boxes.append(wall(sx, 0.86, sz, 2.5, 0.12, 1.1, 'tex/snow.etx', (0.88, 0.92, 0.96), yaw=wrnd.uniform(-0.08, 0.08)))
     props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
              for x,z in [(-8,5),(8,5),(-8,-5),(8,-5),(0,25)]]
+    # rock outcrops breaking through the snow on the ridge rim (decor)
+    for i in range(18):
+        ang = rnd.uniform(0, math.pi * 2)
+        r = rnd.uniform(52, 96)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        sz = rnd.uniform(2.5, 6.0)
+        boxes.append(deco(x, th(x, z) + sz * 0.25, z, sz, sz * 0.7, sz * 0.8, 'tex/snow_rock.etx', (0.48, 0.52, 0.56)))
     spawns = [([0,1.7,45], 0.0), ([4,1.7,45], 0.0)]
     boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-60.0, -50.0, -60.0), (60.0, 260.0, 60.0)))
-    return boxes, props, wps, spawns, targets
+    return boxes, props, wps, spawns, targets, ter
 
 def make_ice_variant(src_dir):
     src = os.path.join(src_dir, 'rock.png')
@@ -908,6 +1153,15 @@ def main():
         'tex/flash.etx':'flash.png', 'tex/spark.etx':'spark.png', 'tex/blood.etx':'blood.png',
         'tex/decal_hole.etx':'decal_hole.png', 'tex/decal_concrete.etx':'decal_concrete.png',
         'tex/decal_metal.etx':'decal_metal.png', 'tex/decal_wood.etx':'decal_wood.png',
+        'tex/gravel.etx':'gravel.png', 'tex/rust.etx':'rust.png',
+        'tex/forest_ground.etx':'forest_ground.png', 'tex/cliff_rock.etx':'cliff_rock.png',
+        'tex/snow_ground.etx':'snow_ground.png', 'tex/snow_rock.etx':'snow_rock.png',
+        'tex/mud.etx':'mud.png', 'tex/dirt_road.etx':'dirt_road.png',
+        'tex/roof_tile.etx':'roof_tile.png', 'tex/damaged_concrete.etx':'damaged_concrete.png',
+        'tex/mossy_rock.etx':'mossy_rock.png', 'tex/stone_wall.etx':'stone_wall.png',
+        'tex/sand.etx':'sand.png', 'tex/camo_net.etx':'camo_net.png',
+        'tex/concrete_panel.etx':'concrete_panel.png', 'tex/wood_planks.etx':'wood_planks.png',
+        'tex/asphalt_cracked.etx':'asphalt_cracked.png',
     }
     assets = {}
     for dest, src in tex_sources.items():
@@ -927,7 +1181,7 @@ def main():
     assets['tex/sky_forest.etx'] = make_sky_etx('forest', seed=53)
 
     # sounds (.ews offline synthesis)
-    for k, seed in [('gunshot',1),('suppressed',2),('explosion',3),('flashbang',4),('pickup',5),('melee',6)]:
+    for k, seed in [('gunshot',1),('suppressed',2),('explosion',3),('flashbang',4),('pickup',5),('melee',6),('flamer',7)]:
         assets['snd/'+k+'.ews'] = synth_sound(k, seed)
 
     # models (.emd offline-built)
@@ -945,17 +1199,19 @@ def main():
         'proving_ground':       dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
         'night_proving_ground': dict(sky='tex/sky_night.etx',  fog_start=40.0, fog_end=420.0),
         'city_block':           dict(sky='tex/sky_dusk.etx',   fog_start=110.0, fog_end=900.0),
-        'forest_mountain':      dict(sky='tex/sky_forest.etx', fog_start=120.0, fog_end=1100.0),
-        'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=140.0, fog_end=1200.0),
+        'forest_mountain':      dict(sky='tex/sky_forest.etx', fog_start=55.0, fog_end=430.0),
+        'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
     }
     def build_level(fname, name, desc, sky, fog, flags, builder):
-        boxes, props, wps, spawns, targets = builder()
+        res = builder()
+        boxes, props, wps, spawns, targets = res[:5]
+        terrain = res[5] if len(res) > 5 else None
         meta = level_meta[fname]
         bmin, bmax = level_bounds(boxes)
         assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets,
                                                   sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
-                                                  bounds=(bmin, bmax))
-        levels[fname] = (len(boxes), len(props))
+                                                  bounds=(bmin, bmax), terrain=terrain)
+        levels[fname] = (len(boxes), len(props), 'terrain %dx%d' % (terrain['nx'], terrain['nz']) if terrain else 'flat')
 
     # populate proving ground with every weapon on the stands & in the range
     boxes, props, _, spawns, targets = level_proving_ground()

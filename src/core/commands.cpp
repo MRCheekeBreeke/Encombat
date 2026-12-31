@@ -114,6 +114,12 @@ void Game::registerCommands() {
         if (w->magAmmo > newMag) w->magAmmo = newMag;
         return "attached " + a[0] + " to uid=" + std::to_string(w->uid);
     });
+    C("module", "module — переключить триггер на подствольный модуль (клавиша 3)", [&](auto&) {
+        const AttachmentDef* m = player_.underbarrelModule(weaponLib_);
+        if (!m) return std::string("no underbarrel module fitted on the active weapon");
+        player_.toggleUnderbarrel(weaponLib_);
+        return std::string("underbarrel ") + (player_.underbarrelActive ? "ACTIVE: " : "off (host weapon): ") + m->name;
+    });
     C("ammo", "ammo [count] — боезапас", [&](auto& a) {
         int n = argI(a, 0, 120);
         for (auto& [k, v] : player_.reserve) v = n;

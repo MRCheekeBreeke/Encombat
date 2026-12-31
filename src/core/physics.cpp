@@ -46,6 +46,25 @@ RigidBody& PhysicsWorld::addBody(const RigidBody& b) {
 void PhysicsWorld::clear() {
     bodies_.clear(); statics_.clear(); staticTags_.clear();
     respawnCount_ = 0;
+    terrain_ = nullptr;
+}
+
+// Box/sphere body vs the terrain heightfield: push the body up onto the ground under its
+// four footprint corners (a tilted support keeps boxes from balancing on a single pixel).
+void PhysicsWorld::resolveTerrain(RigidBody& b) {
+    if (!terrain_ || !b.collidesStatics) return;
+    Vec3 he = b.worldHalfExtents();
+    float hs[4] = { terrain_(b.pos.x + he.x, b.pos.z + he.z), terrain_(b.pos.x - he.x, b.pos.z + he.z),
+                    terrain_(b.pos.x + he.x, b.pos.z - he.z), terrain_(b.pos.x - he.x, b.pos.z - he.z) };
+    float ground = -1e9f;
+    for (float h : hs) if (h > ground) ground = h;
+    if (ground < -1e8f) return;
+    float bottom = b.pos.y - he.y;
+    if (bottom >= ground) return;
+    b.pos.y += (ground - bottom);
+    if (b.linVel.y < 0) b.linVel.y = 0;
+    b.grounded = true;
+    b.contacts++;
 }
 
 void PhysicsWorld::applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint) {
@@ -284,8 +303,10 @@ void PhysicsWorld::step(float dt) {
 
             b.contacts = 0;
             b.grounded = false;
-            if (b.collidesStatics)
+            if (b.collidesStatics) {
                 for (const auto& box : statics_) resolveStatic(b, box);
+                resolveTerrain(b);
+            }
             clampToBounds(b);
         }
         for (size_t i = 0; i < bodies_.size(); ++i)

@@ -34,103 +34,227 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     }
     r.drawRect2D(cx - 1*s, 20*s, 2*s, 12*s, accent);
 
-    // Minimap (top left): north-up tactical panel. Walls/structures are collected around
-    // the player every frame and drawn as filled rectangles, with the world-to-map transform
-    // built from a proper basis so shapes never shear or swing when the player turns.
-    float mx = 24*s, my = 24*s, ms = 150*s;
-    r.drawRect2D(mx, my, ms, ms, Color(0.03f,0.05f,0.06f,0.80f));
-    // Clip the map contents by drawing an inner background after computing, then culling
-    // every rectangle against the panel bounds.
+    // ------------------------------------------------------------------ minimap
+    // North-up tactical panel:
+    //  * real terrain shading from the level heightfield (hillshade + low->high colour ramp)
+    //  * structural footprints with rotation (blueprint-style fill + outline), height-weighted
+    //  * props, live grenades, targets, ground weapons
+    //  * the player as a canvas-coloured chevron with a view cone; off-map items clamp to
+    //    the panel edge with a marker
+    //  * scale bar adapts to the visible range, grid lines every 25 m
+    float mx = 24*s, my = 24*s, ms = 176*s;
+    r.drawRect2D(mx, my, ms, ms, Color(0.030f,0.045f,0.055f,0.88f));
     float cxMap = mx + ms * 0.5f, cyMap = my + ms * 0.5f;
-    // Range adapts to the level bounds so big outdoors maps (forest/winter) fit in the panel
-    // instead of showing an empty square, while the small proving ground stays zoomed in.
-    float halfExtent = 42.0f;
     const Level& lv = world.level();
+    float halfExtent = 39.0f;
     if (lv.hasBounds) {
-        // Base the range on the level footprint (not the player's offset from the centre), so
-        // standing at the south edge of the proving ground does not zoom the map all the way out.
         float span = std::max(lv.boundsMax.x - lv.boundsMin.x, lv.boundsMax.z - lv.boundsMin.z) * 0.55f;
-        halfExtent = std::min(std::max(halfExtent, span), 260.0f);
+        halfExtent = std::min(std::max(halfExtent, span), 210.0f);
     }
-    float ppm = (ms * 0.5f) / halfExtent;          // pixels per metre
+    float ppm = (ms * 0.5f) / halfExtent;
     auto toMap = [&](float wx, float wz) -> Vec2 {
-        // North is -Z in world space (camera forward at yaw 0 is -Z), so north is up on the
-        // panel: +Z (south) increases screen Y, -Z (north) decreases it.
+        // North (-Z) is up: +Z (south) increases screen Y, +X (east) increases screen X.
         return Vec2(cxMap + (wx - p.pos.x) * ppm, cyMap + (wz - p.pos.z) * ppm);
     };
-    auto insidePanel = [&](float x, float y, float w, float h) {
-        return x + w > mx && x < mx + ms && y + h > my && y < my + ms;
-    };
-    for (auto& b : world.level().boxes) {
-        if (!b.solid || !b.visible) continue;           // invisible boundary walls are not shown
-        if (b.size.y < 0.6f) continue;                  // floors/ground
-        if (b.size.y > 26.0f) continue;                 // towering backdrop scenery
-        if (std::max(b.size.x, b.size.z) > 60.0f) continue; // huge terrain aprons
-        Vec3 lo = b.pos - b.size * 0.5f, hi = b.pos + b.size * 0.5f;
-        // Axis-aligned footprint in world space -> axis-aligned rectangle in map space.
-        Vec2 a0 = toMap(lo.x, hi.z), a1 = toMap(hi.x, lo.z);
-        float rx = std::min(a0.x, a1.x), ry = std::min(a0.y, a1.y);
-        float rw = std::max(1.0f, std::abs(a1.x - a0.x));
-        float rh = std::max(1.0f, std::abs(a1.y - a0.y));
-        if (!insidePanel(rx, ry, rw, rh)) continue;
-        bool tall = b.size.y > 3.0f;
-        Color c = tall ? Color(0.32f,0.40f,0.38f,0.75f) : Color(0.22f,0.28f,0.27f,0.65f);
-        r.drawRect2D(rx, ry, rw, rh, c);
+    auto inPanel = [&](float x, float y) { return x > mx + 2*s && x < mx + ms - 2*s && y > my + 2*s && y < my + ms - 2*s; };
+
+    // World -> sampleable height / hillshade, used for terrain tinting.
+    const Terrain& ter = world.terrain();
+    auto worldHalfAt = [&](float wx, float wz) -> float { return halfExtent; };
+
+    // --- terrain shading: sample the heightfield on a coarse grid of pixels and paint it
+    // with a colour ramp + hillshade. Resolution ~ms/22 cells.
+    if (ter.present) {
+        int cells = 22;
+        float cs = (halfExtent * 2.0f) / float(cells);
+        float px = ms / float(cells);
+        float hMin = 1e9f, hMax = -1e9f;
+        for (int iy = 0; iy <= cells; ++iy) for (int ix = 0; ix <= cells; ++ix) {
+            float wx = p.pos.x - halfExtent + (ix + 0.5f) * cs;
+            float wz = p.pos.z - halfExtent + (iy + 0.5f) * cs;
+            float h = ter.heightAt(wx, wz);
+            if (h > -1e8f) { hMin = std::min(hMin, h); hMax = std::max(hMax, h); }
+        }
+        if (hMax - hMin < 0.5f) { hMin = 0; hMax = 1; }
+        const Color lo(0.065f, 0.105f, 0.095f, 1.0f);
+        const Color hi(0.205f, 0.235f, 0.165f, 1.0f);
+        Vec3 lightDir = glm::normalize(Vec3(-0.55f, 0.72f, -0.42f)); // NW sun
+        for (int iy = 0; iy < cells; ++iy) for (int ix = 0; ix < cells; ++ix) {
+            float wx = p.pos.x - halfExtent + (ix + 0.5f) * cs;
+            float wz = p.pos.z - halfExtent + (iy + 0.5f) * cs;
+            float h = ter.heightAt(wx, wz);
+            if (h < -1e8f) continue;
+            Vec3 n = ter.normalAt(wx, wz);
+            float sh = clampf(0.35f + 0.65f * glm::dot(n, lightDir), 0.15f, 1.0f);
+            float t = (h - hMin) / (hMax - hMin);
+            Color c = Color(lo.r * (1.0f - t) + hi.r * t, lo.g * (1.0f - t) + hi.g * t,
+                            lo.b * (1.0f - t) + hi.b * t, 1.0f);
+            c.r *= sh; c.g *= sh; c.b *= sh; c.a = 1.0f;
+            // clip cell to the panel interior
+            float x0 = std::max(mx + 1*s, cxMap + (wx - p.pos.x - cs * 0.5f) * ppm);
+            float y0 = std::max(my + 1*s, cyMap + (wz - p.pos.z - cs * 0.5f) * ppm);
+            float x1 = std::min(mx + ms - 1*s, cxMap + (wx - p.pos.x + cs * 0.5f) * ppm);
+            float y1 = std::min(my + ms - 1*s, cyMap + (wz - p.pos.z + cs * 0.5f) * ppm);
+            if (x1 > x0 && y1 > y0) r.drawRect2D(x0, y0, x1 - x0 + 0.5f, y1 - y0 + 0.5f, c);
+        }
     }
-    // Player arrow: solid triangle pointing along the player's facing direction.
-    // Screen-up on the map is north (-Z), so a player facing yaw 0 (looking towards -Z) points up.
-    float yawMap = -p.yaw;                          // clockwise from north
-    auto dirPt = [&](float ang, float len) -> Vec2 {
-        // ang radians clockwise from "up"
-        return Vec2(cxMap + std::sin(ang) * len, cyMap - std::cos(ang) * len);
-    };
-    Vec2 tip = dirPt(yawMap, 10*s);
-    Vec2 baseC = dirPt(yawMap + 3.14159265f, 6*s);
-    Vec2 left = Vec2(tip.x + (baseC.x - tip.x) * 0.0f, 0);
-    (void)left;
-    // Base corners are perpendicular to the facing direction.
-    float fx = std::sin(yawMap), fy = -std::cos(yawMap);      // forward in screen space
-    float rx2 = -fy, ry2 = fx;                                 // right (screen space)
-    Vec2 b0(baseC.x - rx2 * 5.0f*s, baseC.y - ry2 * 5.0f*s);
-    Vec2 b1(baseC.x + rx2 * 5.0f*s, baseC.y + ry2 * 5.0f*s);
-    float ymin = std::min(tip.y, std::min(b0.y, b1.y));
-    float ymax = std::max(tip.y, std::max(b0.y, b1.y));
-    int rowStep = std::max(1, int(s));
-    for (float y = ymin; y <= ymax; y += float(rowStep)) {
-        float yc = y + 0.5f * rowStep;
-        // Edge intersection helper: x where the segment (a->b) crosses scanline yc.
-        auto edgeX = [&](Vec2 a, Vec2 b, bool& ok) -> float {
-            float dy = b.y - a.y;
-            if (std::abs(dy) < 1e-4f) { ok = false; return 0; }
-            float t = (yc - a.y) / dy;
-            if (t < -0.02f || t > 1.02f) { ok = false; return 0; }
-            ok = true;
-            return a.x + (b.x - a.x) * t;
+
+    // --- 25 m grid lines (subtle) for distance reading
+    {
+        float gridStep = 25.0f * ppm;
+        if (gridStep > 6*s) {
+            float ox = cxMap - std::fmod(p.pos.x, 25.0f) * ppm;
+            float oy = cyMap - std::fmod(p.pos.z, 25.0f) * ppm;
+            for (float x = ox; x < mx + ms; x += gridStep)
+                if (x > mx + 1*s) r.drawRect2D(x, my + 1*s, 1*s, ms - 2*s, Color(0.55f, 0.72f, 0.65f, 0.07f));
+            for (float y = oy; y < my + ms; y += gridStep)
+                if (y > my + 1*s) r.drawRect2D(mx + 1*s, y, ms - 2*s, 1*s, Color(0.55f, 0.72f, 0.65f, 0.07f));
+        }
+    }
+
+    // --- structure footprints, rotation-aware, with outline + interior hatch
+    auto drawFootprint = [&](const Vec3& pos, const Vec3& size, float yaw, const Color& fill, const Color& line) {
+        float hx = size.x * 0.5f, hz = size.z * 0.5f;
+        float cy = std::cos(yaw), sy = std::sin(yaw);
+        auto P = [&](float lx, float lz) -> Vec2 {
+            float wx = pos.x + lx * cy + lz * sy;
+            float wz = pos.z - lx * sy + lz * cy;
+            return toMap(wx, wz);
         };
-        float xs[3]; int xn = 0; bool ok;
-        float x1 = edgeX(tip, b0, ok); if (ok) xs[xn++] = x1;
-        float x2 = edgeX(b0, b1, ok); if (ok) xs[xn++] = x2;
-        float x3 = edgeX(b1, tip, ok); if (ok) xs[xn++] = x3;
-        if (xn < 2) continue;
-        float lo = xs[0], hi = xs[0];
-        for (int k = 1; k < xn; ++k) { lo = std::min(lo, xs[k]); hi = std::max(hi, xs[k]); }
-        if (hi > lo) r.drawRect2D(lo, y, hi - lo, float(rowStep), accent);
+        Vec2 q[4] = {P(-hx,-hz), P(hx,-hz), P(hx,hz), P(-hx,hz)};
+        // cull when the whole quad is off the panel
+        float minx = q[0].x, maxx = q[0].x, miny = q[0].y, maxy = q[0].y;
+        for (int i = 1; i < 4; ++i) {
+            minx = std::min(minx, q[i].x); maxx = std::max(maxx, q[i].x);
+            miny = std::min(miny, q[i].y); maxy = std::max(maxy, q[i].y);
+        }
+        if (maxx < mx || minx > mx + ms || maxy < my || miny > my + ms) return;
+        r.drawPoly2D(q, 4, fill);
+        for (int i = 0; i < 4; ++i) {
+            Vec2 a = q[i], b = q[(i + 1) % 4];
+            float len = glm::length(b - a);
+            if (len < 0.5f) continue;
+            // one axis-aligned-ish segment: thin rect via 4-point polygon
+            Vec2 d = (b - a) / len, n(-d.y * 0.5f * s, d.x * 0.5f * s);
+            Vec2 seg[4] = {a + n, b + n, b - n, a - n};
+            r.drawPoly2D(seg, 4, line);
+        }
+    };
+    for (auto& b : lv.boxes) {
+        if (!b.solid || !b.visible) continue;             // invisible boundary walls
+        if (b.size.y < 0.55f) continue;                  // floors, ground slabs, kerbs
+        if (b.size.y > 30.0f) continue;                  // skyline / backdrop scenery
+        float foot = std::max(b.size.x, b.size.z);
+        if (foot > 60.0f) continue;                      // aprons
+        // Small scatter (tree trunks, canopies, bushes, boulders, barrels) is drawn as a
+        // small dot coloured by material instead of an outlined footprint: outlines on
+        // hundreds of trees turned the forest map into unreadable noise.
+        if (foot < 4.5f) {
+            Vec2 q = toMap(b.pos.x, b.pos.z);
+            if (!inPanel(q.x, q.y)) continue;
+            bool foliage = b.texture.find("forest_ground") != std::string::npos ||
+                           b.texture.find("grass") != std::string::npos;
+            bool wood = b.texture.find("wood") != std::string::npos;
+            Color c = foliage ? Color(0.20f, 0.42f, 0.22f, 0.62f)
+                    : wood    ? Color(0.42f, 0.32f, 0.20f, 0.62f)
+                              : Color(0.42f, 0.46f, 0.44f, 0.55f);
+            float r2 = clampf(foot * ppm * 0.6f, 1.6f * s, 4.5f * s);
+            r.drawRect2D(q.x - r2, q.y - r2, r2 * 2.0f, r2 * 2.0f, c);
+            continue;
+        }
+        // Height-weighted palette: tall = brighter walls, low cover = dimmer.
+        float t = clampf((b.size.y - 0.55f) / 10.0f, 0.0f, 1.0f);
+        Color fill = Color(0.30f + 0.12f * t, 0.42f + 0.13f * t, 0.36f + 0.12f * t, 0.50f + 0.22f * t);
+        drawFootprint(b.pos, b.size, b.yaw, fill, Color(0.62f, 0.80f, 0.68f, 0.55f));
     }
-    // North marker: the highlighted north indicator is the contrast colour (orange), the
-    // same accent used for the game icon. It sits in the top-left of the panel (the map
-    // rotates the indicator on the compass strip, the panel itself stays north-up).
+
+    // --- targets, ground weapons, live grenades
+    for (auto& t : lv.targets) {
+        Vec2 q = toMap(t.pos.x, t.pos.z);
+        if (!inPanel(q.x, q.y)) continue;
+        Color c = t.hit ? Color(0.55f, 0.55f, 0.55f, 0.8f) : Color(1.0f, 0.35f, 0.28f, 0.95f);
+        r.drawRect2D(q.x - 2.5f*s, q.y - 2.5f*s, 5*s, 5*s, c);
+        r.drawRect2D(q.x - 1*s, q.y - 1*s, 2*s, 2*s, Color(0.05f,0.06f,0.06f,0.9f));
+    }
+    struct GroundWeaponView { WeaponInstance weapon; bool active; float bob; };
+    extern std::vector<GroundWeaponView>* g_groundWeapons;
+    if (g_groundWeapons) {
+        for (auto& gw : *g_groundWeapons) {
+            if (!gw.active) continue;
+            Vec2 q = toMap(gw.weapon.pos.x, gw.weapon.pos.z);
+            if (!inPanel(q.x, q.y)) continue;
+            Vec2 tri[3] = {Vec2(q.x, q.y - 3.5f*s), Vec2(q.x + 3.0f*s, q.y + 2.5f*s), Vec2(q.x - 3.0f*s, q.y + 2.5f*s)};
+            r.drawPoly2D(tri, 3, Color(0.85f, 0.72f, 0.30f, 0.85f));
+        }
+    }
+    extern std::vector<Grenade>* g_grenades;
+    if (g_grenades) {
+        for (auto& gr : *g_grenades) {
+            Vec2 q = toMap(gr.pos.x, gr.pos.z);
+            if (!inPanel(q.x, q.y)) continue;
+            float pulse = 2.0f + 1.5f * std::sin(float(now) * 14.0f);
+            Color c = gr.flash ? Color(0.85f, 0.9f, 1.0f, 0.95f) : Color(1.0f, 0.55f, 0.2f, 0.95f);
+            r.drawRect2D(q.x - pulse*s, q.y - pulse*s, pulse*2*s, pulse*2*s, c);
+        }
+    }
+
+    // --- player: view cone + chevron (canvas-coloured so it never blends with the map)
+    {
+        // View direction on the north-up map: yaw 0 looks north (-Z, up).
+        float a = -p.yaw;                       // clockwise from up
+        Vec2 fwd2(std::sin(a), -std::cos(a));
+        Vec2 right2(-fwd2.y, fwd2.x);
+        Vec2 c0(cxMap, cyMap);
+        // cone
+        float coneHalf = 0.42f, coneLen = 46*s * (p.ads ? 1.4f : 1.0f);
+        Vec2 cone[3] = {c0, toMap(p.pos.x + (fwd2.x * std::cos(-coneHalf) - fwd2.y * std::sin(-coneHalf)) * halfExtent,
+                                   p.pos.z + (fwd2.y * std::cos(-coneHalf) + fwd2.x * std::sin(-coneHalf)) * halfExtent),
+                            toMap(p.pos.x + (fwd2.x * std::cos(coneHalf) - fwd2.y * std::sin(coneHalf)) * halfExtent,
+                                   p.pos.z + (fwd2.y * std::cos(coneHalf) + fwd2.x * std::sin(coneHalf)) * halfExtent)};
+        (void)coneLen;
+        // clip the cone to the panel rectangle by clamping its two far points
+        for (int k = 1; k < 3; ++k) {
+            cone[k].x = clampf(cone[k].x, mx + 2*s, mx + ms - 2*s);
+            cone[k].y = clampf(cone[k].y, my + 2*s, my + ms - 2*s);
+        }
+        r.drawPoly2D(cone, 3, Color(0.55f, 0.85f, 0.30f, 0.09f));
+        Vec2 tip = c0 + fwd2 * 10.5f*s;
+        Vec2 bl = c0 - fwd2 * 6.5f*s - right2 * 5.5f*s;
+        Vec2 br = c0 - fwd2 * 6.5f*s + right2 * 5.5f*s;
+        Vec2 notch = c0 - fwd2 * 3.0f*s;
+        Vec2 chev[4] = {tip, br, notch, bl};
+        r.drawPoly2D(chev, 4, Color(0.02f, 0.03f, 0.03f, 0.95f));       // dark outline pass
+        Vec2 t2 = c0 + fwd2 * 9.0f*s;
+        Vec2 l2 = c0 - fwd2 * 5.0f*s - right2 * 4.2f*s;
+        Vec2 r2 = c0 - fwd2 * 5.0f*s + right2 * 4.2f*s;
+        Vec2 n2 = c0 - fwd2 * 2.5f*s;
+        Vec2 chev2[4] = {t2, r2, n2, l2};
+        r.drawPoly2D(chev2, 4, accent);
+    }
+
+    // --- north marker (top-left of the panel, orange = contrast accent)
     Color north(0.98f, 0.55f, 0.12f);
-    r.drawRect2D(mx, my, 20*s, 20*s, Color(0.02f,0.03f,0.04f,0.85f));
-    text.drawCentered(r, mx + 10*s, my + 3*s, "N", 13*s, north, true);
-    // Scale bar (10 m) with a small label, plus the panel border and sector tag.
-    float barW = 10.0f * ppm;
-    float sbY = my + ms - 10*s;
-    r.drawRect2D(mx + 6*s, sbY, barW, 2*s, Color(0.80f,0.88f,0.82f,0.9f));
-    r.drawRect2D(mx + 6*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
-    r.drawRect2D(mx + 6*s + barW - 1.5f*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
-    // Panel footer strip: sector tag, clear of map geometry.
-    r.drawRect2D(mx, my + ms - 22*s, ms, 22*s, Color(0.02f,0.03f,0.04f,0.80f));
-    text.draw(r, mx + 6*s, my + ms - 18*s, "SECTOR // 2082", 10*s, dim, false);
+    r.drawRect2D(mx, my, 18*s, 18*s, Color(0.02f,0.03f,0.04f,0.88f));
+    text.drawCentered(r, mx + 9*s, my + 2*s, "N", 12*s, north, true);
+
+    // --- scale bar: choose a round distance that fits ~1/3 of the panel
+    {
+        float meters = 10.0f;
+        for (float cand : {5.0f, 10.0f, 25.0f, 50.0f, 100.0f, 200.0f}) {
+            if (cand * ppm <= ms * 0.42f) meters = cand;
+        }
+        float barW = meters * ppm;
+        float sbY = my + ms - 12*s;
+        r.drawRect2D(mx + 7*s, sbY, barW, 2*s, Color(0.80f,0.88f,0.82f,0.9f));
+        r.drawRect2D(mx + 7*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
+        r.drawRect2D(mx + 7*s + barW - 1.5f*s, sbY - 4*s, 1.5f*s, 6*s, Color(0.80f,0.88f,0.82f,0.9f));
+        std::string label = (meters >= 1.0f ? std::to_string(int(meters)) + " m" : "");
+        text.draw(r, mx + 7*s + barW + 5*s, sbY - 5*s, label, 9*s, dim, false);
+    }
+    // --- footer strip: sector tag + map name
+    r.drawRect2D(mx, my + ms - 24*s, ms, 24*s, Color(0.02f,0.03f,0.04f,0.82f));
+    std::string tag = lv.name.empty() ? std::string("SECTOR // 2082") : lv.name;
+    text.draw(r, mx + 6*s, my + ms - 20*s, tag, 10*s, dim, false);
     r.drawRectOutline2D(mx, my, ms, ms, Color(0.45f,0.65f,0.55f,0.65f), 1*s);
 
     // Crosshair (dynamic spread)
@@ -155,20 +279,52 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
         r.drawRect2D(cx + 10*s, H*0.5f - 1*s, 4*s, 2*s, hc);
     }
 
-    // Ammo block (bottom right) — HUD no health bar
+    // Ammo block (bottom right) — HUD no health bar. Layout (top to bottom):
+    //   module strip ("3 MODULE ...")  -> weapon name strip -> big magazine counter + /reserve
+    // Every strip has its own band so nothing overlaps (the old block drew the name on
+    // top of the counter and the attachment list over the reserve line).
     float rx = W - 26*s, by = H - 26*s;
-    r.drawRect2D(rx - 210*s, by - 78*s, 210*s, 78*s, Color(0.02f,0.03f,0.04f,0.5f));
-    r.drawRect2D(rx - 210*s, by - 78*s, 3*s, 78*s, accent);
+    float blkX = rx - 210*s, blkW = 210*s;
+    float nameY = by - 112*s, nameH = 20*s;    // weapon name strip
+    float gridY = by - 84*s,  gridH = 58*s;    // counter strip
+    r.drawRect2D(blkX, gridY, blkW, gridH, Color(0.02f,0.03f,0.04f,0.5f));
+    r.drawRect2D(blkX, gridY, 3*s, gridH, accent);
     if (w && d) {
-        text.drawRight(r, rx - 12*s, by - 72*s, d->name, 16*s, white);
+        r.drawRect2D(blkX, nameY, blkW, nameH, Color(0.02f,0.03f,0.04f,0.55f));
+        text.drawRight(r, rx - 10*s, nameY + 3*s, d->name, 12*s, white);
         std::string mag = std::to_string(w->magAmmo);
         int res = p.reserve.find(d->ammoName) != p.reserve.end() ? p.reserve.find(d->ammoName)->second : 0;
-        text.drawRight(r, rx - 12*s, by - 52*s, mag, 42*s, w->magAmmo <= d->magSize/4 ? Color(1,0.45f,0.3f) : white);
-        text.drawRight(r, rx - 12*s, by - 26*s, "/ " + std::to_string(res), 17*s, dim);
-        if (p.reloading) text.drawRight(r, rx - 80*s, by - 46*s, "RELOADING", 12*s, accent);
-        std::string atts;
-        for (auto& a : w->attachments) atts += lib.attachment(a) ? lib.attachment(a)->category + " " : "";
-        text.drawRight(r, rx - 12*s, by - 14*s, atts, 9*s, dim, false);
+        text.drawRight(r, rx - 10*s, gridY + 2*s, mag, 36*s, w->magAmmo <= d->magSize/4 ? Color(1,0.45f,0.3f) : white);
+        text.drawRight(r, rx - 10*s, gridY + gridH - 18*s, "/ " + std::to_string(res), 13*s, dim);
+        if (p.reloading) text.draw(r, blkX + 10*s, gridY + 8*s, "RELOADING", 11*s, accent);
+
+        // --- underbarrel module strip (key "3"): tells the player whether the trigger
+        // fires the host weapon or the fitted underbarrel module, plus module ammo pips.
+        const AttachmentDef* mod = p.underbarrelModule(lib);
+        float byy = nameY - 26*s, bh = 22*s;
+        r.drawRect2D(blkX, byy, blkW, bh, Color(0.02f,0.03f,0.04f,0.55f));
+        if (!mod) {
+            r.drawRect2D(blkX, byy, 3*s, bh, Color(0.35f,0.38f,0.40f,0.8f));
+            text.draw(r, blkX + 9*s, byy + 5*s, "3  MODULE", 9*s, dim, false);
+            text.drawRight(r, rx - 10*s, byy + 5*s, "NOT FITTED", 9*s, dim, false);
+        } else {
+            std::string kind = mod->underbarrel == "shotgun" ? "SHOTGUN" :
+                               (mod->underbarrel == "grenade" ? "GRENADE 40MM" : "FLAMETHROWER");
+            bool on = p.underbarrelActive;
+            r.drawRect2D(blkX, byy, 3*s, bh, on ? accent : Color(0.55f, 0.62f, 0.58f, 0.8f));
+            text.draw(r, blkX + 9*s, byy + 5*s, on ? "3  MODULE [ACTIVE]" : "3  MODULE", 9*s, on ? accent : dim, false);
+            text.drawRight(r, rx - 10*s, byy + 5*s, kind, 9*s, on ? white : dim);
+            int cap = p.moduleCap > 0 ? p.moduleCap : (mod->underbarrel == "shotgun" ? 4 :
+                      (mod->underbarrel == "grenade" ? 2 : 4));
+            // Ammo pips sit inside the module strip's own band (left half), clear of text.
+            for (int i = 0; i < cap; ++i) {
+                float frac = clampf(float(p.wModuleAmmo - i), 0.0f, 1.0f);
+                Color pc(0.28f, 0.32f, 0.30f, 0.9f);
+                Color on2 = on ? accent : Color(0.72f, 0.78f, 0.74f, 0.95f);
+                r.drawRect2D(blkX + 9*s + i * 12*s + 96*s, byy + 16*s, 10*s, 3*s, pc);
+                if (frac > 0.01f) r.drawRect2D(blkX + 9*s + i * 12*s + 96*s, byy + 16*s, 10*s * frac, 3*s, on2);
+            }
+        }
     } else {
         text.drawRight(r, rx - 12*s, by - 40*s, "NO WEAPON", 18*s, dim);
     }

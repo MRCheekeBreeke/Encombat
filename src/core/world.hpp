@@ -10,6 +10,7 @@ struct LevelBox {
     int material = 0;
     bool solid = true;
     bool visible = true;     // invisible boundary walls are solid but never drawn
+    float yaw = 0.0f;        // rotation around Y (radians); physics/minimap use the AABB
 };
 struct LevelProp {
     Vec3 pos, size;
@@ -25,6 +26,24 @@ struct LevelWeapon {
 };
 struct SpawnPoint { Vec3 pos; float yaw = 0; };
 struct Target { Vec3 pos, size; int type = 0; bool hit = false; };
+
+// Heightfield terrain (level v3). A regular grid of heights over [originX..originX+(nx-1)*cell] x
+// [originZ..originZ+(nz-1)*cell]; sampled bilinearly for rendering, physics and the minimap.
+struct Terrain {
+    bool present = false;
+    float originX = 0, originZ = 0, cell = 5.0f, tile = 8.0f;
+    int nx = 0, nz = 0;
+    std::string texture;                 // ground texture (gentle slopes / tops)
+    std::string texture2;                // rock texture for steep slopes (optional)
+    std::vector<float> heights;          // nx * nz row-major (z rows, x columns)
+    std::vector<float> normals;          // nx * nz * 3 (precomputed vertex normals)
+    // Render meshes (positions / uvs / normals), built once at load: [0] ground, [1] rock.
+    std::vector<float> meshVerts, meshUVs, meshNorms;
+    std::vector<float> rockVerts, rockUVs, rockNorms;
+    float heightAt(float x, float z) const;   // -1e9 when outside the terrain
+    Vec3 normalAt(float x, float z) const;
+    void buildMesh();
+};
 
 // .elvl binary level format (no JSON): see tools/make_assets.py
 struct Level {
@@ -42,6 +61,7 @@ struct Level {
     // and decorative scenery). Used for minimap bounds and physics limits.
     Vec3 boundsMin{-1e9f}, boundsMax{1e9f};
     bool hasBounds = false;
+    Terrain terrain;
 };
 
 class World {
@@ -59,6 +79,10 @@ public:
     // Nearest floor height under the capsule (searches downward from `foot` up to maxDrop).
     bool floorBelow(const Vec3& foot, float radius, float maxDrop, float& floorY) const;
     const Level& level() const { return level_; }
+    // Terrain height at a world position (-1e9 when the map has no terrain / is outside it).
+    float terrainHeight(float x, float z) const { return level_.terrain.present ? level_.terrain.heightAt(x, z) : -1e9f; }
+    bool hasTerrain() const { return level_.terrain.present; }
+    const Terrain& terrain() const { return level_.terrain; }
     const std::vector<LevelWeapon>& groundWeapons() const { return level_.weapons; }
     const std::string& currentMap() const { return mapName_; }
     bool loaded() const { return !mapName_.empty(); }
