@@ -74,6 +74,8 @@ private:
     bool noclip_ = false, god_ = false, showFps_ = false, nightVisionReady_ = false;
     bool paused_ = false;
     float pauseShownAt_ = 0.0f;
+    float occTimer_ = 0.0f;
+    std::vector<int> rocketVoices_;      // rocket-loop voice ids kept alive this frame
     // Persisted settings (also editable from the pause menu / console).
     struct Settings {
         float sensitivity = 1.0f;

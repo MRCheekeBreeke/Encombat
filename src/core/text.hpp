@@ -23,6 +23,10 @@ private:
         std::map<int, Glyph> glyphs;
         unsigned atlas = 0;        // GL texture in hardware mode, software surface id in headless mode
         int pixelSize = 40;
+        // Ascender height in atlas pixels: draw() treats its y argument as the TOP of the
+        // text line (all UI layout places labels by their top edge), so glyphs are shifted
+        // down by the ascender from the baseline stb_truetype reports them at.
+        float ascent = 30.0f;
     };
     std::vector<Font> fonts_;
     int active_ = 0;

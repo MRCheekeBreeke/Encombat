@@ -269,6 +269,45 @@ int main(int argc, char** argv) {
     check(enc::g_audio->soundCount() >= 6 || game.console().execute("dump_audio " + shotDir + "/mix.wav").find("wrote") != std::string::npos,
           "audio assets load and mix");
     check(fs::exists(shotDir + "/mix.wav"), "audio WAV dump written");
+    // 9b. Audio loads the catalogue from the archive (the old loader compared the COMPRESSED
+    // .ews size with the uncompressed PCM size and rejected every sound as "bad .ews").
+    {
+        auto& au = *enc::g_audio;
+        check(au.load("snd/rifle_556.ews") && au.load("snd/explosion_flash.ews") && au.load("snd/amb_forest.ews"),
+              "audio: compressed .ews resources decode from the archive");
+        std::vector<int16_t> pcm(1024 * 2);
+        au.stopAll();
+        au.play("snd/rifle_556.ews", 1.0f);
+        au.mix(pcm.data(), 1024);
+        int peak = 0;
+        for (int16_t v : pcm) peak = std::max(peak, std::abs(int(v)));
+        check(peak > 200, "audio: a played voice produces audible samples");
+        // 3D model: left/right pan + ITD, front/back brightness, elevation, occlusion,
+        // Doppler and the speed-of-sound delay.
+        au.setListener(enc::Vec3(0, 1.7f, 0), 0.0f, 0.0f);
+        auto L = au.probe3D(enc::Vec3(-10, 1.7f, 0));
+        auto R = au.probe3D(enc::Vec3(10, 1.7f, 0));
+        check(L.panL > 0.9f && L.panR < 0.1f && R.panR > 0.9f && R.panL < 0.1f, "audio 3D: left/right constant-power pan");
+        check(L.itdMs > 0.4f && R.itdMs < -0.4f, "audio 3D: inter-aural time delay flips with the side");
+        auto F = au.probe3D(enc::Vec3(0, 1.7f, -10));
+        auto B = au.probe3D(enc::Vec3(0, 1.7f, 10));
+        check(F.lpL > B.lpL + 0.1f && F.gain > B.gain, "audio 3D: rear sources are duller and quieter than front");
+        auto Up = au.probe3D(enc::Vec3(0, 11.7f, 0));
+        auto Dn = au.probe3D(enc::Vec3(0, -8.3f, 0));
+        check(Up.elevationDeg > 60.0f && Up.gain > Dn.gain && Up.lpL > Dn.lpL, "audio 3D: above is brighter/louder than below");
+        auto D30 = au.probe3D(enc::Vec3(30, 1.7f, 0));
+        auto D120 = au.probe3D(enc::Vec3(120, 1.7f, 0));
+        check(D120.gain < D30.gain * 0.5f && D120.lpL < D30.lpL, "audio 3D: distance attenuates and muffles");
+        check(std::abs(D120.delay - 120.0f / 343.0f) < 0.01f, "audio 3D: speed-of-sound propagation delay");
+        auto Dop = au.probe3D(enc::Vec3(-30, 1.7f, 0), enc::Vec3(30, 0, 0));
+        auto DopAway = au.probe3D(enc::Vec3(-30, 1.7f, 0), enc::Vec3(-30, 0, 0));
+        check(Dop.doppler > 1.02f && DopAway.doppler < 0.98f, "audio 3D: Doppler rises when closing, falls when receding");
+        // menu music: the track opens as a stream and the buffer decodes
+        au.playMusic("mus_menu_main");
+        check(au.musicPlaying(), "audio: menu music track opens as a stream");
+        au.stopMusic();
+        au.stopAll();
+    }
 
     // 10. Dedicated-server protocol encode/decode
     enc::Packet p; p.type = enc::PacketType::Connect; p.seq = 77; p.payload = {1,2,3};

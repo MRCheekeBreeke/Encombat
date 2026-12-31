@@ -81,8 +81,12 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     g_textureManager->init(dataDir_);
     g_modelManager = new ModelManager();
     g_modelManager->init(dataDir_, g_textureManager);
-    g_audio = new AudioEngine();
-    g_audio->init(dataDir_);
+    // g_audio points at the live engine owned by Game: main() starts the OS audio sink on
+    // it, the console talks to it, and the mixer actually has voices to play. (An earlier
+    // version allocated a second, empty AudioEngine here, so every game sound went into
+    // an engine nobody was listening to.)
+    g_audio = &audio_;
+    audio_.init(dataDir_);
     g_grenades = &grenades_;
     g_groundWeapons = &groundWeapons_;
 
@@ -131,7 +135,15 @@ void Game::applyCvars() {
     if (g_ballistics) {
         // wind is a standalone command; keep whatever was set.
     }
-    audio_.setMasterGain(clampf(getF("snd_volume", 1.0f), 0.0f, 1.0f));
+    float sndVol = clampf(getF("snd_volume", 1.0f), 0.0f, 1.0f);
+    if (getI("snd_mute", 0) != 0) sndVol = 0.0f;
+    audio_.setMasterGain(sndVol);
+    audio_.setMusicGain(clampf(getF("snd_musicvolume", 0.5f), 0.0f, 1.0f));
+    audio_.setMaxVoices(size_t(std::max(1, getI("snd_channels", 64))));
+    audio_.set3DEnabled(getI("snd_3d", 1) != 0);
+    audio_.setDopplerEnabled(getI("snd_doppler", 1) != 0);
+    audio_.setOcclusionEnabled(getI("snd_occlusion", 1) != 0);
+    audio_.setSpeedOfSoundDelay(getI("snd_speed_of_sound", 1) != 0);
     settings_.sensitivity = clampf(getF("sensitivity", 1.0f), 0.1f, 5.0f);
     player_.sensScale = settings_.sensitivity;
     if (g_renderer) g_renderer->setVignette(clampf(getF("r_vignette", 0.0f), 0.0f, 1.0f));
@@ -142,7 +154,7 @@ void Game::shutdown() {
     server_.stop(); client_.disconnect();
     delete g_ballistics; g_ballistics = nullptr;
     delete g_physics; g_physics = nullptr;
-    delete g_audio; g_audio = nullptr;
+    g_audio = nullptr;
     delete g_modelManager; g_modelManager = nullptr;
     delete g_textureManager; g_textureManager = nullptr;
     delete g_renderer; g_renderer = nullptr;
@@ -204,6 +216,7 @@ bool Game::startMap(const std::string& name) {
     inGame_ = true;
     paused_ = false;
     menus_.show(MenuScreen::None);
+    audio_.stopMusic();
     player_ = Player{};
     player_.noclip = noclip_;                              // keep the console 'noclip' state across map loads
     player_.pos = world_.spawnPos(0) - Vec3(0, 1.7f, 0);   // spawn points are eye positions
@@ -269,6 +282,13 @@ void Game::showMenu(MenuScreen s) {
     menus_.show(s);
     menus_.refresh(*this);
     if (g_window) g_window->setMouseCaptured(s == MenuScreen::None && inGame_);
+    // Music beds per screen: the main splash theme, a distinct bed for each mode submenu,
+    // and silence in-game/paused (the gameplay ambience takes over there).
+    if (s == MenuScreen::Splash) audio_.playMusic("mus_menu_main");
+    else if (s == MenuScreen::SpecOps) audio_.playMusic("mus_menu_so");
+    else if (s == MenuScreen::Multiplayer) audio_.playMusic("mus_menu_mp");
+    else if (s == MenuScreen::Campaign) audio_.playMusic("mus_menu_sp");
+    else audio_.stopMusic();
     if (wasPaused && s != MenuScreen::Pause) LOGC_I("game", "game resumed");
     if (s == MenuScreen::Pause && !wasPaused) LOGC_I("game", "game paused");
 }
@@ -508,9 +528,47 @@ void Game::tick(float dt) {
     if (g_physics) g_physics->step(dt);
     particles_.update(dt);
     audio_.setListener(player_.camera().pos, player_.yaw, player_.pitch);
+    audio_.setListenerVel(player_.vel);
+    // Occlusion is probed from the game thread (never from the audio thread): a cheap
+    // two-way segment trace listener <-> emitter, ~20 Hz.
+    occTimer_ -= dt;
+    if (occTimer_ <= 0.0f) {
+        occTimer_ = 0.05f;
+        audio_.refreshOcclusion([this](const Vec3& from, const Vec3& to) -> float {
+            Vec3 rel = to - from;
+            float d = glm::length(rel);
+            if (d < 1.5f) return 0.0f;
+            Vec3 dir = rel / d;
+            Vec3 p, n; int mat = 0; RigidBody* body = nullptr;
+            if (!traceSegment(from + dir * 0.2f, to - dir * 0.3f, p, n, mat, &body)) return 0.0f;
+            if (mat < 0) return 0.0f;                     // invisible boundary wall
+            Vec3 p2, n2; int mat2 = 0; RigidBody* body2 = nullptr;
+            if (!traceSegment(to - dir * 0.2f, from + dir * 0.2f, p2, n2, mat2, &body2)) return 0.5f;
+            return 1.0f;
+        });
+    }
     updateAmbience(dt);
     audio_.update(dt);
     if (g_ballistics) g_ballistics->update(dt);
+    // Flying rockets: a moving 3D emitter (rocket_loop) whose pitch shifts with the Doppler
+    // effect as it closes on / recedes from the listener.
+    if (g_ballistics) {
+        std::vector<int> live;
+        for (auto& p : g_ballistics->projectilesMut()) {
+            if (p.kind != ProjectileKind::Rocket) continue;
+            if (p.audioVoice == 0) {
+                p.audioVoice = audio_.playAtVel("snd/rocket_loop.ews", 0.9f, 1.0f, p.pos, p.vel, true);
+                if (p.audioVoice == 0) continue;
+            } else {
+                audio_.updateVoice(p.audioVoice, p.pos, p.vel);
+            }
+            live.push_back(p.audioVoice);
+        }
+        for (int id : rocketVoices_) {
+            if (std::find(live.begin(), live.end(), id) == live.end()) audio_.stopVoice(id);
+        }
+        rocketVoices_.swap(live);
+    }
     if (inGame_) {
         Input& inp = g_window ? g_window->input() : dummyInput_;
         // Surface material under the player's feet drives the footstep sample (concrete/metal/
@@ -602,7 +660,7 @@ void Game::render() {
         r.endFrame();
         hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         particles_.render2D(r, *g_textureManager);
-        if (showFps_) txt->draw(r, r.width() - 90, 4, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
+        if (showFps_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
         if (paused_) {
             // Freeze-frame: re-render the pause menu over the last game frame.
             menus_.renderPause(r, *g_textureManager, *txt, now_);

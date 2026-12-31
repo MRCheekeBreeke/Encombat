@@ -5,9 +5,13 @@
 #include "globals.hpp"
 #include <fstream>
 #include <cstring>
+#include <cstdlib>
 #include <atomic>
 #include <thread>
 #include <chrono>
+
+#define MINIMP3_IMPLEMENTATION
+#include "minimp3.h"
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -59,7 +63,7 @@ private:
 
 #if defined(_WIN32)
     void threadWin() {
-        const int rate = 44100, block = 1024;
+        const int rate = 44100, block = 1024, kBufs = 4;
         WAVEFORMATEX fmt{};
         fmt.wFormatTag = WAVE_FORMAT_PCM;
         fmt.nChannels = 2;
@@ -73,7 +77,6 @@ private:
             running_ = false;
             return;
         }
-        const int kBufs = 3;
         std::vector<std::vector<int16_t>> bufs(kBufs, std::vector<int16_t>(size_t(block) * 2));
         std::vector<WAVEHDR> hdr(kBufs);
         for (int i = 0; i < kBufs; ++i) {
@@ -82,23 +85,26 @@ private:
             hdr[i].dwBufferLength = DWORD(bufs[i].size() * sizeof(int16_t));
             waveOutPrepareHeader(h, &hdr[i], sizeof(WAVEHDR));
         }
-        int cur = 0;
         auto fill = [&](int i) {
             eng_->mix(bufs[i].data(), block);
             hdr[i].dwFlags &= ~WHDR_DONE;
             waveOutWrite(h, &hdr[i], sizeof(WAVEHDR));
         };
-        for (int i = 0; i < kBufs - 1; ++i) fill(cur++);
+        // Prime every buffer. WHDR_DONE is set by hand so the refill poll below immediately
+        // sees the first kBufs slots as "free" on the very first pass.
+        for (int i = 0; i < kBufs; ++i) {
+            hdr[i].dwFlags |= WHDR_DONE;
+            fill(i);
+        }
         alive_ = true;
         eng_->setDeviceActive(true);
+        LOGI_C("audio", "audio output started: WinMM waveOut (44100 Hz stereo, 4 x 1024 frames)");
         while (running_) {
-            int slot = cur % kBufs;
-            int guard = 0;
-            while (running_ && !(hdr[slot].dwFlags & WHDR_DONE) && guard++ < 400)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (!running_) break;
-            fill(slot);
-            ++cur;
+            bool any = false;
+            for (int i = 0; i < kBufs; ++i) {
+                if (hdr[i].dwFlags & WHDR_DONE) { fill(i); any = true; }
+            }
+            if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         alive_ = false;
         eng_->setDeviceActive(false);
@@ -108,7 +114,6 @@ private:
 #else
     void threadPosix() {
         const int block = 1024;   // 44.1 kHz stereo blocks pushed to the sink
-        // Pick the first sink we can start. `true` = raw PCM on stdin.
         const char* cmds[] = {
             "pacat --raw --format=s16le --rate=44100 --channels=2 --latency-msec=40 2>/dev/null",
             "aplay -q -t raw -f S16_LE -r 44100 -c 2 2>/dev/null",
@@ -144,12 +149,42 @@ private:
 
 AudioDevice* g_device = nullptr;
 
+// ---- spatial model constants -------------------------------------------------------
+constexpr int   kItdMaxSamples = 32;          // ~0.73 ms at 44.1 kHz (90 deg azimuth)
+constexpr float kPi = 3.14159265358979f;
+constexpr float kDeg = 180.0f / kPi;
+
+// One-pole low-pass coefficient for a corner frequency (Hz) at 44.1 kHz.
+inline float onePoleLp(float hz) {
+    hz = clampf(hz, 30.0f, 20000.0f);
+    float x = std::exp(-2.0f * kPi * hz / 44100.0f);
+    return clampf(1.0f - x, 0.0005f, 1.0f);
+}
+// One-pole low-pass coefficient expressed as "how much of the old sample to keep".
+inline float onePoleKeep(float hz) { return 1.0f - onePoleLp(hz); }
+// Linear interpolation inside the ITD ring buffer.
+inline float itdRead(const float* buf, int idx, float delaySamples) {
+    // Reads `delaySamples` back from the current write position.
+    float pos = float(idx) - delaySamples;
+    int i0 = int(std::floor(pos));
+    float frac = pos - float(i0);
+    int a = ((i0 % 64) + 64) % 64;
+    int b = ((i0 + 1) % 64 + 64) % 64;
+    return buf[a] + (buf[b] - buf[a]) * frac;
+}
+
+int16_t pcmFromFloat(float v) {
+    if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+    return int16_t(std::lround(v * 32767.0f));
+}
+
 } // namespace
+
+AudioEngine::AudioEngine() = default;
+AudioEngine::~AudioEngine() = default;
 
 bool AudioEngine::init(const std::string& dataDir) {
     dataDir_ = dataDir;
-    // Deliberately not caching Archive* here: TextureManager may be recreated/reloaded.
-    archive_ = nullptr;
     return true;
 }
 
@@ -176,17 +211,44 @@ bool AudioEngine::load(const std::string& name, bool quiet) {
     uint32_t frames = 0, flags = 0;
     std::memcpy(&frames, raw.data() + 15, 4);
     std::memcpy(&flags, raw.data() + 19, 4);
-    size_t bytes = size_t(frames) * s.channels * 2;
-    if (raw.size() < 23 + bytes) return false;
-    s.pcm.resize(frames * s.channels);
-    if (flags & 1) {
-        mz_ulong sz = bytes;
-        if (mz_uncompress((uint8_t*)s.pcm.data(), &sz, raw.data() + 23, raw.size() - 23) != MZ_OK) return false;
-    } else {
-        std::memcpy(s.pcm.data(), raw.data() + 23, bytes);
+    if (s.channels < 1 || s.channels > 2 || frames == 0) {
+        if (!quiet) LOGW_C("audio", "bad .ews header: " + name);
+        return false;
     }
-    std::lock_guard<std::mutex> lk(mtx_);
-    sounds_[name] = std::move(s);
+    const size_t bytes = size_t(frames) * s.channels * 2;
+    std::vector<uint8_t> pcm;
+    if (flags & 1) {
+        // The payload is deflate-compressed: validate the DECOMPRESSED size. (The old code
+        // compared the compressed blob size with the uncompressed PCM size, so every
+        // compressed sound failed to load and the game was silent.)
+        if (raw.size() <= 23) return false;
+        pcm.resize(bytes);
+        mz_ulong sz = bytes;
+        int st = mz_uncompress(pcm.data(), &sz, raw.data() + 23, raw.size() - 23);
+        if (st != MZ_OK || sz != bytes) {
+            if (!quiet) LOGW_C("audio", "decompress failed: " + name);
+            return false;
+        }
+    } else {
+        if (raw.size() < 23 + bytes) {
+            if (!quiet) LOGW_C("audio", "truncated .ews: " + name);
+            return false;
+        }
+        pcm.assign(raw.begin() + 23, raw.begin() + 23 + bytes);
+    }
+    s.pcm.resize(frames * s.channels);
+    std::memcpy(s.pcm.data(), pcm.data(), bytes);
+    s.mono.resize(frames);
+    if (s.channels == 1) {
+        for (size_t i = 0; i < frames; ++i) s.mono[i] = float(s.pcm[i]) / 32768.0f;
+    } else {
+        for (size_t i = 0; i < frames; ++i)
+            s.mono[i] = 0.5f * (float(s.pcm[i * 2]) + float(s.pcm[i * 2 + 1])) / 32768.0f;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        sounds_[name] = std::move(s);
+    }
     return true;
 }
 
@@ -198,38 +260,92 @@ bool AudioEngine::has(const std::string& name) {
     return load(name, true);
 }
 
+void AudioEngine::pushVoiceLocked(ActiveVoice&& v) {
+    v.id = nextVoiceId_++;
+    if (v.id <= 0) { nextVoiceId_ = 2; v.id = 1; }
+    voices_.push_back(std::move(v));
+    if (voices_.size() > maxVoices_) voices_.erase(voices_.begin());
+}
+
 void AudioEngine::play(const std::string& name, float gain, float pitch, bool loop) {
     if (!load(name)) return;
     std::lock_guard<std::mutex> lk(mtx_);
+    auto sit = sounds_.find(name);
+    if (sit == sounds_.end()) return;
     ActiveVoice v;
-    v.name = name; v.gain = gain; v.pitch = pitch; v.loop = loop;
-    v.panL = v.panR = 1.0f;
-    voices_.push_back(v);
-    if (voices_.size() > maxVoices_) voices_.erase(voices_.begin());
+    v.name = name; v.sound = &sit->second;
+    v.gain = gain; v.pitch = pitch; v.loop = loop;
+    v.gainCur = gain;
+    v.spatial = false;
+    pushVoiceLocked(std::move(v));
 }
 
 void AudioEngine::playAt(const std::string& name, float gain, float pitch, const Vec3& pos, bool loop) {
     if (!load(name)) return;
-    Vec3 d = pos - listenerPos_;
-    float dist = glm::length(d);
-    // Distance attenuation: full level within 6 m, -24 dB at 120 m, silent beyond 250 m.
-    float att = 1.0f / (1.0f + std::max(0.0f, dist - 6.0f) * 0.11f);
-    if (dist > 250.0f) return;
-    att = std::max(0.0f, att);
-    // Pan: project the offset onto the listener's right vector.
-    Vec3 right(std::cos(listenerYaw_), 0.0f, -std::sin(listenerYaw_));
-    float pan = dist > 0.01f ? glm::dot(d, right) / dist : 0.0f;
-    float ang = clampf(pan, -1.0f, 1.0f) * 1.15f;           // up to ~66 deg off-centre
-    float th = (ang * 0.5f + 0.5f) * 1.5707963f;
     std::lock_guard<std::mutex> lk(mtx_);
+    auto sit = sounds_.find(name);
+    if (sit == sounds_.end()) return;
     ActiveVoice v;
-    v.name = name; v.gain = gain * att * 1.6f; v.pitch = pitch; v.loop = loop;
-    v.panL = std::cos(th); v.panR = std::sin(th);
-    // Air absorption: distant shots lose their crack (one-pole LPF, closer = lighter).
-    float cut = clampf(1.0f - dist / 260.0f, 0.12f, 1.0f);
-    v.lp = cut;
-    voices_.push_back(v);
+    v.name = name; v.sound = &sit->second;
+    v.gain = gain; v.pitch = pitch; v.loop = loop;
+    v.spatial = true;
+    v.lastPos = pos;
+    v.vel = Vec3(0);
+    Spatial sp;
+    computeSpatial(pos, Vec3(0), gain, 0.0f, spatialOn_, sp);
+    if (sp.gain <= 0.0005f) return;
+    v.gainCur = sp.gain;
+    v.panLCur = sp.panL; v.panRCur = sp.panR;
+    v.lpLCur = sp.lpL; v.lpRCur = sp.lpR;
+    v.hpCur = sp.hp;
+    v.itdCur = sp.itd;
+    v.wetCur = sp.wet;
+    v.dopplerCur = 1.0f;
+    v.delay = sp.delay;
+    pushVoiceLocked(std::move(v));
+}
+
+int AudioEngine::playAtVel(const std::string& name, float gain, float pitch, const Vec3& pos,
+                           const Vec3& vel, bool loop) {
+    if (!load(name)) return 0;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto sit = sounds_.find(name);
+    if (sit == sounds_.end()) return 0;
+    ActiveVoice v;
+    v.name = name; v.sound = &sit->second;
+    v.gain = gain; v.pitch = pitch; v.loop = loop;
+    v.spatial = true;
+    v.lastPos = pos;
+    v.vel = vel;
+    Spatial sp;
+    computeSpatial(pos, vel, gain, 0.0f, spatialOn_, sp);
+    if (sp.gain <= 0.0005f) return 0;
+    v.gainCur = sp.gain;
+    v.panLCur = sp.panL; v.panRCur = sp.panR;
+    v.lpLCur = sp.lpL; v.lpRCur = sp.lpR;
+    v.hpCur = sp.hp; v.itdCur = sp.itd; v.wetCur = sp.wet;
+    v.dopplerCur = sp.doppler;
+    v.delay = sp.delay;
+    int id = nextVoiceId_++;
+    if (id <= 0) { nextVoiceId_ = 2; id = 1; }
+    v.id = id;
+    voices_.push_back(std::move(v));
     if (voices_.size() > maxVoices_) voices_.erase(voices_.begin());
+    return id;
+}
+
+void AudioEngine::updateVoice(int id, const Vec3& pos, const Vec3& vel) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto& v : voices_) {
+        if (v.id == id) { v.lastPos = pos; v.vel = vel; return; }
+    }
+}
+
+void AudioEngine::stopVoice(int id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto it = voices_.begin(); it != voices_.end(); ++it) {
+        if (it->id == id) { voices_.erase(it); return; }
+    }
 }
 
 void AudioEngine::stopAll() {
@@ -237,18 +353,196 @@ void AudioEngine::stopAll() {
     voices_.clear();
 }
 
+void AudioEngine::setListener(const Vec3& pos, float yaw, float pitch) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    listenerPos_ = pos;
+    listenerYaw_ = yaw;
+    listenerPitch_ = pitch;
+}
+
+void AudioEngine::refreshOcclusion(const OcclusionFn& fn) {
+    if (!fn) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!occlusionOn_) {
+        for (auto& v : voices_) v.occ = 0.0f;
+        return;
+    }
+    int budget = 16;                       // at most 16 raycasts per refresh
+    for (auto& v : voices_) {
+        if (!v.spatial) continue;
+        float d = glm::length(v.lastPos - listenerPos_);
+        if (d > 90.0f) { v.occ = 0.0f; continue; }   // beyond 90 m the air low-pass dominates
+        if (budget-- <= 0) break;
+        v.occ = clampf(fn(listenerPos_, v.lastPos), 0.0f, 1.0f);
+    }
+}
+
+// =====================================================================================
+// Spatial model
+// =====================================================================================
+void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float baseGain, float occ,
+                                 bool enabled, Spatial& out) const {
+    out = Spatial{};
+    Vec3 rel = pos - listenerPos_;
+    float dist = glm::length(rel);
+
+    // Distance attenuation: near field flat, then 1/(1 + k*(d - minDist)); fade to silence
+    // over the last 15 m so voices never pop out.
+    const float minDist = 6.0f, maxDist = 250.0f, rolloff = 0.11f;
+    float att = 1.0f / (1.0f + std::max(0.0f, dist - minDist) * rolloff);
+    att *= clampf((maxDist - dist) / 15.0f, 0.0f, 1.0f);
+    out.gain = baseGain * att * 1.25f;
+    out.delay = delayOn_ ? dist / kSpeedOfSound : 0.0f;
+    out.hp = 0.9995f;
+    out.panL = out.panR = 0.7071f;
+    out.lpL = out.lpR = 1.0f;
+    out.doppler = 1.0f;
+    if (!enabled) {
+        // 2D fallback: no pan, no filters, no distance shaping beyond gain.
+        out.panL = out.panR = 0.7071f;
+        out.lpL = out.lpR = 1.0f;
+        out.delay = 0.0f;
+        return;
+    }
+
+    // Listener basis: at yaw 0 the camera looks down -Z (Camera::forward), +X is right.
+    float cy = std::cos(listenerYaw_), sy = std::sin(listenerYaw_);
+    float cp = std::cos(listenerPitch_), sp = std::sin(listenerPitch_);
+    (void)cp; (void)sp;
+    Vec3 right(cy, 0.0f, -sy);
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    float u = 0.0f;
+    if (dist > 1e-4f) u = glm::dot(rel / dist, up);
+    // Front/back decomposition relative to the listener's yaw (ignoring pitch so that looking
+    // up does not swing the horizontal image).
+    Vec3 flatRel(rel.x, 0.0f, rel.z);
+    float horiz = glm::length(flatRel);
+    float front = 0.0f;
+    if (horiz > 1e-4f) {
+        Vec3 flatFwd(-sy, 0.0f, -cy);
+        front = glm::dot(flatRel / horiz, flatFwd);       // +1 ahead, -1 behind
+    } else {
+        front = 1.0f;
+    }
+    // 0 ahead .. 1 behind. A lateral source (front = 0) is NOT "half behind" - the rear cue
+    // only applies to sources that actually sit behind the listener.
+    float behind = clampf(-front, 0.0f, 1.0f);
+    float elevation = std::asin(clampf(u, -1.0f, 1.0f));           // +pi/2 straight up
+
+    // --- Azimuth -> pan + ITD ---
+    float az = 0.0f;   // -1 left .. +1 right
+    if (horiz > 1e-4f) az = glm::dot(flatRel / horiz, right);      // sin(azimuth)
+    az = clampf(az, -1.0f, 1.0f);
+    // Elevation narrows the horizontal cue (a source overhead collapses to the centre).
+    float elevScale = 1.0f - 0.45f * std::abs(std::sin(elevation));
+    float a = az * elevScale;
+    // Linear pan law on the frontal 90-degree half-arc: centre = 0.7071/0.7071 (equal power),
+    // hard left = 1/0, hard right = 0/1.
+    float theta = (a * 0.5f + 0.5f) * (kPi * 0.5f);
+    out.panL = std::cos(theta);
+    out.panR = std::sin(theta);
+    // Inter-aural time delay, in samples, POSITIVE = right ear delayed (source on the LEFT).
+    // `a` is negative for a left-hand source, hence the minus sign.
+    out.itd = clampf(-a * float(kItdMaxSamples), -float(kItdMaxSamples), float(kItdMaxSamples));
+
+    // --- Spectral shaping ---
+    // Air absorption: corner frequency falls with distance.
+    float airHz = 20000.0f;
+    if (dist > 10.0f) airHz = 20000.0f * std::pow(0.30f, clampf((dist - 10.0f) / 110.0f, 0.0f, 1.0f));
+    // Rear sources: duller (and a little quieter) - the pinna/head shadow cue for "behind".
+    float rearHz = lerpf(20000.0f, 5200.0f, behind);
+    // Elevation: above -> slightly brighter and louder (baffle gain), below -> duller/quieter.
+    float elevHz = 20000.0f;
+    float elevGain = 1.0f;
+    if (u > 0.12f) {
+        float t = clampf((u - 0.12f) / 0.88f, 0.0f, 1.0f);
+        elevHz = lerpf(20000.0f, 17000.0f, t);
+        elevGain = lerpf(1.0f, 1.18f, t);
+    } else if (u < -0.12f) {
+        float t = clampf((-u - 0.12f) / 0.88f, 0.0f, 1.0f);
+        elevHz = lerpf(20000.0f, 4800.0f, t);
+        elevGain = lerpf(1.0f, 0.72f, t);
+    }
+    // Occlusion: a wall between listener and source => heavy gain cut + very dull.
+    float occGain = 1.0f - 0.74f * clampf(occ, 0.0f, 1.0f);
+    float occHz = lerpf(20000.0f, 900.0f, clampf(occ, 0.0f, 1.0f));
+
+    out.gain *= occGain * elevGain * (1.0f - 0.10f * behind);
+    if (out.gain < 0.0004f) out.gain = 0.0f;
+
+    // Both ears see the source-side filters; the FAR ear additionally gets the head shadow
+    // (corner falls with |az|).
+    float nearHz = std::min({airHz, rearHz, elevHz, occHz});
+    float shadowHz = lerpf(20000.0f, 3600.0f, std::abs(az) * 0.85f);
+    float farHz = std::min(nearHz, shadowHz);
+    if (az >= 0.0f) {               // source on the RIGHT: left ear is the far ear
+        out.lpL = onePoleLp(farHz); out.lpR = onePoleLp(nearHz);
+    } else {                        // source on the LEFT: right ear is the far ear
+        out.lpL = onePoleLp(nearHz); out.lpR = onePoleLp(farHz);
+    }
+
+    // --- Doppler ---
+    if (dopplerOn_) {
+        Vec3 dir = dist > 1e-4f ? rel / dist : Vec3(0, 0, -1);
+        float vL = glm::dot(listenerVel_, dir);
+        float vS = glm::dot(srcVel, dir);
+        const float c = kSpeedOfSound;
+        float ratio = (c + vL) / std::max(c * 0.25f, c + vS);
+        out.doppler = clampf(ratio, 0.55f, 1.6f);
+    }
+
+    // --- Reverb send: distant spatial events sit in a room; near ones stay dry ---
+    out.wet = clampf(dist / 120.0f, 0.0f, 1.0f) * 0.35f * (0.35f + 0.65f * behind);
+}
+
+AudioEngine::Probe AudioEngine::probe3D(const Vec3& pos, const Vec3& vel, float baseGain) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    Probe p;
+    Vec3 rel = pos - listenerPos_;
+    p.dist = glm::length(rel);
+    float cy = std::cos(listenerYaw_), sy = std::sin(listenerYaw_);
+    float cp = std::cos(listenerPitch_), sp = std::sin(listenerPitch_);
+    Vec3 fwd(-sy * cp, sp, -cy * cp);
+    Vec3 right(cy, 0.0f, -sy);
+    if (p.dist > 1e-4f) {
+        Vec3 d = rel / p.dist;
+        Vec3 flatFwd(-sy, 0.0f, -cy);
+        Vec3 flatRel(rel.x, 0.0f, rel.z);
+        float hz = glm::length(flatRel);
+        float az = hz > 1e-4f ? std::atan2(glm::dot(flatRel / hz, right), glm::dot(flatRel / hz, flatFwd)) : 0.0f;
+        p.azimuthDeg = az * kDeg;
+        p.elevationDeg = std::asin(clampf(d.y, -1.0f, 1.0f)) * kDeg;
+        (void)fwd; (void)right;
+    }
+    Spatial s;
+    computeSpatial(pos, vel, baseGain, 0.0f, spatialOn_, s);
+    p.gain = s.gain;
+    p.panL = s.panL; p.panR = s.panR;
+    p.itdMs = s.itd / 44.1f;
+    p.lpL = s.lpL; p.lpR = s.lpR;
+    p.doppler = s.doppler;
+    p.delay = s.delay;
+    p.wet = s.wet;
+    return p;
+}
+
 void AudioEngine::update(float dt) {
     if (deviceActive_) return;      // the device thread advances the voices in mix()
-    // No audio device: advance the cursors so voices still expire (and dump_audio stays sane).
     std::lock_guard<std::mutex> lk(mtx_);
+    if (!music_.empty()) {
+        musicFade_ = std::min(1.0f, musicFade_ + dt * 2.5f);
+    }
     for (auto it = voices_.begin(); it != voices_.end(); ) {
         auto sit = sounds_.find(it->name);
         if (sit == sounds_.end()) { it = voices_.erase(it); continue; }
+        it->sound = &sit->second;
         const Sound& s = sit->second;
-        size_t total = s.pcm.size() / std::max(1, (int)s.channels);
-        it->pos += 44100.0 * double(it->pitch) * double(dt);
+        const size_t total = s.mono.size();
+        if (total == 0) { it = voices_.erase(it); continue; }
+        if (it->delay > 0.0f) { it->delay -= dt; ++it; continue; }
+        it->pos += double(s.sampleRate) * double(it->pitch * it->dopplerCur) * double(dt);
         if (it->pos >= double(total)) {
-            if (it->loop) it->pos = std::fmod(it->pos, double(std::max<size_t>(1, total)));
+            if (it->loop) it->pos = std::fmod(it->pos, double(total));
             else it = voices_.erase(it);
         } else ++it;
     }
@@ -256,20 +550,56 @@ void AudioEngine::update(float dt) {
 
 void AudioEngine::mix(int16_t* out, int frames) {
     if (frames <= 0) return;
-    std::vector<int32_t> acc(size_t(frames) * 2, 0);
+    if (mixAcc_.size() < size_t(frames) * 2) mixAcc_.resize(size_t(frames) * 2);
+    std::fill(mixAcc_.begin(), mixAcc_.begin() + size_t(frames) * 2, 0.0f);
+    float* acc = mixAcc_.data();
+
     std::lock_guard<std::mutex> lk(mtx_);
     const float mg = masterGain_;
+    if (musicDec_ && musicFade_ < 1.0f)
+        musicFade_ = std::min(1.0f, musicFade_ + float(frames) / 44100.0f * 0.55f);   // ~1.8 s fade-in
+
+    // Re-evaluate the spatial parameters once per block (~23 ms per 1024-frame block).
+    if (sendAcc_.size() < size_t(frames)) sendAcc_.resize(size_t(frames));
+    std::fill(sendAcc_.begin(), sendAcc_.begin() + frames, 0.0f);
+
     for (auto it = voices_.begin(); it != voices_.end(); ) {
-        auto sit = sounds_.find(it->name);
-        if (sit == sounds_.end()) { it = voices_.erase(it); continue; }
         ActiveVoice& v = *it;
+        auto sit = sounds_.find(v.name);
+        if (sit == sounds_.end()) { it = voices_.erase(it); continue; }
         const Sound& s = sit->second;
-        const int ch = std::max(1, (int)s.channels);
-        const size_t total = s.pcm.size() / size_t(ch);
+        const size_t total = s.mono.size();
         if (total == 0) { it = voices_.erase(it); continue; }
-        const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch);
-        const float gL = v.gain * v.panL * mg, gR = v.gain * v.panR * mg;
-        const float lp = clampf(v.lp, 0.02f, 1.0f);
+
+        if (v.spatial) {
+            Spatial sp;
+            computeSpatial(v.lastPos, v.vel, v.gain, v.occ, spatialOn_, sp);
+            // Smooth toward the new values so distance/facing changes never zipper.
+            const float k = 0.35f;
+            v.gainCur += (sp.gain - v.gainCur) * k;
+            v.panLCur += (sp.panL - v.panLCur) * k;
+            v.panRCur += (sp.panR - v.panRCur) * k;
+            v.lpLCur += (sp.lpL - v.lpLCur) * k;
+            v.lpRCur += (sp.lpR - v.lpRCur) * k;
+            v.hpCur = sp.hp;
+            v.itdCur += (sp.itd - v.itdCur) * k;
+            v.wetCur += (sp.wet - v.wetCur) * k;
+            v.dopplerCur += (sp.doppler - v.dopplerCur) * k;
+        }
+        if (v.delay > 0.0f) {
+            // Speed-of-sound delay: consume blocks silently until the wavefront arrives.
+            float rem = float(frames) / 44100.0f;
+            if (v.delay > rem) { v.delay -= rem; ++it; continue; }
+            v.delay = 0.0f;
+        }
+        const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch * v.dopplerCur);
+        const float gL = v.gainCur * v.panLCur * mg;
+        const float gR = v.gainCur * v.panRCur * mg;
+        const float lpL = clampf(v.lpLCur, 0.002f, 1.0f);
+        const float lpR = clampf(v.lpRCur, 0.002f, 1.0f);
+        const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
+        const float itd = v.itdCur;
+        const float wet = v.wetCur;
         bool finished = false;
         for (int i = 0; i < frames; ++i) {
             if (v.pos >= double(total)) {
@@ -279,26 +609,205 @@ void AudioEngine::mix(int16_t* out, int frames) {
             size_t i0 = size_t(v.pos);
             size_t i1 = std::min(total - 1, i0 + 1);
             float frac = float(v.pos - double(i0));
-            float a = float(s.pcm[i0 * size_t(ch)]), b = float(s.pcm[i1 * size_t(ch)]);
-            if (ch > 1) {
-                a = 0.5f * (a + float(s.pcm[i0 * size_t(ch) + 1]));
-                b = 0.5f * (b + float(s.pcm[i1 * size_t(ch) + 1]));
-            }
-            float sample = a + (b - a) * frac;
-            v.lpState += lp * (sample - v.lpState);
-            float val = v.lpState;
-            acc[size_t(i) * 2]     += int32_t(val * gL);
-            acc[size_t(i) * 2 + 1] += int32_t(val * gR);
+            float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
+            // DC blocker / slight high-pass.
+            float hpOut = hpk * (v.hpState + smp - v.hpPrev);
+            v.hpPrev = smp;
+            v.hpState = hpOut;
+            // ITD ring buffer: write the current sample, read the delayed copy for the far ear.
+            v.itdBuf[v.itdIdx & 63] = hpOut;
+            float delayed = itdRead(v.itdBuf, v.itdIdx & 63, std::fabs(itd));
+            v.itdIdx = (v.itdIdx + 1) & 63;
+            float sigL, sigR;
+            if (itd > 0.0f) { sigL = hpOut; sigR = delayed; }          // source on the left
+            else if (itd < 0.0f) { sigL = delayed; sigR = hpOut; }     // source on the right
+            else { sigL = sigR = hpOut; }
+            // Per-ear low-pass (air absorption, head shadow, occlusion, elevation, rear).
+            v.lpLState += lpL * (sigL - v.lpLState);
+            v.lpRState += lpR * (sigR - v.lpRState);
+            size_t o = size_t(i) * 2;
+            acc[o]     += v.lpLState * gL;
+            acc[o + 1] += v.lpRState * gR;
+            // Reverb send: only spatial voices feed the bus, scaled by distance/behind.
+            if (wet > 0.0001f) sendAcc_[size_t(i)] += 0.5f * (v.lpLState + v.lpRState) * wet;
             v.pos += step;
         }
         if (finished) it = voices_.erase(it);
         else ++it;
     }
-    for (int i = 0; i < frames * 2; ++i) {
-        int32_t s = acc[size_t(i)];
-        if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
-        out[i] = int16_t(s);
+
+    // ---- Reverb bus: two short comb delays (L/R staggered ~14 ms), little damping ----
+    if (revL_.size() != 4096) { revL_.assign(4096, 0.0f); revR_.assign(4096, 0.0f); revIdx_ = 0; }
+    for (int i = 0; i < frames; ++i) {
+        float in = sendAcc_[size_t(i)] * mg;
+        size_t wr = (revIdx_ + size_t(i)) % revL_.size();
+        size_t rl = (wr + revL_.size() - 613) % revL_.size();
+        size_t rr = (wr + revR_.size() - 709) % revR_.size();
+        float yL = revL_[rl], yR = revR_[rr];
+        revL_[wr] = in + yL * 0.42f;
+        revR_[wr] = in + yR * 0.42f;
+        size_t o = size_t(i) * 2;
+        acc[o]     += yL * 0.30f;
+        acc[o + 1] += yR * 0.30f;
     }
+    revIdx_ = (revIdx_ + size_t(frames)) % revL_.size();
+
+    // ---- Music bed (2D, bypasses the spatial path and the reverb) ----
+    mixMusicLocked(acc, frames);
+
+    // ---- Soft limiter + conversion ----
+    for (int i = 0; i < frames * 2; ++i) {
+        float s = acc[size_t(i)];
+        if (s > 0.75f) s = 0.75f + 0.25f * std::tanh((s - 0.75f) * 4.0f);
+        else if (s < -0.75f) s = -0.75f - 0.25f * std::tanh((-s - 0.75f) * 4.0f);
+        out[i] = pcmFromFloat(s);
+    }
+}
+
+// ---- music ------------------------------------------------------------------------
+// Incremental mp3 decoder: the game thread only opens the file; mix() pulls decoded PCM
+// on demand (~11 ms per 1024-frame block at 44.1 kHz yields 1024 samples, so the decoder
+// stays comfortably ahead and a menu switch never blocks a frame).
+struct AudioEngine::MusicDec {
+    std::vector<uint8_t> data;
+    size_t cursor = 0;
+    mp3dec_t dec{};
+    int rate = 44100;
+    std::vector<int16_t> ring;      // decoded mono PCM (unconsumed tail)
+    double resamplePos = 0.0;       // fractional source sample for non-44.1 kHz tracks
+};
+
+bool AudioEngine::openMusic(const std::string& name) {
+    std::unique_ptr<MusicDec> md(new MusicDec());
+    std::string used;
+    const std::string cands[] = {
+        dataDir_ + "/music/" + name + ".mp3", dataDir_ + "/" + name + ".mp3",
+        dataDir_ + "/music/" + name + ".txt", dataDir_ + "/" + name + ".txt",
+        dataDir_ + "/music/" + name, dataDir_ + "/" + name,
+    };
+    for (const auto& c : cands) {
+        std::ifstream f(c, std::ios::binary);
+        if (!f) continue;
+        md->data.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (!md->data.empty()) { used = c; break; }
+    }
+    if (md->data.empty()) {
+        LOGW_C("audio", "music file not found: " + name);
+        return false;
+    }
+    // Skip an ID3v2 tag if present.
+    if (md->data.size() > 10 && std::memcmp(md->data.data(), "ID3", 3) == 0) {
+        size_t tagSize = (size_t(md->data[6] & 0x7f) << 21) | (size_t(md->data[7] & 0x7f) << 14) |
+                         (size_t(md->data[8] & 0x7f) << 7) | size_t(md->data[9] & 0x7f);
+        md->cursor = std::min(md->data.size(), size_t(10) + tagSize);
+    }
+    mp3dec_init(&md->dec);
+    // Probe a couple of frames so a bogus file is rejected immediately and the sample rate
+    // is known (for resampling in mix()).
+    mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    mp3dec_frame_info_t info{};
+    int decoded = 0;
+    while (md->cursor + 4 < md->data.size() && decoded < 4) {
+        size_t before = md->cursor;
+        int samples = mp3dec_decode_frame(&md->dec, md->data.data() + md->cursor,
+                                          int(md->data.size() - md->cursor), pcm, &info);
+        if (info.frame_bytes <= 0) { md->cursor = before + 4096; continue; }
+        md->cursor += size_t(info.frame_bytes);
+        if (samples <= 0) continue;
+        md->rate = info.hz > 0 ? info.hz : 44100;
+        const bool stereo = info.channels >= 2;
+        for (int i = 0; i < samples; ++i) {
+            int v = stereo ? (int(pcm[i * 2]) + int(pcm[i * 2 + 1])) / 2 : int(pcm[i]);
+            md->ring.push_back(int16_t(clampf(float(v), -32768.0f, 32767.0f)));
+        }
+        ++decoded;
+    }
+    if (md->ring.empty()) {
+        LOGW_C("audio", "music decode failed: " + used);
+        return false;
+    }
+    LOGI_C("audio", "music stream open: " + used + " (" + std::to_string(md->data.size() / 1024) +
+                    " KB, " + std::to_string(md->rate) + " Hz)");
+    musicDec_ = std::move(md);
+    music_ = name;
+    musicFade_ = 0.0f;
+    return true;
+}
+
+// Decodes more PCM into the ring until at least `wantSamples` are buffered (or EOF).
+void AudioEngine::pumpMusicLocked(size_t wantSamples) {
+    if (!musicDec_) return;
+    MusicDec& md = *musicDec_;
+    mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    mp3dec_frame_info_t info{};
+    int guard = 0;
+    while (md.ring.size() < wantSamples && guard++ < 64) {
+        if (md.cursor >= md.data.size()) {
+            // Loop: rewind to the start of the stream (decoder state reset).
+            md.cursor = 0;
+            if (md.data.size() > 10 && std::memcmp(md.data.data(), "ID3", 3) == 0) {
+                size_t tagSize = (size_t(md.data[6] & 0x7f) << 21) | (size_t(md.data[7] & 0x7f) << 14) |
+                                 (size_t(md.data[8] & 0x7f) << 7) | size_t(md.data[9] & 0x7f);
+                md.cursor = std::min(md.data.size(), size_t(10) + tagSize);
+            }
+            mp3dec_init(&md.dec);
+            if (md.ring.size() > size_t(md.rate) * 2) break;    // already have ~2 s buffered
+            continue;
+        }
+        int samples = mp3dec_decode_frame(&md.dec, md.data.data() + md.cursor,
+                                          int(md.data.size() - md.cursor), pcm, &info);
+        if (info.frame_bytes <= 0) { md.cursor += 4096; continue; }
+        md.cursor += size_t(info.frame_bytes);
+        if (samples <= 0) continue;
+        if (info.hz > 0) md.rate = info.hz;
+        const bool stereo = info.channels >= 2;
+        for (int i = 0; i < samples; ++i) {
+            int v = stereo ? (int(pcm[i * 2]) + int(pcm[i * 2 + 1])) / 2 : int(pcm[i]);
+            md.ring.push_back(int16_t(clampf(float(v), -32768.0f, 32767.0f)));
+        }
+    }
+}
+
+void AudioEngine::mixMusicLocked(float* acc, int frames) {
+    if (!musicDec_) return;
+    MusicDec& md = *musicDec_;
+    const double step = double(md.rate) / 44100.0;
+    pumpMusicLocked(size_t(double(frames) * step) + 2048);
+    if (md.ring.size() < 2) return;
+    const float base = musicFade_ * musicGain_ * masterGain_;
+    const double startPos = md.resamplePos;
+    for (int i = 0; i < frames; ++i) {
+        double t = startPos + double(i) * step;
+        size_t i0 = size_t(t);
+        if (i0 + 1 >= md.ring.size()) break;             // underrun: silence for the tail
+        float fr = float(t - double(i0));
+        float smp = float(md.ring[i0]) + (float(md.ring[i0 + 1]) - float(md.ring[i0])) * fr;
+        float g = smp / 32768.0f * base;
+        size_t o = size_t(i) * 2;
+        acc[o] += g;
+        acc[o + 1] += g;
+    }
+    md.resamplePos += double(frames) * step;
+    // Drop consumed samples from the front of the ring so it never grows without bound.
+    size_t drop = std::min(md.ring.size() - 1, size_t(md.resamplePos));
+    if (drop > 0) {
+        md.ring.erase(md.ring.begin(), md.ring.begin() + std::ptrdiff_t(drop));
+        md.resamplePos -= double(drop);
+    }
+}
+
+void AudioEngine::playMusic(const std::string& name) {
+    if (name.empty()) { stopMusic(); return; }
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (music_ == name && musicDec_) return;
+    openMusic(name);
+}
+
+void AudioEngine::stopMusic() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    musicDec_.reset();
+    music_.clear();
+    musicFade_ = 0.0f;
 }
 
 bool AudioEngine::dumpWav(const std::string& path, float seconds) {
@@ -316,6 +825,16 @@ bool AudioEngine::dumpWav(const std::string& path, float seconds) {
     wr(&ba, 2); wr(&bps, 2); wr("data", 4); wr(&dataSize, 4);
     wr(pcm.data(), dataSize);
     return true;
+}
+
+std::string AudioEngine::statusLine() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::string s = "sounds=" + std::to_string(sounds_.size()) + " voices=" + std::to_string(voices_.size());
+    s += " spatial=" + std::string(spatialOn_ ? "on" : "off");
+    s += " doppler=" + std::string(dopplerOn_ ? "on" : "off");
+    s += " occlusion=" + std::string(occlusionOn_ ? "on" : "off");
+    s += " music=" + (music_.empty() ? std::string("none") : music_);
+    return s;
 }
 
 // Start the OS output device for the live client. Safe to call when a device is already

@@ -11,7 +11,7 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.write(path, arc)
     add(os.path.join(build, 'encombat.exe'), 'encombat-win64/encombat.exe')
     add(os.path.join(build, 'encombat_server.exe'), 'encombat-win64/encombat_server.exe')
-    for base in ['assets.epk', 'art', 'fonts', 'maps', 'scripts']:
+    for base in ['assets.epk', 'art', 'fonts', 'maps', 'scripts', 'music']:
         p = os.path.join(root, 'data', base)
         if os.path.isfile(p):
             add(p, 'encombat-win64/data/' + base)

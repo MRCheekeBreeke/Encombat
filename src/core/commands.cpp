@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include <cstdio>
 #include "globals.hpp"
 #include "renderer.hpp"
 #include "physics.hpp"
@@ -405,9 +406,42 @@ void Game::registerCommands() {
     // =====================================================================================
     // Audio
     // =====================================================================================
-    C("sound", "sound <name> — проиграть звук", [&](const std::vector<std::string>& a) -> std::string {
-        if (a.empty()) return "usage: sound <name>";
-        audio_.play(a[0]); return "playing " + a[0];
+    C("sound", "sound <name> — проиграть звук (например sound snd/rifle_556.ews)", [&](const std::vector<std::string>& a) -> std::string {
+        if (a.empty()) return "usage: sound <snd/name.ews>";
+        std::string n = a[0];
+        if (n.find('/') == std::string::npos) n = "snd/" + n;
+        if (n.size() < 4 || n.substr(n.size() - 4) != ".ews") n += ".ews";
+        if (!audio_.has(n)) return "no such sound: " + n + " (see 'sounds')";
+        audio_.play(n, 1.0f);
+        return "playing " + n;
+    });
+    C("sound_at", "sound_at <name> <x> <y> <z> — проиграть звук в точке мира (3D)", [&](const std::vector<std::string>& a) -> std::string {
+        if (a.size() < 4) return "usage: sound_at <snd/name.ews> <x> <y> <z>";
+        std::string n = a[0];
+        if (n.find('/') == std::string::npos) n = "snd/" + n;
+        if (n.size() < 4 || n.substr(n.size() - 4) != ".ews") n += ".ews";
+        if (!audio_.has(n)) return "no such sound: " + n;
+        Vec3 p(std::stof(a[1]), std::stof(a[2]), std::stof(a[3]));
+        audio_.playAt(n, 1.0f, 1.0f, p);
+        return "playing " + n + " at " + a[1] + "," + a[2] + "," + a[3];
+    });
+    C("audio_status", "audio_status — состояние звукового движка", [&](auto&) -> std::string {
+        return audio_.statusLine() + (audioOutputActive() ? " output=active" : " output=silent");
+    });
+    C("audio_probe", "audio_probe <x> <y> <z> — показать 3D-параметры (громкость/панорама/ITD/допплер/задержка) для точки", [&](const std::vector<std::string>& a) -> std::string {
+        if (a.size() < 3) return "usage: audio_probe <x> <y> <z>";
+        Vec3 p(std::stof(a[0]), std::stof(a[1]), std::stof(a[2]));
+        auto pr = audio_.probe3D(p, Vec3(0), 1.0f);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "dist=%.1f az=%.0f el=%.0f gain=%.3f panL=%.2f panR=%.2f itd=%.2fms lpL=%.3f lpR=%.3f doppler=%.3f delay=%.3fs",
+                      pr.dist, pr.azimuthDeg, pr.elevationDeg, pr.gain, pr.panL, pr.panR, pr.itdMs, pr.lpL, pr.lpR, pr.doppler, pr.delay);
+        return buf;
+    });
+    C("music", "music <name|off> — включить/выключить музыку (mus_menu_main, mus_menu_so, mus_menu_mp, mus_menu_sp)", [&](const std::vector<std::string>& a) -> std::string {
+        if (a.empty()) return audio_.musicPlaying() ? "music: " + audio_.musicName() : std::string("music: off");
+        if (a[0] == "off") { audio_.stopMusic(); return "music off"; }
+        audio_.playMusic(a[0]);
+        return audio_.musicPlaying() ? "music: " + audio_.musicName() : "music not found: " + a[0];
     });
     C("stopsound", "stopsound — остановить все звуки", [&](auto&) { audio_.stopAll(); return "all sounds stopped"; });
     C("sounds", "sounds — список звуков", [&](auto&) {
@@ -865,6 +899,10 @@ void Game::registerCommands() {
     CV("snd_musicvolume", "0.5", "громкость музыки 0..1", 0, 1, true);
     CV("snd_mute", "0", "выключить звук (0/1)", 0, 1, true);
     CV("snd_channels", "64", "максимум голосов", 1, 256, true);
+    CV("snd_3d", "1", "3D-звук: панорама, ITD, высота (0/1)", 0, 1, true);
+    CV("snd_doppler", "1", "эффект Доплера (0/1)", 0, 1, true);
+    CV("snd_occlusion", "1", "окклюзия звука стенами (0/1)", 0, 1, true);
+    CV("snd_speed_of_sound", "1", "задержка звука на скорости 343 м/с (0/1)", 0, 1, true);
     // Debug
     CV("developer", "1", "режим разработчика (0/1)", 0, 1, true);
     CV("debug", "0", "отладка (0/1)", 0, 1, true);
@@ -916,10 +954,14 @@ void Game::registerCommands() {
             if (prev.empty()) addList({"10", "20", "40", "80"});
             else addList({"smoke", "fire", "spark", "explosion"});
         }
-        else if (cmd == "sound") {
+        else if (cmd == "sound" || cmd == "sound_at") {
             for (auto& n : g_textureManager->archive().names()) {
                 if (n.rfind("snd/", 0) == 0) add(n);
             }
+        }
+        else if (cmd == "music") {
+            add("off");
+            add("mus_menu_main"); add("mus_menu_so"); add("mus_menu_mp"); add("mus_menu_sp");
         }
         else if (cmd == "renderer") addList({"auto", "gl", "software"});
         else if (cmd == "log_level") addList({"trace", "debug", "info", "warn", "error"});

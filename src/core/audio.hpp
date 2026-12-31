@@ -1,47 +1,104 @@
 #pragma once
 #include "common.hpp"
 #include <mutex>
+#include <atomic>
 
 namespace enc {
 
 class Archive;
 
 // .ews: "ENCEWS1" + uint32 sampleRate + uint16 channels + uint16 bits
-//       + uint32 frames + uint32 flags(1=deflated) + int16 PCM data
+//       + uint32 frames + uint32 flags(1 = payload is deflate-compressed) + int16 PCM.
+// The payload is validated after decompression (never against the packed size).
 struct Sound {
     uint32_t sampleRate = 44100;
     uint16_t channels = 1, bits = 16;
-    std::vector<int16_t> pcm;
+    std::vector<int16_t> pcm;        // interleaved, as stored
+    std::vector<float> mono;         // cached mono mix used by the mixer
 };
 
 struct ActiveVoice {
+    int id = 0;
     std::string name;
-    double pos = 0.0;          // fractional playback cursor (frames)
-    float gain = 1.0f;
-    float pitch = 1.0f;
-    float panL = 1.0f, panR = 1.0f;   // constant-power pan gains
-    float lp = 1.0f;           // one-pole lowpass coefficient (1 = off, distance muffling)
+    const Sound* sound = nullptr;
+    double pos = 0.0;                // fractional playback cursor (frames)
+    float gain = 1.0f;               // base gain requested at play time
+    float pitch = 1.0f;              // requested pitch (before Doppler)
     bool loop = false;
-    float lpState = 0.0f;
+    bool spatial = false;
+    Vec3 lastPos{0};
+    Vec3 vel{0};                     // emitter velocity (m/s), for Doppler
+    float minDist = 6.0f, maxDist = 250.0f, rolloff = 0.11f;
+    float delay = 0.0f;              // pending speed-of-sound propagation delay (s)
+    float occ = 0.0f;                // last occlusion probe result 0..1
+    // Smoothed render parameters (updated once per mix block).
+    float gainCur = 1.0f;
+    float panLCur = 0.7071f, panRCur = 0.7071f;
+    float lpLCur = 1.0f, lpRCur = 1.0f;
+    float hpCur = 1.0f;
+    float itdCur = 0.0f;             // inter-aural delay in samples, >0 = right ear late
+    float wetCur = 0.0f;             // reverb send
+    float dopplerCur = 1.0f;
+    // Per-channel filter state.
+    float lpLState = 0.0f, lpRState = 0.0f;
+    float hpState = 0.0f, hpPrev = 0.0f;
+    float itdBuf[64]{};              // ring buffer for the inter-aural delay line
+    int itdIdx = 0;
 };
 
-// Real-time mixer. `mix()` renders stereo interleaved int16 for the audio device (or for
-// dump_audio in the headless test build). Sounds are loaded from the asset archive lazily
-// and cached; every voice is resampled with linear interpolation and panned.
+// Real-time 3D mixer.
+//
+// Spatial model (per voice, re-evaluated every mix block):
+//   * distance attenuation 1/(1 + max(0, d - minDist) * rolloff), silent past maxDist;
+//   * azimuth -> constant-power pan + inter-aural time delay (~0.7 ms) on the far ear and
+//     a shadowing low-pass on the far ear (head shadow);
+//   * front/back: rear sources lose their highs (dull, ~-8 dB at 7 kHz) and a little level;
+//   * elevation: sources above are slightly brighter/louder, sources below are dulled and
+//     quieter; elevation also narrows the horizontal pan (overhead collapses to centre);
+//   * air absorption: a low-pass corner that falls with distance, so far gunfire loses its
+//     crack before its body;
+//   * occlusion: raycast listener->emitter cuts gain (to -16 dB) and closes the low-pass;
+//   * Doppler: pitch shifts with the radial relative velocity of emitter and listener;
+//   * propagation delay: distant events are heard d/343 s late (block granularity).
+// A short stereo comb reverb bus catches distant spatial sounds. Music and 2D sounds
+// bypass the spatial path and the reverb.
 class AudioEngine {
 public:
+    AudioEngine();
+    ~AudioEngine();
     bool init(const std::string& dataDir);
     bool load(const std::string& name, bool quiet = false);   // "snd/rifle_556.ews"
     bool has(const std::string& name);                        // loads on demand, never warns
     void play(const std::string& name, float gain = 1.0f, float pitch = 1.0f, bool loop = false);
-    // Positional playback relative to the listener (distance attenuation + stereo panning).
     void playAt(const std::string& name, float gain, float pitch, const Vec3& pos, bool loop = false);
+    // Spatial voice with an explicit emitter velocity (rockets, thrown grenades). Returns a
+    // handle usable with updateVoice()/stopVoice().
+    int playAtVel(const std::string& name, float gain, float pitch, const Vec3& pos, const Vec3& vel, bool loop);
+    void updateVoice(int id, const Vec3& pos, const Vec3& vel);
+    void stopVoice(int id);
+    // Menu / background music. Accepts a track name ("mus_menu_main"); the file is looked up
+    // as data/music/<name>.mp3 (decoded on the fly by minimp3) or an .ews in the archive.
+    void playMusic(const std::string& name);
+    void stopMusic();
+    const std::string& musicName() const { return music_; }
+    bool musicPlaying() const { return !music_.empty(); }
     void stopAll();
-    void setMasterGain(float g) { masterGain_ = g; }
-    float masterGain() const { return masterGain_; }
-    void setListener(const Vec3& pos, float yaw, float pitch = 0.0f) {
-        listenerPos_ = pos; listenerYaw_ = yaw;
-    }
+    void setMasterGain(float g) { std::lock_guard<std::mutex> lk(mtx_); masterGain_ = g; }
+    float masterGain() const { std::lock_guard<std::mutex> lk(mtx_); return masterGain_; }
+    void setMusicGain(float g) { std::lock_guard<std::mutex> lk(mtx_); musicGain_ = g; }
+    void set3DEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); spatialOn_ = on; }
+    bool spatialEnabled() const { std::lock_guard<std::mutex> lk(mtx_); return spatialOn_; }
+    void setDopplerEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); dopplerOn_ = on; }
+    void setOcclusionEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); occlusionOn_ = on; }
+    void setSpeedOfSoundDelay(bool on) { std::lock_guard<std::mutex> lk(mtx_); delayOn_ = on; }
+    void setListener(const Vec3& pos, float yaw, float pitch = 0.0f);
+    void setListenerVel(const Vec3& vel) { std::lock_guard<std::mutex> lk(mtx_); listenerVel_ = vel; }
+    // Occlusion probe, called from the GAME thread (never from the audio thread, so the
+    // world/physics queries never race with the mixer). For every spatial voice it is
+    // given the listener and emitter positions and returns 0 (clear) .. 1 (fully blocked).
+    // Called at ~20 Hz by Game::tick.
+    using OcclusionFn = std::function<float(const Vec3& from, const Vec3& to)>;
+    void refreshOcclusion(const OcclusionFn& fn);
     void setMaxVoices(size_t n) { maxVoices_ = std::max<size_t>(1, n); }
     void update(float dt);
     size_t voiceCount() const { std::lock_guard<std::mutex> lk(mtx_); return voices_.size(); }
@@ -51,20 +108,59 @@ public:
     void mix(int16_t* out, int frames);
     bool dumpWav(const std::string& path, float seconds);
     // True while a device thread is consuming mix() (so update() does not double-advance).
-    void setDeviceActive(bool on) { deviceActive_ = on; lastMixTime_ = 0.0; }
+    void setDeviceActive(bool on) { deviceActive_ = on; }
     bool deviceActive() const { return deviceActive_; }
+    // Diagnostics for the console (`audio_status`).
+    std::string statusLine() const;
+    // Spatial probe for tests/diagnostics: the gain/pan/ITD/low-pass/Doppler/delay a source
+    // at pos with velocity vel would receive right now.
+    struct Probe {
+        float gain = 0, panL = 0.7071f, panR = 0.7071f;
+        float itdMs = 0, lpL = 1.0f, lpR = 1.0f, doppler = 1.0f, delay = 0.0f, wet = 0.0f;
+        float azimuthDeg = 0, elevationDeg = 0, dist = 0;
+    };
+    Probe probe3D(const Vec3& pos, const Vec3& vel = Vec3(0), float baseGain = 1.0f) const;
+    static constexpr float kSpeedOfSound = 343.0f;
 private:
+    struct Spatial {
+        float gain = 0, panL = 0.7071f, panR = 0.7071f;
+        float itd = 0;            // samples, + = source on the LEFT (right ear delayed)
+        float lpL = 1.0f, lpR = 1.0f;   // per-channel one-pole low-pass coefficients
+        float hp = 1.0f;
+        float doppler = 1.0f;
+        float delay = 0.0f;
+        float wet = 0.0f;
+    };
     std::string dataDir_;
     std::map<std::string, Sound> sounds_;
     std::vector<ActiveVoice> voices_;
-    Archive* archive_ = nullptr;
+    mutable std::mutex mtx_;
     float masterGain_ = 1.0f;
+    float musicGain_ = 0.5f;
     size_t maxVoices_ = 64;
     Vec3 listenerPos_{0};
+    Vec3 listenerVel_{0};
     float listenerYaw_ = 0.0f;
-    bool deviceActive_ = false;
-    double clock_ = 0.0, lastMixTime_ = -10.0;
-    mutable std::mutex mtx_;
+    float listenerPitch_ = 0.0f;
+    std::atomic<bool> deviceActive_{false};
+    bool spatialOn_ = true, dopplerOn_ = true, occlusionOn_ = true, delayOn_ = true;
+    int nextVoiceId_ = 1;
+    // Music: the active track is decoded incrementally by minimp3 inside mix(), so switching
+    // menus never blocks the frame for the ~250 ms a full 4-minute track takes to decode.
+    struct MusicDec;
+    std::unique_ptr<MusicDec> musicDec_;
+    std::string music_;
+    float musicFade_ = 0.0f;          // 0..1, fades in/out
+    // Reverb bus (fed only by the spatial send, never by the dry mix).
+    std::vector<float> revL_, revR_;
+    size_t revIdx_ = 0;
+    std::vector<float> mixAcc_, sendAcc_;
+    void computeSpatial(const Vec3& pos, const Vec3& srcVel, float baseGain, float occ,
+                        bool enabled, Spatial& out) const;
+    void pushVoiceLocked(ActiveVoice&& v);
+    bool openMusic(const std::string& name);
+    void pumpMusicLocked(size_t wantSamples);
+    void mixMusicLocked(float* acc, int frames);
 };
 
 // OS output sink for the live client (waveOut on Windows, a PCM pipe to pulse/alsa/pipewire

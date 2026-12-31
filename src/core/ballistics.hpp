@@ -32,6 +32,7 @@ struct Projectile {
     float explodeDamage = 0.0f;
     bool flash = false;          // flashbang instead of fragmentation
     bool smokeTrail = false;
+    int audioVoice = 0;          // live rocket-loop voice id (managed by Game)
     float thrustTime = 0.0f;     // rocket motor burn time
     float thrustAccel = 0.0f;    // m/s^2 added along the flight direction while burning
     Vec3 thrustDir{0};
@@ -62,6 +63,7 @@ public:
     void clear() { projectiles_.clear(); }
     size_t count() const { return projectiles_.size(); }
     const std::vector<Projectile>& projectiles() const { return projectiles_; }
+    std::vector<Projectile>& projectilesMut() { return projectiles_; }
     // pure ballistic integration helper (also used by tests)
     static Vec3 stepVelocity(const Vec3& vel, const Vec3& wind, const AmmoType& ammo, float dt);
 private:
