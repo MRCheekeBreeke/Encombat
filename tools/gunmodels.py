@@ -1438,76 +1438,190 @@ def _axis(a, b):
     return (d[0] / l, d[1] / l, d[2] / l)
 
 
+def _glove_palm(m, c, s, rot, mat):
+    """Palm block of a glove: a rounded slab (two bevelled boxes so the profile is not a
+    hard cuboid) with a slightly domed back."""
+    cx, cy, cz = c
+    sx, sy, sz = s
+    rx, ry, rz = rot
+    m.boxr((cx, cy, cz), (sx, sy, sz), rx, ry, rz, 0.010, mat)
+    m.boxr((cx + 0.002, cy + 0.003, cz - 0.004), (sx * 0.86, sy * 0.90, sz * 0.90), rx, ry, rz, 0.008, mat)
+
+
+def _glove_fingers(m, base, spread_x, mat, bone, lens=(0.034, 0.026, 0.020), r0=0.0080, tip_z=0.034):
+    """Four fingers wrapped around a grip: proximal phalanx runs forward (toward -Z in the
+    hand frame), then two curled phalanges turn inboard. Spacing across X keeps knuckles
+    together; `spread_x` scales the finger-to-finger gap."""
+    for k in range(4):
+        x = base[0] + (k - 1.5) * spread_x
+        rr = r0 * (0.94 ** k)
+        y = base[1] + (3.0 - abs(k - 1.5) * 2.0) * 0.0015
+        z = base[2]
+        ax, ay, az = x, y, z
+        # Proximal
+        bx, by, bz = ax, ay - 0.004, az - lens[0]
+        _capsule(m, (ax, ay, az), (bx, by, bz), rr * 1.02, rr, mat, bone, 8)
+        m.ball((bx, by, bz), (rr * 1.08, rr * 1.02, rr * 1.02), mat, 4, 8)
+        # Middle - curls inboard (toward -Z) around the front strap
+        cx, cy, cz = bx - 0.002, by - 0.002, bz - lens[1]
+        _capsule(m, (bx, by, bz), (cx, cy, cz), rr, rr * 0.95, mat, bone, 8)
+        m.ball((cx, cy, cz), (rr * 1.04, rr * 0.98, rr * 0.98), mat, 4, 8)
+        # Distal - wraps around the side and points back up the grip
+        dx, dy, dz = cx - 0.004, cy + lens[2] * 0.35, cz + 0.012
+        _capsule(m, (cx, cy, cz), (dx, dy, dz), rr * 0.95, rr * 0.86, mat, bone, 8)
+        m.ball((dx, dy, dz), (rr * 0.90, rr * 0.90, rr * 0.90), mat, 4, 8)
+
+
+def _glove_thumb(m, base, dir_vec, mat, bone, r=0.0098, lens=(0.030, 0.024)):
+    """Thumb: two phalanges, thicker than a finger, angled across the grip."""
+    bx, by, bz = base
+    d = dir_vec
+    l = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) or 1.0
+    ux, uy, uz = d[0] / l, d[1] / l, d[2] / l
+    ax, ay, az = bx + ux * lens[0], by + uy * lens[0], bz + uz * lens[0]
+    _capsule(m, base, (ax, ay, az), r, r * 0.94, mat, bone, 8)
+    m.ball((ax, ay, az), (r * 1.05, r * 1.05, r * 1.05), mat, 4, 8)
+    # Distal bends toward the fingers
+    ex, ey, ez = ax + ux * lens[1] * 0.80 - 0.004, ay + uy * lens[1] * 0.80 - 0.002, az + uz * lens[1] * 0.55
+    _capsule(m, (ax, ay, az), (ex, ey, ez), r * 0.94, r * 0.80, mat, bone, 8)
+    m.ball((ex, ey, ez), (r * 0.84, r * 0.84, r * 0.84), mat, 4, 8)
+
+
 def _arm_hand_r(m, sk, bone):
     """Right hand wrapped around the pistol grip, authored in the hand bone's LOCAL frame
     (origin = the grip pivot on the weapon). The grip volume, relative to that pivot, is
-    roughly x -0.016..0.016, y -0.058..0.052, z -0.054..0.016 (front strap at z = -0.054)."""
+    roughly x -0.016..0.016, y -0.058..0.052, z -0.054..0.016 (front strap at z = -0.054).
+
+    Rebuilt from primitives that read as a gloved hand rather than a stack of blocks:
+    - a rounded palm slab behind the backstrap,
+    - four fingers laid side by side along Z (index..little), each a chain of three
+      capsules that run forward, curl around the front strap and tuck back onto the far
+      side of the grip (so the knuckles form a visible row across the grip front),
+    - a two-segment thumb riding up the left side and over the backstrap,
+    - a bare wrist ring and a proper sleeve: a slightly tapered tube with a ribbed cuff
+      and a small cloth bunch at the elbow end. The old sleeve was a single 16-gon tube of
+      constant radius that looked like a hosepipe.
+    """
     skin, glove, sleeve = sk['skin'], sk['glove'], sk['sleeve']
     m.bone(bone)
-    # --- back of the hand on the right side of the grip, heel behind the backstrap ----
-    m.boxr((0.030, -0.002, -0.008), (0.024, 0.084, 0.062), 0.05, 0.0, 0.0, 0.010, glove)
-    m.boxr((0.034, 0.002, -0.014), (0.014, 0.060, 0.040), 0.05, 0.0, 0.0, 0.007, glove)
-    m.boxr((0.020, -0.004, -0.050), (0.020, 0.070, 0.016), 0.08, 0.0, 0.0, 0.006, skin)   # palm
-    # --- four fingers: forward past the front strap, then curled left onto the far side --
-    base_y = [0.030, 0.010, -0.010, -0.028]
+    # --- back of the hand / palm slab on the right side of the grip -------------------------
+    _glove_palm(m, (0.024, -0.002, 0.004), (0.030, 0.074, 0.052), (0.0, 0.07, 0.0), glove)
+    # Webbing between thumb and index, wrapping the backstrap
+    m.boxr((0.014, 0.026, 0.022), (0.026, 0.030, 0.020), 0.0, 0.16, 0.0, 0.008, glove)
+    # Slight bare-skin strip of the palm at the heel (gloves here are fingerless in the
+    # original art direction: keep a sliver of skin on the inner palm so the hand is not a
+    # single-coloured mitten)
+    m.boxr((0.006, -0.026, -0.022), (0.018, 0.030, 0.024), 0.0, 0.05, 0.0, 0.006, skin)
+
+    # --- four fingers: knuckles lined up along Z across the front of the grip ----------------
+    # Base sits on the right-front edge of the grip; fingers go forward (toward -Z is the
+    # front strap at z = -0.054) and curl left (-X) around it.
     for k in range(4):
-        y = base_y[k]; r = 0.0072 - k * 0.0005
-        _finger(m, (0.026, y, -0.040),
-                [(-0.002, 0.0, -0.026, r),                    # forward past the front strap
-                 (-0.020, 0.0, -0.010, r * 0.94),             # curl inboard round the corner
-                 (-0.022, 0.0, 0.016, r * 0.86)], glove, bone)  # onto the left side
-    # --- thumb along the left side of the grip, pointing up-forward --------------------
-    _finger(m, (-0.026, 0.036, -0.012),
-            [(0.002, 0.008, 0.020, 0.0088), (0.004, 0.012, 0.016, 0.0080),
-             (0.002, 0.008, 0.012, 0.0072)], glove, bone)
-    # --- wrist + forearm: drops down-right out of the bottom of the frame.  The sleeve is
-    # built on the SAME centreline with a ring 4 mm wider than the skin, so the two never
-    # intersect (overlapping rings made the skin poke through as orange speckles).
-    R = [(0.018, -0.026, 0.030, 0.024),
-         (0.026, -0.056, 0.044, 0.026),
-         (0.036, -0.100, 0.060, 0.029),
-         (0.048, -0.170, 0.086, 0.032),
-         (0.060, -0.260, 0.124, 0.035),
-         (0.070, -0.360, 0.170, 0.037),
-         (0.078, -0.460, 0.220, 0.038)]
-    _limb(m, R[:2], skin, bone)                          # bare wrist
-    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.004),
-          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.004), sleeve, bone)
-    _limb(m, [(x, y, z, r + 0.004) for (x, y, z, r) in R[1:]], sleeve, bone)
+        zz = -0.014 - k * 0.017        # index near the top (z=-0.014), little finger lowest
+        rr = 0.0084 - k * 0.0005
+        bx, by, bz = 0.022, 0.012 - k * 0.002, zz
+        # proximal: forward and slightly inboard
+        ax, ay, az = bx - 0.004, by - 0.004, bz - 0.026
+        _capsule(m, (bx, by, bz), (ax, ay, az), rr * 1.04, rr * 0.98, glove, bone, 8)
+        m.ball((ax, ay, az), (rr * 1.10, rr * 1.05, rr * 1.05), glove, 4, 8)   # knuckle
+        # middle: curls around the front strap toward -X
+        cx, cy, cz = ax - 0.020, ay - 0.002, az - 0.010
+        _capsule(m, (ax, ay, az), (cx, cy, cz), rr * 0.98, rr * 0.92, glove, bone, 8)
+        m.ball((cx, cy, cz), (rr * 1.02, rr * 0.98, rr * 0.98), glove, 4, 8)
+        # distal: tucks back onto the left face of the grip (+Z), fingertips hidden
+        dx, dy, dz = cx - 0.022, cy + 0.002, cz + 0.018
+        _capsule(m, (cx, cy, cz), (dx, dy, dz), rr * 0.92, rr * 0.80, glove, bone, 8)
+        m.ball((dx, dy, dz), (rr * 0.86, rr * 0.86, rr * 0.86), glove, 4, 8)
+
+    # --- thumb: starts at the top of the palm, runs up-forward along the left side -----------
+    _glove_thumb(m, (-0.020, 0.020, 0.004), (0.42, 0.46, -0.78), glove, bone, 0.0102, (0.028, 0.022))
+    # Thumb pad pressing the backstrap
+    m.ball((-0.020, 0.044, -0.024), (0.011, 0.010, 0.012), glove, 5, 10)
+
+    # --- wrist: bare skin ring, then sleeve ------------------------------------------------
+    # The elbow is at the shooter's right hip: the forearm runs BACK (+Z, toward the camera)
+    # and slightly down/right, not straight down like a pole. It leaves the frame at the
+    # bottom-right corner after ~20 cm instead of standing in the middle of the view.
+    R = [(0.024, -0.040, 0.048, 0.0240),
+         (0.032, -0.056, 0.078, 0.0255),
+         (0.048, -0.076, 0.122, 0.0280),
+         (0.074, -0.100, 0.188, 0.0305),
+         (0.102, -0.124, 0.262, 0.0328),
+         (0.130, -0.146, 0.340, 0.0345),
+         (0.154, -0.166, 0.420, 0.0358),
+         (0.170, -0.180, 0.480, 0.0362),
+         (0.196, -0.212, 0.640, 0.0368),
+         (0.224, -0.246, 0.820, 0.0372),
+         (0.252, -0.282, 1.000, 0.0375)]
+    _limb(m, R[:2], skin, bone, 14)
+    # Glove gauntlet cuff over the wrist (short flared band, glove material)
+    _limb(m, [(R[0][0], R[0][1], R[0][2], R[0][3] + 0.0035),
+              (R[1][0], R[1][1], R[1][2], R[1][3] + 0.0030)], glove, bone, 14)
+    # Ribbed fabric cuff
+    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.0045),
+          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.0045), sleeve, bone, 14)
+    # Sleeve tube (slightly wider than the skin so it never z-fights)
+    _limb(m, [(x, y, z, r + 0.0045) for (x, y, z, r) in R[1:]], sleeve, bone, 16)
+    # Two cloth bunch rings near the cuff to break the tube shape
+    _limb(m, [(R[2][0] - 0.001, R[2][1] - 0.004, R[2][2] - 0.006, R[2][3] + 0.0070),
+              (R[2][0] + 0.002, R[2][1] - 0.010, R[2][2] + 0.006, R[2][3] + 0.0058)], sleeve, bone, 16)
     return m
 
 
 def _arm_hand_l(m, sk, bone):
     """Left hand cupping the handguard from below. Local frame origin = under the handguard
-    (the handguard's bottom face is the y = 0 plane here)."""
+    (the handguard's bottom face is the y = 0 plane here).
+
+    The palm is a rounded slab along Z under the handguard; four fingers climb the left side
+    with visible knuckles, the thumb comes forward on the near side, and the sleeve has the
+    same tapered/ribbed treatment as the right arm.
+    """
     skin, glove, sleeve = sk['skin'], sk['glove'], sk['sleeve']
     m.bone(bone)
-    # palm pressed up against the handguard underside
-    m.boxr((-0.002, -0.012, 0.000), (0.048, 0.024, 0.088), 0.03, 0.0, -0.16, 0.010, glove)
-    m.boxr((-0.016, -0.010, 0.004), (0.020, 0.020, 0.072), 0.03, 0.0, -0.18, 0.007, skin)
-    # fingers curling up the left side
+    # --- palm slab under the handguard -----------------------------------------------------
+    _glove_palm(m, (-0.004, -0.014, 0.000), (0.044, 0.024, 0.078), (0.0, -0.18, 0.0), glove)
+    # heel of the hand, bare skin sliver
+    m.boxr((-0.014, -0.012, 0.032), (0.020, 0.020, 0.030), 0.0, -0.14, 0.0, 0.007, skin)
+    # --- fingers climb the left (-X) side of the handguard ---------------------------------
     for k in range(4):
-        zz = -0.030 + k * 0.022
-        r = 0.0072 - k * 0.0004
-        _finger(m, (-0.018, -0.008, zz),
-                [(-0.010, 0.010, 0.001, r), (-0.002, 0.020, -0.002, r * 0.95),
-                 (0.006, 0.014, -0.003, r * 0.88)], glove, bone)
-    # thumb on the near side pointing forward
-    _finger(m, (-0.028, 0.002, 0.032),
-            [(-0.004, 0.008, -0.018, 0.0088), (-0.001, 0.008, -0.018, 0.0080),
-             (0.002, 0.004, -0.012, 0.0072)], glove, bone)
-    # wrist + forearm dropping down-left out of the frame (same centreline trick as the right)
-    R = [(-0.006, -0.026, 0.016, 0.024),
-         (-0.018, -0.056, 0.026, 0.026),
-         (-0.032, -0.100, 0.036, 0.029),
-         (-0.048, -0.170, 0.056, 0.032),
-         (-0.064, -0.260, 0.084, 0.035),
-         (-0.078, -0.360, 0.118, 0.037),
-         (-0.090, -0.460, 0.152, 0.038)]
-    _limb(m, R[:2], skin, bone)
-    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.004),
-          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.004), sleeve, bone)
-    _limb(m, [(x, y, z, r + 0.004) for (x, y, z, r) in R[1:]], sleeve, bone)
+        zz = -0.028 + k * 0.021
+        rr = 0.0082 - k * 0.0004
+        bx, by, bz = -0.018, -0.010, zz
+        ax, ay, az = bx - 0.012, by + 0.012, bz + 0.002
+        _capsule(m, (bx, by, bz), (ax, ay, az), rr * 1.04, rr * 0.98, glove, bone, 8)
+        m.ball((ax, ay, az), (rr * 1.10, rr * 1.05, rr * 1.05), glove, 4, 8)
+        cx, cy, cz = ax + 0.004, ay + 0.016, az - 0.002
+        _capsule(m, (ax, ay, az), (cx, cy, cz), rr * 0.98, rr * 0.92, glove, bone, 8)
+        m.ball((cx, cy, cz), (rr * 1.02, rr * 0.98, rr * 0.98), glove, 4, 8)
+        # fingertips folding over the top edge of the handguard
+        dx, dy, dz = cx + 0.014, cy + 0.006, cz + 0.002
+        _capsule(m, (cx, cy, cz), (dx, dy, dz), rr * 0.92, rr * 0.80, glove, bone, 8)
+        m.ball((dx, dy, dz), (rr * 0.86, rr * 0.86, rr * 0.86), glove, 4, 8)
+    # --- thumb on the near side pointing forward -------------------------------------------
+    _glove_thumb(m, (-0.030, 0.004, 0.030), (0.30, 0.16, -0.94), glove, bone, 0.0100, (0.030, 0.022))
+    m.ball((-0.020, 0.006, -0.010), (0.011, 0.010, 0.012), glove, 5, 10)
+
+    # --- wrist + forearm: the left elbow sits low and to the left; the forearm sweeps back
+    # toward the camera and out to the left so it clears the stock and leaves the frame -----
+    R = [(-0.008, -0.030, 0.022, 0.0240),
+         (-0.024, -0.052, 0.050, 0.0255),
+         (-0.050, -0.078, 0.094, 0.0280),
+         (-0.084, -0.100, 0.156, 0.0305),
+         (-0.122, -0.112, 0.226, 0.0328),
+         (-0.160, -0.116, 0.300, 0.0345),
+         (-0.196, -0.112, 0.376, 0.0358),
+         (-0.224, -0.104, 0.440, 0.0362),
+         (-0.252, -0.170, 0.610, 0.0368),
+         (-0.282, -0.260, 0.790, 0.0372),
+         (-0.312, -0.370, 0.960, 0.0375)]
+    _limb(m, R[:2], skin, bone, 14)
+    _limb(m, [(R[0][0], R[0][1], R[0][2], R[0][3] + 0.0035),
+              (R[1][0], R[1][1], R[1][2], R[1][3] + 0.0030)], glove, bone, 14)
+    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.0045),
+          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.0045), sleeve, bone, 14)
+    _limb(m, [(x, y, z, r + 0.0045) for (x, y, z, r) in R[1:]], sleeve, bone, 16)
+    _limb(m, [(R[2][0] - 0.001, R[2][1] - 0.004, R[2][2] - 0.006, R[2][3] + 0.0070),
+              (R[2][0] + 0.002, R[2][1] - 0.010, R[2][2] + 0.006, R[2][3] + 0.0058)], sleeve, bone, 16)
     return m
 
 

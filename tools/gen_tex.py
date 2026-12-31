@@ -1454,6 +1454,38 @@ def tex_uniform_urban(size=256):
     return img
 
 
+def tex_combat_sleeve(size=256):
+    """Tactical combat shirt sleeve: solid slate-grey ripstop with a fine weave grid, a
+    darker elbow panel and a couple of stitched seam bands. Deliberately NOT a camo blotch
+    pattern: the old urban camo turned into grey blobs on the curved forearm and read as
+    'camouflage blobs on a hosepipe'. Real sleeves are a single fabric colour with fine
+    structure and seams."""
+    img = Img(size, size, (68, 74, 56, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            u = x / w; v = y / h
+            # ripstop micro-grid: a 1-px darker check every 8 px
+            grid = 0.93 if (x % 8 == 0 or y % 8 == 0) else 1.0
+            # soft large-scale shading (wool/poly blend mottling, low contrast)
+            mott = 0.94 + 0.10 * pfbm(u, v, 10, 151, 2)
+            k = grid * mott
+            r = int(70 * k); g = int(76 * k); b = int(58 * k)
+            # darker elbow reinforcement band around the middle of the tile
+            band = 1.0
+            if 0.42 < v < 0.58:
+                band = 0.88
+            # stitched seam lines
+            if abs(v - 0.40) < 0.008 or abs(v - 0.60) < 0.008:
+                r, g, b = int(r * 0.72), int(g * 0.72), int(b * 0.74)
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(r * band)))
+            img.px[i+1] = max(0, min(255, int(g * band)))
+            img.px[i+2] = max(0, min(255, int(b * band)))
+    add_grain(img, 3, period=90, seed=157)
+    return img
+
+
 def tex_sweater_green(size=256):
     """Olive drab knit wool: vertical ribbing + fibre fuzz."""
     img = Img(size, size, (74, 96, 52, 255))

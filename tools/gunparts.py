@@ -30,8 +30,8 @@ MATS = {
     'skin_dark': ('tex/skin.etx',         (0.74, 0.70, 0.66), 5.0),
     'glove':     ('tex/glove_black.etx',  (1.00, 1.00, 1.00), 6.0),
     'glove_tan': ('tex/glove_black.etx',  (1.55, 1.34, 1.02), 6.0),
-    'urban':     ('tex/uniform_urban.etx', (1.00, 1.00, 1.00), 4.0),
-    'camo':      ('tex/uniform_urban.etx', (1.10, 1.12, 1.02), 4.0),
+    'urban':     ('tex/combat_sleeve.etx', (1.00, 1.00, 1.00), 4.0),
+    'camo':      ('tex/combat_sleeve.etx', (1.10, 1.12, 1.02), 4.0),
     'camo_tan':  ('tex/gun_polymer_tan.etx', (0.95, 0.92, 0.84), 4.0),
     'sweater':   ('tex/sweater_green.etx', (1.00, 1.00, 1.00), 4.0),
 }

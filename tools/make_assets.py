@@ -2456,6 +2456,7 @@ def main():
     gen('tex/skin.etx',           gen_tex.tex_skin(256), (256, 256))
     gen('tex/glove_black.etx',    gen_tex.tex_glove_black(256), (256, 256))
     gen('tex/uniform_urban.etx',  gen_tex.tex_uniform_urban(256), (256, 256))
+    gen('tex/combat_sleeve.etx',  gen_tex.tex_combat_sleeve(256), (256, 256))
     gen('tex/sweater_green.etx',  gen_tex.tex_sweater_green(256), (256, 256))
     gen('tex/camo_sleeve.etx',    gen_tex.tex_camo_sleeve(256), (256, 256))
     gen('tex/foliage_leaf.etx',   gen_tex.tex_foliage_dense(256, 5, (58, 104, 44)), (256, 256))
