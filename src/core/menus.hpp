@@ -4,7 +4,7 @@
 
 namespace enc {
 
-enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Pause, None };
+enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, None };
 
 struct MenuItem {
     std::string label;
@@ -28,6 +28,14 @@ public:
     void renderPause(class Renderer& r, class TextureManager& tex, class Text& text, float now) { render(r, tex, text, now); }
     void show(MenuScreen s);
     MenuScreen screen() const { return screen_; }
+    // Loading screen: the level's own world is rendered behind, a black gradient grows from
+    // the left edge to mid-screen and fades to transparent, and the map name sits above a
+    // progress bar on the left.
+    void showLoading(const std::string& map) { loadingMap_ = map; screen_ = MenuScreen::Loading; }
+    void setLoadingProgress(float p) { loadingProgress_ = p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p); }
+    // Draws only the loading overlay (gradient + map name + bar) over the live map view.
+    void renderLoading(class Renderer& r, class Text& text, float now);
+    bool isSplash() const { return screen_ == MenuScreen::Splash; }
     void refresh(class Game& game);
     const std::string& description() const { return currentDesc_; }
 private:
@@ -41,6 +49,8 @@ private:
     unsigned bgSplash_ = 0, bgSpecOps_ = 0, bgCampaign_ = 0, bgMulti_ = 0;
     unsigned iconSpecOps_ = 0, iconCampaign_ = 0, iconMulti_ = 0;
     unsigned logo_ = 0;
+    std::string loadingMap_;
+    float loadingProgress_ = 0.0f;
     // Item rectangles for the current screen, recomputed every frame in render() so mouse
     // hit testing always matches what is actually drawn (any resolution).
     struct Rect { float x = 0, y = 0, w = 0, h = 0; };

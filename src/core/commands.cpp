@@ -121,12 +121,21 @@ void Game::registerCommands() {
     C("menu", "menu <splash|specops|campaign|multiplayer>", [&](auto& a) {
         if (a.empty()) return std::string("usage: menu <splash|specops|campaign|multiplayer>");
         std::string n = lower(a[0]);
-        if (n == "splash") showMenu(MenuScreen::Splash);
-        else if (n == "specops") showMenu(MenuScreen::SpecOps);
-        else if (n == "campaign") showMenu(MenuScreen::Campaign);
-        else if (n == "multiplayer") showMenu(MenuScreen::Multiplayer);
-        else return "unknown menu " + n;
-        return "menu " + n;
+        // Switching to a menu always leaves the level: the world is unloaded from memory and
+        // the gameplay ambience stops (otherwise it keeps playing under the menu).
+        if (n == "splash") { setReturnScreen(MenuScreen::Splash); }
+        else if (n == "specops") { setReturnScreen(MenuScreen::SpecOps); }
+        else if (n == "campaign") { setReturnScreen(MenuScreen::Campaign); }
+        else if (n == "multiplayer") { setReturnScreen(MenuScreen::Multiplayer); }
+        else return std::string("unknown menu ") + n;
+        leaveToMenu();
+        return std::string("menu ") + n;
+    });
+    C("leave", "leave — выйти с карты в меню (мир выгружается, звук карты стихает)", [&](auto&) {
+        if (!world_.loaded()) return std::string("no map loaded");
+        std::string m = world_.currentMap();
+        leaveToMenu();
+        return "left map " + m;
     });
     C("give", "give <weapon> [attachment,attachment...] — выдать оружие", [&](const std::vector<std::string>& a) -> std::string {
         if (a.empty()) return std::string("usage: give <weapon> [attachments]");

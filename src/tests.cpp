@@ -313,6 +313,44 @@ int main(int argc, char** argv) {
         game.render();
         r.screenshot(shotDir + "/map_" + m + ".png");
     }
+    // 8a. Loading screen: the level is resident and renders behind the overlay; the screen
+    //     holds for the requested time and play starts when it expires.
+    {
+        game.showMenu(enc::MenuScreen::SpecOps);
+        game.requestMap("proving_ground", 0.5f);
+        check(game.loading(), "requestMap enters the loading state");
+        check(game.world().loaded() && game.world().currentMap() == "proving_ground",
+              "loading screen holds the loaded map as its background");
+        check(game.menus().screen() == enc::MenuScreen::Loading, "loading screen is visible");
+        game.tick(0.25f); game.render();
+        r.screenshot(shotDir + "/menu_loading.png");
+        check(game.loading() && game.loadProgress() > 0.3f && game.loadProgress() < 0.8f,
+              "loading progress advances with the hold timer");
+        game.tick(0.30f);
+        check(!game.loading() && game.inGame(), "loading screen hands over to play when the timer expires");
+        check(game.world().loaded() && game.player().pos.y > -10.0f, "player is placed in the loaded level");
+    }
+    // 8a2. Leaving a level returns to the mode menu it was launched from (not the splash),
+    //      unloads the world and stops the gameplay audio bed (no ambience under menus).
+    {
+        // finish loading a level requested from the SpecOps menu
+        game.showMenu(enc::MenuScreen::SpecOps);
+        game.requestMap("proving_ground", 0.0f);
+        check(game.inGame(), "instant requestMap starts play");
+        for (int i = 0; i < 30; ++i) game.tick(1.0f / 60.0f);
+        check(enc::g_audio->voiceCount() > 0, "ambience bed is playing during the level");
+        game.showMenu(enc::MenuScreen::Pause);
+        game.leaveToMenu();
+        check(!game.world().loaded(), "leaving a level unloads the world from memory");
+        check(!game.inGame(), "leaving a level ends the game session");
+        check(game.menus().screen() == enc::MenuScreen::SpecOps,
+              "leaving a level returns to the game-mode menu it was launched from");
+        check(enc::g_audio->voiceCount() == 0, "leaving a level stops gameplay audio (no ambience in menus)");
+        check(enc::g_physics && enc::g_physics->staticCount() == 0, "level physics statics are dropped on unload");
+        // the ambience must not restart while sitting in the menu
+        for (int i = 0; i < 30; ++i) game.tick(1.0f / 60.0f);
+        check(enc::g_audio->voiceCount() == 0, "no ambience starts while a menu is showing");
+    }
     // splash + menus screenshots
     game.showMenu(enc::MenuScreen::Splash); game.render(); r.screenshot(shotDir + "/menu_splash.png");
     game.showMenu(enc::MenuScreen::SpecOps); game.render(); r.screenshot(shotDir + "/menu_specops.png");

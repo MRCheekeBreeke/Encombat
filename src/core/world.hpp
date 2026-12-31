@@ -94,6 +94,10 @@ public:
     const std::vector<LevelWeapon>& groundWeapons() const { return level_.weapons; }
     const std::string& currentMap() const { return mapName_; }
     bool loaded() const { return !mapName_.empty(); }
+    // Drop everything the loaded map owns: geometry, terrain, props, physics statics and
+    // dynamic bodies.  Called when leaving a map to the menu so nothing from the level stays
+    // resident (and nothing keeps drawing / colliding after the map is unloaded).
+    void unload();
     std::vector<std::string> availableMaps(const std::string& dataDir) const;
     Vec3 spawnPos(int index = 0) const;
     float spawnYaw(int index = 0) const;

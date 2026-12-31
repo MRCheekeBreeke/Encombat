@@ -44,6 +44,73 @@ bool Model::sphereCull(const Vec3& pos, float scale, const std::vector<Vec4>& pl
     return false;
 }
 
+int Model::findBone(const std::string& n) const {
+    for (size_t i = 0; i < bones.size(); ++i) if (bones[i].name == n) return int(i);
+    return -1;
+}
+
+const Animation* Model::findAnim(const std::string& n) const {
+    for (auto& a : anims) if (a.name == n) return &a;
+    return nullptr;
+}
+
+void Model::samplePose(const Animation& anim, float t, std::vector<Vec3>& outPos,
+                       std::vector<Quat>& outRot) const {
+    size_t nb = bones.size();
+    outPos.resize(nb); outRot.resize(nb);
+    for (size_t i = 0; i < nb; ++i) { outPos[i] = bones[i].restPos; outRot[i] = bones[i].restRot; }
+    if (nb == 0) return;
+    float dur = anim.duration;
+    if (anim.loop && dur > 1e-5f) {
+        t = std::fmod(t, dur);
+        if (t < 0) t += dur;
+    } else if (t > dur) t = dur;
+    if (t < 0) t = 0;
+    for (const auto& tr : anim.tracks) {
+        if (tr.bone < 0 || size_t(tr.bone) >= nb || tr.keys.empty()) continue;
+        const auto& k = tr.keys;
+        if (t <= k.front().t) { outPos[tr.bone] = k.front().pos; outRot[tr.bone] = k.front().rot; continue; }
+        if (t >= k.back().t) { outPos[tr.bone] = k.back().pos; outRot[tr.bone] = k.back().rot; continue; }
+        // binary search for the segment
+        size_t lo = 0, hi = k.size() - 1;
+        while (hi - lo > 1) {
+            size_t mid = (lo + hi) / 2;
+            if (k[mid].t <= t) lo = mid; else hi = mid;
+        }
+        const BoneKey& a = k[lo]; const BoneKey& b = k[hi];
+        float u = (b.t > a.t) ? (t - a.t) / (b.t - a.t) : 0.0f;
+        outPos[tr.bone] = glm::mix(a.pos, b.pos, u);
+        Quat qa = a.rot, qb = b.rot;
+        if (glm::dot(qa, qb) < 0.0f) qb = -qb;
+        Quat q = glm::normalize(glm::mix(qa, qb, u));
+        outRot[tr.bone] = q;
+    }
+}
+
+void Model::poseToWorld(const std::vector<Vec3>& pos, const std::vector<Quat>& rot,
+                        std::vector<Mat4>& outWorld) const {
+    size_t nb = bones.size();
+    outWorld.resize(nb);
+    for (size_t i = 0; i < nb; ++i) {
+        Mat4 local = glm::translate(Mat4(1.0f), pos[i]) * glm::mat4_cast(rot[i]);
+        if (bones[i].parent >= 0 && size_t(bones[i].parent) < i)
+            outWorld[i] = outWorld[bones[i].parent] * local;
+        else
+            outWorld[i] = local;
+    }
+}
+
+namespace {
+// Reads a length-prefixed string; returns false if out of bounds.
+bool readStr(const std::vector<uint8_t>& raw, size_t& p, std::string& out) {
+    if (p + 4 > raw.size()) return false;
+    uint32_t n = 0; std::memcpy(&n, raw.data() + p, 4); p += 4;
+    if (p + n > raw.size()) return false;
+    out.assign((const char*)raw.data() + p, n); p += n;
+    return true;
+}
+} // namespace
+
 bool ModelManager::init(const std::string& dataDir, TextureManager* tex) {
     dataDir_ = dataDir; tex_ = tex;
     archive_ = &tex->archive();
@@ -83,6 +150,75 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
         sm.indices.resize(ic);
         std::memcpy(sm.indices.data(), raw.data() + p, ic * 4); p += ic * 4;
         m.submeshes.push_back(std::move(sm));
+    }
+    // ---- optional version-2 blocks: skeleton, skinning, animations --------------------
+    if (p + 8 <= raw.size() && std::memcmp(raw.data() + p, "BONE", 4) == 0) {
+        p += 4;
+        uint32_t nb = 0; std::memcpy(&nb, raw.data() + p, 4); p += 4;
+        m.bones.resize(nb);
+        for (uint32_t b = 0; b < nb; ++b) {
+            Bone& bo = m.bones[b];
+            if (!readStr(raw, p, bo.name)) return false;
+            if (p + 4 + 7 * 4 > raw.size()) return false;
+            int32_t par = -1; std::memcpy(&par, raw.data() + p, 4); p += 4;
+            bo.parent = par;
+            const float* f = (const float*)(raw.data() + p); p += 7 * 4;
+            bo.restPos = Vec3(f[0], f[1], f[2]);
+            bo.restRot = glm::normalize(Quat(f[6], f[3], f[4], f[5]));   // stored x,y,z,w
+        }
+        // inverse bind matrices: bind-space world of the rest pose, inverted
+        std::vector<Vec3> rp(nb); std::vector<Quat> rr(nb);
+        for (uint32_t b = 0; b < nb; ++b) { rp[b] = m.bones[b].restPos; rr[b] = m.bones[b].restRot; }
+        std::vector<Mat4> rw;
+        m.poseToWorld(rp, rr, rw);
+        for (uint32_t b = 0; b < nb; ++b) m.bones[b].inverseBind = glm::inverse(rw[b]);
+        // skinning block: "SKIN" + uint32 submeshCount, then per submesh uint32 vertCount +
+        // one uint16 bone index per vertex. Absent = rigid mesh bound to bone 0 if animated.
+        if (p + 8 <= raw.size() && std::memcmp(raw.data() + p, "SKIN", 4) == 0) {
+            p += 4;
+            uint32_t nsm = 0; std::memcpy(&nsm, raw.data() + p, 4); p += 4;
+            for (uint32_t s = 0; s < nsm && s < m.submeshes.size(); ++s) {
+                if (p + 4 > raw.size()) return false;
+                uint32_t sc = 0; std::memcpy(&sc, raw.data() + p, 4); p += 4;
+                if (p + sc * 2 > raw.size()) return false;
+                SubMesh& sm = m.submeshes[s];
+                sm.boneIdx.resize(sc);
+                if (sc) std::memcpy(sm.boneIdx.data(), raw.data() + p, sc * 2);
+                p += sc * 2;
+                if (sc != sm.verts.size()) sm.boneIdx.clear();   // malformed: stay static
+            }
+        }
+    }
+    if (p + 8 <= raw.size() && std::memcmp(raw.data() + p, "ANIM", 4) == 0) {
+        p += 4;
+        uint32_t na = 0; std::memcpy(&na, raw.data() + p, 4); p += 4;
+        for (uint32_t a = 0; a < na; ++a) {
+            Animation an;
+            if (!readStr(raw, p, an.name)) return false;
+            if (p + 4 + 4 + 4 > raw.size()) return false;
+            std::memcpy(&an.duration, raw.data() + p, 4); p += 4;
+            int32_t lp = 0; std::memcpy(&lp, raw.data() + p, 4); p += 4;
+            an.loop = lp != 0;
+            uint32_t nt = 0; std::memcpy(&nt, raw.data() + p, 4); p += 4;
+            an.tracks.resize(nt);
+            for (uint32_t ti = 0; ti < nt; ++ti) {
+                BoneTrack& tr = an.tracks[ti];
+                if (p + 8 > raw.size()) return false;
+                int32_t bone = 0; uint32_t nk = 0;
+                std::memcpy(&bone, raw.data() + p, 4); std::memcpy(&nk, raw.data() + p + 4, 4); p += 8;
+                tr.bone = bone; tr.keys.resize(nk);
+                for (uint32_t k = 0; k < nk; ++k) {
+                    if (p + 8 * 4 > raw.size()) return false;
+                    const float* f = (const float*)(raw.data() + p); p += 8 * 4;
+                    tr.keys[k].t = f[0];
+                    tr.keys[k].pos = Vec3(f[1], f[2], f[3]);
+                    Quat q = Quat(f[7], f[4], f[5], f[6]);     // x,y,z,w
+                    if (q.w < 0) q = -q;
+                    tr.keys[k].rot = glm::normalize(q);
+                }
+            }
+            m.anims.push_back(std::move(an));
+        }
     }
     m.computeBounds();
     for (auto& sm : m.submeshes) sm.prepare();
@@ -125,6 +261,74 @@ void ModelManager::draw(const Model* m, const Mat4& model, const Color& tint) co
 
 void ModelManager::drawNamed(const std::string& name, const Mat4& model, const Color& tint) {
     draw(load(name), model, tint);
+}
+
+void ModelManager::drawPose(const Model* m, const std::vector<Mat4>& boneWorld, const Mat4& model,
+                            const Color& tint) {
+    if (!m) return;
+    extern Renderer* g_renderer;
+    if (!g_renderer) return;
+    // Per-bone skinning matrix: world(bone) * inverseBind(bone) - moves a vertex from the
+    // rest-pose model space into the posed model space (rigid skinning: weight 1.0).
+    std::vector<Mat4> skin(boneWorld.size());
+    for (size_t b = 0; b < boneWorld.size() && b < m->bones.size(); ++b)
+        skin[b] = boneWorld[b] * m->bones[b].inverseBind;
+    for (auto& sm : m->submeshes) {
+        int n = int(sm.verts.size());
+        if (n == 0 || sm.fPos.empty()) continue;
+        unsigned tex = 0;
+        bool textured = !sm.texture.empty();
+        if (textured && tex_) tex = tex_->get(sm.texture);
+        Color c = tint;
+        if (!sm.hasVC && !sm.verts.empty() && (sm.verts[0].color.r + sm.verts[0].color.g + sm.verts[0].color.b > 0.001f))
+            c = Color(tint.r * sm.verts[0].color.r, tint.g * sm.verts[0].color.g, tint.b * sm.verts[0].color.b, tint.a);
+        bool card = false;
+        if (textured && tex) {
+            const Texture* ti = tex_->info(tex);
+            card = ti && ti->hasAlpha;
+        }
+        if (!sm.skinned() || skin.empty()) {
+            g_renderer->drawMeshCached(sm.fPos.data(), n, textured ? sm.fUV.data() : nullptr, sm.fNrm.data(),
+                                       sm.hasVC ? sm.fCol.data() : nullptr, model, c, tex, textured, card);
+            continue;
+        }
+        skinPos_.resize(size_t(n) * 3);
+        skinNrm_.resize(size_t(n) * 3);
+        for (int i = 0; i < n; ++i) {
+            uint16_t bi = sm.boneIdx[i];
+            const float* p = &sm.fPos[i * 3];
+            const float* nn = &sm.fNrm[i * 3];
+            if (bi < skin.size()) {
+                const Mat4& M = skin[bi];
+                Vec4 q = M * Vec4(p[0], p[1], p[2], 1.0f);
+                Vec3 nr = Mat3(M) * Vec3(nn[0], nn[1], nn[2]);
+                skinPos_[i * 3] = q.x; skinPos_[i * 3 + 1] = q.y; skinPos_[i * 3 + 2] = q.z;
+                skinNrm_[i * 3] = nr.x; skinNrm_[i * 3 + 1] = nr.y; skinNrm_[i * 3 + 2] = nr.z;
+            } else {
+                skinPos_[i * 3] = p[0]; skinPos_[i * 3 + 1] = p[1]; skinPos_[i * 3 + 2] = p[2];
+                skinNrm_[i * 3] = nn[0]; skinNrm_[i * 3 + 1] = nn[1]; skinNrm_[i * 3 + 2] = nn[2];
+            }
+        }
+        // dynamic path: vertices change every frame (no cache entry for the temp buffers)
+        if (sm.hasVC)
+            g_renderer->drawMeshVC(skinPos_.data(), n, textured ? sm.fUV.data() : nullptr, skinNrm_.data(),
+                                   sm.fCol.data(), model, c, tex, textured);
+        else
+            g_renderer->drawMesh(skinPos_.data(), n, textured ? sm.fUV.data() : nullptr, skinNrm_.data(),
+                                 model, c, tex, textured);
+    }
+}
+
+bool ModelManager::drawAnim(const Model* m, const std::string& anim, float t, const Mat4& model,
+                            const Color& tint) {
+    if (!m) return false;
+    const Animation* an = m->findAnim(anim);
+    if (!an) return false;
+    std::vector<Vec3> pos; std::vector<Quat> rot; std::vector<Mat4> world;
+    m->samplePose(*an, t, pos, rot);
+    m->poseToWorld(pos, rot, world);
+    drawPose(m, world, model, tint);
+    return true;
 }
 
 } // namespace enc

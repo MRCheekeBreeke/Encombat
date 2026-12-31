@@ -117,11 +117,14 @@ static const char* FS2D = R"(
 #version 330 core
 in vec2 vUV;
 uniform sampler2D uTex; uniform bool uTextured;
-uniform vec4 uColor; uniform vec4 uColor2; uniform bool uGradient;
+uniform vec4 uColor; uniform vec4 uColor2; uniform int uGradient;
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
-  vec4 col = uGradient ? mix(uColor, uColor2, vUV.y) : uColor;
+  // uGradient: 0 = flat, 1 = vertical (top -> bottom), 2 = horizontal (left -> right).
+  vec4 col = uColor;
+  if (uGradient == 1) col = mix(uColor, uColor2, vUV.y);
+  else if (uGradient == 2) col = mix(uColor, uColor2, vUV.x);
   frag = vec4(c.rgb * col.rgb, c.a * col.a);
 })";
 
@@ -1268,6 +1271,30 @@ void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& t
     glBindVertexArray(0);
 }
 
+// Horizontal gradient (left -> right): used by the loading screen's black edge fade.
+void Renderer::drawGradientH2D(float x, float y, float w, float h, const Color& left, const Color& right) {
+    if (software_) { cpuGradientH(x, y, w, h, left, right); stats_.drawCalls++; return; }
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(prog2D_);
+    glUniform2f(u2d_.res, float(w_), float(h_));
+    glUniform4f(u2d_.color, left.r, left.g, left.b, left.a);
+    glUniform4f(u2d_.color2, right.r, right.g, right.b, right.a);
+    glUniform1i(u2d_.gradient, 2);
+    glUniform1i(u2d_.textured, 0);
+    float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER, 6 * 4 * sizeof(float), v, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+    glDisableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    stats_.drawCalls++;
+    glBindVertexArray(0);
+}
+
 void Renderer::cpuClear(const Color& c) {
     uint8_t r = uint8_t(c.r*255), g = uint8_t(c.g*255), b = uint8_t(c.b*255), a = uint8_t(c.a*255);
     // vertical sky gradient: slightly brighter horizon band gives depth without a skybox asset
@@ -1322,6 +1349,36 @@ void Renderer::cpuGradient(float x, float y, float w, float h, const Color& top,
         uint8_t b = uint8_t(clampf(lerpf(top.b, bot.b, t), 0.0f, 1.0f) * 255.0f);
         uint8_t* p = fb_.data() + (size_t(py) * w_ + x0) * 4;
         for (int px = x0; px < x1; ++px, p += 4) { p[0] = r; p[1] = g; p[2] = b; p[3] = 255; }
+    }
+}
+
+void Renderer::cpuGradientH(float x, float y, float w, float h, const Color& left, const Color& right) {
+    int x0 = std::max(0, int(x)), y0 = std::max(0, int(y));
+    int x1 = std::min(w_, int(x + w)), y1 = std::min(h_, int(y + h));
+    if (x1 <= x0 || y1 <= y0) return;
+    const float invW = 1.0f / std::max(1.0f, w);
+    for (int px = x0; px < x1; ++px) {
+        float t = (px - x) * invW;
+        t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        float a = clampf(lerpf(left.a, right.a, t), 0.0f, 1.0f);
+        float cr = lerpf(left.r, right.r, t), cg = lerpf(left.g, right.g, t), cb = lerpf(left.b, right.b, t);
+        if (a >= 0.999f) {
+            uint8_t r8 = uint8_t(clampf(cr, 0, 1) * 255.0f), g8 = uint8_t(clampf(cg, 0, 1) * 255.0f),
+                    b8 = uint8_t(clampf(cb, 0, 1) * 255.0f);
+            for (int py = y0; py < y1; ++py) {
+                uint8_t* p = fb_.data() + (size_t(py) * w_ + px) * 4;
+                p[0] = r8; p[1] = g8; p[2] = b8; p[3] = 255;
+            }
+        } else if (a > 0.001f) {
+            float ia = 1.0f - a, sr = cr * 255.0f * a, sg = cg * 255.0f * a, sb = cb * 255.0f * a;
+            for (int py = y0; py < y1; ++py) {
+                uint8_t* p = fb_.data() + (size_t(py) * w_ + px) * 4;
+                p[0] = uint8_t(sr + p[0] * ia);
+                p[1] = uint8_t(sg + p[1] * ia);
+                p[2] = uint8_t(sb + p[2] * ia);
+                p[3] = 255;
+            }
+        }
     }
 }
 

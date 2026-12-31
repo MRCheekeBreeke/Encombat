@@ -101,6 +101,7 @@ public:
     void drawImageUV2D(float x, float y, float w, float h, unsigned texId,
                        float u0, float v0, float u1, float v1, const Color& tint = Color(1,1,1,1));
     void drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom);
+    void drawGradientH2D(float x, float y, float w, float h, const Color& left, const Color& right);
     // Filled convex polygon in screen space (minimap shapes, rotated footprints, arrows).
     void drawPoly2D(const Vec2* pts, int count, const Color& color);
 
@@ -172,6 +173,7 @@ private:
     void cpuClear(const Color& c);
     void cpuRect(float x, float y, float w, float h, const Color& c);
     void cpuGradient(float x, float y, float w, float h, const Color& a, const Color& b);
+    void cpuGradientH(float x, float y, float w, float h, const Color& left, const Color& right);
     void cpuImage(float x, float y, float w, float h, unsigned texId,
                   float u0, float v0, float u1, float v1, const Color& tint);
     void cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Color& col);

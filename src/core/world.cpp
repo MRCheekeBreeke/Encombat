@@ -664,6 +664,15 @@ float World::spawnYaw(int index) const {
     if (level_.spawns.empty()) return 0;
     return level_.spawns[size_t(index) % level_.spawns.size()].yaw;
 }
+void World::unload() {
+    // Drop the level and everything derived from it. The physics world keeps its dynamic
+    // bodies separately (Game clears those first), so only the map statics are rebuilt on
+    // the next load.
+    mapName_.clear();
+    level_ = Level{};
+    if (g_physics) g_physics->clear();
+}
+
 void World::hitTarget(int idx) {
     if (idx >= 0 && idx < int(level_.targets.size())) level_.targets[idx].hit = true;
 }

@@ -52,6 +52,7 @@ void Menus::refreshDescription() {
         currentDesc_ = descriptions.at(splashKeys[std::clamp(selected_, 0, 2)]);
         return;
     }
+    if (screen_ == MenuScreen::Loading) { currentDesc_.clear(); return; }
     if (screen_ == MenuScreen::None || selected_ >= int(items_.size())) { currentDesc_.clear(); return; }
     static const std::map<std::string, std::string> help = {
         {"solo", "Одиночная игра на тестовой карте — локальный сервер запускается автоматически."},
@@ -161,7 +162,7 @@ Menus::Hit Menus::hitTest(float mx, float my, float screenW, float screenH) cons
         for (int i = 0; i < 3; ++i) if (inside(tileRects_[i])) { h.index = i; h.tile = true; return h; }
         return h;
     }
-    if (screen_ == MenuScreen::None) return h;
+    if (screen_ == MenuScreen::None || screen_ == MenuScreen::Loading) return h;
     for (size_t i = 0; i < itemRects_.size() && i < items_.size(); ++i) {
         if (items_[i].divider) continue;
         if (inside(itemRects_[i])) { h.index = int(i); return h; }
@@ -194,7 +195,7 @@ void Menus::updateMouse(Input& input, Game& game, float W, float H) {
         refreshDescription();
         return;
     }
-    if (screen_ == MenuScreen::None) return;
+    if (screen_ == MenuScreen::None || screen_ == MenuScreen::Loading) return;
     Hit hit = hitTest(mx, my, W, H);
     if (hit.index >= 0 && hit.index < int(items_.size())) {
         if (!items_[hit.index].divider) selected_ = hit.index;
@@ -208,7 +209,7 @@ void Menus::updateMouse(Input& input, Game& game, float W, float H) {
 }
 
 void Menus::update(Input& input, Game& game) {
-    if (screen_ == MenuScreen::None) return;
+    if (screen_ == MenuScreen::None || screen_ == MenuScreen::Loading) return;
     float W = g_renderer ? float(g_renderer->width()) : (g_window ? float(g_window->width()) : 1280.0f);
     float H = g_renderer ? float(g_renderer->height()) : (g_window ? float(g_window->height()) : 720.0f);
     // Rebuild the item list first (the actions depend on game state), then the layout so the
@@ -220,9 +221,15 @@ void Menus::update(Input& input, Game& game) {
         int count = int(mapList_.size());
         for (int i = 0; i < std::min(count, 9); ++i) {
             if (input.pressed((Key)((int)Key::Num1 + i)) && i < count) {
-                game.startMap(mapList_[i]); debugOpen_ = false; return;
+                game.setReturnScreen(MenuScreen::Splash);
+                game.requestMap(mapList_[i], 0.6f);
+                debugOpen_ = false; return;
             }
         }
+        return;
+    }
+    if (screen_ == MenuScreen::Loading) {
+        // no interaction while the map loads
         return;
     }
     if (screen_ == MenuScreen::Splash) {
@@ -243,6 +250,7 @@ void Menus::update(Input& input, Game& game) {
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
     if (input.pressed(Key::Escape)) {
         if (screen_ == MenuScreen::Pause) { game.showMenu(MenuScreen::None); return; }
+        if (game.world().loaded()) { game.leaveToMenu(); return; }
         show(MenuScreen::Splash); return;
     }
     if (!items_.empty() && input.pressed(Key::Up)) {
@@ -264,9 +272,22 @@ void Menus::update(Input& input, Game& game) {
 
 void Menus::activate(const std::string& action, Game& game) {
     if (action == "solo" || action == "mp_start" || action == "campaign_start") {
-        game.startMap(mapList_.empty() ? "proving_ground" : mapList_[0]);
+        // Remember the mode menu this level was launched from: leaving the level returns here.
+        game.setReturnScreen(screen_);
+        game.requestMap(mapList_.empty() ? "proving_ground" : mapList_[0], 0.6f);
     } else if (action == "splash") {
-        show(MenuScreen::Splash);
+        // "В главное меню" from a mode submenu returns to THAT mode's menu if a level is
+        // still loaded behind it; from the pause menu it leaves the level completely
+        // (world unloaded, ambience stopped) and goes back to the mode it was started from.
+        if (screen_ == MenuScreen::Pause) {
+            game.leaveToMenu();
+        } else {
+            show(MenuScreen::Splash);
+        }
+    } else if (action == "back") {
+        show(screen_ == MenuScreen::Pause ? MenuScreen::Pause : MenuScreen::Splash);
+    } else if (action == "levels") {
+        debugOpen_ = true;
     } else if (action == "quit") {
         game.requestQuit();
     } else if (action == "settings") {
@@ -274,6 +295,36 @@ void Menus::activate(const std::string& action, Game& game) {
     } else if (action == "resume") {
         game.showMenu(MenuScreen::None);
     }
+}
+
+// Loading overlay: the live map view is behind; a black gradient covers the left half and
+// fades to transparent at mid-screen, with the map name above a progress bar on the left.
+void Menus::renderLoading(Renderer& r, Text& text, float now) {
+    (void)now;
+    float W = float(r.width()), H = float(r.height());
+    float s = H / 720.0f;
+    // Black at the left edge, feathering to fully transparent at mid-screen. Two smooth
+    // passes: a solid-to-soft ramp plus a short alpha ramp so the falloff is not linear.
+    r.drawGradientH2D(0, 0, W * 0.5f, H, Color(0.008f, 0.01f, 0.012f, 0.97f), Color(0.008f, 0.01f, 0.012f, 0.0f));
+    r.drawGradientH2D(0, 0, W * 0.28f, H, Color(0.008f, 0.01f, 0.012f, 0.55f), Color(0.008f, 0.01f, 0.012f, 0.0f));
+    // corner tag
+    text.draw(r, 28 * s, 24 * s, "ENCOMBAT", 24 * s, Color(0.93f, 0.95f, 0.95f, 0.92f));
+    text.draw(r, 30 * s, 58 * s, "TACTICAL OPERATIONS // 2082", 13 * s, Color(0.55f, 0.87f, 0.28f, 0.9f));
+    // map name above the bar
+    std::string nm = loadingMap_;
+    for (auto& ch : nm) if (ch == '_') ch = ' ';
+    for (auto& ch : nm) ch = (char)std::toupper((unsigned char)ch);
+    text.draw(r, 44 * s, H - 150 * s, nm, 30 * s, Color(0.93f, 0.95f, 0.95f, 1.0f));
+    text.draw(r, 46 * s, H - 112 * s, "ЗАГРУЗКА УРОВНЯ", 14 * s, Color(0.55f, 0.87f, 0.28f, 0.95f));
+    // progress bar
+    float bx = 46 * s, by = H - 88 * s, bw = W * 0.30f, bh = 6 * s;
+    r.drawRect2D(bx, by, bw, bh, Color(0.10f, 0.11f, 0.12f, 0.85f));
+    r.drawRectOutline2D(bx, by, bw, bh, Color(0.45f, 0.5f, 0.48f, 0.55f), 1 * s);
+    float p = loadingProgress_;
+    if (p > 0.0f) r.drawRect2D(bx, by, bw * p, bh, Color(0.55f, 0.87f, 0.28f, 0.95f));
+    r.drawRect2D(bx + bw * p - 1.0f * s, by - 4 * s, 2 * s, bh + 8 * s, Color(0.75f, 0.95f, 0.55f, 0.9f));
+    text.draw(r, bx, by + 14 * s, std::to_string(int(p * 100.0f + 0.5f)) + " %", 14 * s,
+              Color(0.70f, 0.74f, 0.74f, 0.92f));
 }
 
 void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {

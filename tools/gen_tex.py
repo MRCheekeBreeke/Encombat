@@ -1243,3 +1243,236 @@ def tex_fire_atlas(size=256, seed=202):
 
 def tex_dust_atlas(size=256, seed=606):
     return combine_atlas([tex_dust(seed + i * 29, 64) for i in range(4)], size)
+
+
+# ---------------------------------------------------------------- firearm / skin textures
+def _aniso_steel(img, base, seed=5, streak=0.22):
+    """Anisotropic brushed metal streaks along X (tileable)."""
+    w, h = img.w, img.h
+    for y in range(h):
+        row = 0.86 + 0.28 * pfbm(0.0, y / h, 48, seed, 2)
+        for x in range(w):
+            n = pfbm(x / w * 1.0, y / h * 8.0, 40, seed + 3, 3) - 0.5
+            k = row + n * streak
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(base[0] * k)))
+            img.px[i+1] = max(0, min(255, int(base[1] * k)))
+            img.px[i+2] = max(0, min(255, int(base[2] * k)))
+
+
+def tex_gun_steel(size=256):
+    """Parkerised / phosphate finish: fine grain with oil sheen and edge nicks."""
+    img = Img(size, size, (150, 152, 158, 255))
+    _aniso_steel(img, (150, 152, 158), seed=7, streak=0.16)
+    rn = random.Random(11)
+    for _ in range(48):                        # soft oil sheen, sparse
+        x = rn.randrange(size); y = rn.randrange(size)
+        rx = rn.randint(8, 26); ry = rn.randint(2, 5)
+        k = rn.uniform(0.93, 0.985)
+        for dy in range(-ry, ry + 1):
+            for dx in range(-rx, rx + 1):
+                if (dx / rx) ** 2 + (dy / ry) ** 2 <= 1.0:
+                    img.mul((x + dx) % size, (y + dy) % size, k)
+    for _ in range(70):                        # lighter scuffs
+        x = rn.randrange(size); y = rn.randrange(size)
+        ln = rn.randint(4, 18)
+        for i in range(ln):
+            img.blend((x + i) % size, y, 200, 204, 210, 0.35)
+    add_grain(img, 5, period=96, seed=13)
+    return img
+
+
+def tex_gun_blued(size=256):
+    """Blued steel: deep blue-black with a soft oxide sheen."""
+    img = Img(size, size, (74, 82, 104, 255))
+    _aniso_steel(img, (74, 82, 104), seed=17, streak=0.20)
+    rn = random.Random(23)
+    for _ in range(90):
+        x = rn.randrange(size); y = rn.randrange(size)
+        ln = rn.randint(5, 22)
+        for i in range(ln):
+            img.blend((x + i) % size, y, 120, 132, 168, 0.28)
+    add_grain(img, 4, period=80, seed=19)
+    return img
+
+
+def tex_gun_polymer(size=256):
+    """Moulded glass-filled nylon: fine pebble grain, low contrast."""
+    img = Img(size, size, (62, 64, 68, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            n = pfbm(x / w, y / h, 72, 29, 3) - 0.5
+            k = 0.92 + n * 0.34
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(62 * k)))
+            img.px[i+1] = max(0, min(255, int(64 * k)))
+            img.px[i+2] = max(0, min(255, int(68 * k)))
+    add_grain(img, 7, period=128, seed=31)
+    return img
+
+
+def tex_gun_polymer_tan(size=256):
+    img = tex_gun_polymer(size)
+    for i in range(0, size * size * 4, 4):
+        img.px[i] = min(255, int(img.px[i] * 2.35))
+        img.px[i+1] = min(255, int(img.px[i+1] * 1.95))
+        img.px[i+2] = min(255, int(img.px[i+2] * 1.35))
+    return img
+
+
+def tex_gun_wood(size=256):
+    """Walnut furniture: long grain lines with pores and a hand-rubbed sheen."""
+    img = Img(size, size, (128, 84, 48, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            # grain runs along X: noise stretched 10x in X, warped
+            warp = 0.06 * pfbm(x / w, y / h * 2.0, 6, 37, 2)
+            g = pfbm(x / w * 0.8, (y / h + warp) * 10.0, 26, 41, 3)
+            band = 0.5 + 0.5 * math.sin((y / h + warp) * math.tau * 9.0 + g * 5.0)
+            k = 0.72 + 0.34 * band + 0.20 * (g - 0.5)
+            r = 128 * k + band * 16
+            gg = 84 * k + band * 9
+            b = 48 * k + band * 5
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(r)))
+            img.px[i+1] = max(0, min(255, int(gg)))
+            img.px[i+2] = max(0, min(255, int(b)))
+    add_grain(img, 5, period=120, seed=43)
+    return img
+
+
+def tex_gun_camo(size=256):
+    """Multi-tonal tactical camo (sprayed blotches) for stock/accessory furniture."""
+    img = Img(size, size, (86, 94, 68, 255))
+    w, h = img.w, img.h
+    cols = [(86, 94, 68), (60, 66, 50), (112, 104, 78), (48, 52, 44)]
+    for y in range(h):
+        for x in range(w):
+            u = x / w; v = y / h
+            n = pfbm(u, v, 4, 53, 3)
+            n2 = pfbm(u, v, 11, 59, 2)
+            k = int((n * 0.75 + n2 * 0.25) * 4.0)
+            k = max(0, min(3, k))
+            c = cols[k]
+            shade = 0.86 + 0.28 * pfbm(u, v, 24, 61, 2)
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(c[0] * shade)))
+            img.px[i+1] = max(0, min(255, int(c[1] * shade)))
+            img.px[i+2] = max(0, min(255, int(c[2] * shade)))
+    add_grain(img, 4, period=140, seed=67)
+    return img
+
+
+def tex_skin(size=256):
+    """Hand skin for the view-model arms: warm tone, pores, hair follicles, light blotching.
+    Tan/olive mid-eastern complexion."""
+    img = Img(size, size, (176, 132, 98, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            u = x / w; v = y / h
+            # mottling: 3 octaves of red/green-ish splotches
+            n1 = pfbm(u, v, 5, 71, 3) - 0.5
+            n2 = pfbm(u, v, 28, 73, 2) - 0.5
+            blot = n1 * 0.16 + n2 * 0.10
+            # fine pore speckle
+            pore = (pfbm(u, v, 120, 79, 1) - 0.5) * 0.08
+            r = 176 * (1 + blot + pore)
+            g = 132 * (1 + blot * 0.9 + pore)
+            b = 98 * (1 + blot * 0.75 + pore)
+            # subtle warm/red flush in some patches
+            flush = max(0.0, pfbm(u, v, 3, 83, 2) - 0.60) * 0.55
+            r += 40 * flush
+            g -= 6 * flush
+            b -= 8 * flush
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(r)))
+            img.px[i+1] = max(0, min(255, int(g)))
+            img.px[i+2] = max(0, min(255, int(b)))
+    rn = random.Random(89)
+    for _ in range(240):                      # dark hair follicles
+        x = rn.randrange(w); y = rn.randrange(h)
+        img.blend(x, y, 92, 64, 44, 0.35)
+        if rn.random() < 0.4:
+            img.blend((x + 1) % w, y, 110, 80, 58, 0.22)
+    for _ in range(26):                       # faint veins / creases
+        x = rn.randrange(w); y = rn.randrange(h)
+        ang = rn.uniform(0, math.pi)
+        length = rn.randint(10, 42)
+        for i in range(length):
+            px = int(x + math.cos(ang + math.sin(i * 0.35) * 0.4) * i) % w
+            py = int(y + math.sin(ang) * i * 0.4) % h
+            img.blend(px, py, 150, 106, 84, 0.16)
+    add_grain(img, 3, period=180, seed=97)
+    return img
+
+
+def tex_glove_black(size=256):
+    """Black tactical glove leather: pebble grain, stitched seams."""
+    img = Img(size, size, (40, 41, 44, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            n = pfbm(x / w, y / h, 60, 101, 3) - 0.5
+            k = 0.86 + n * 0.4
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(40 * k)))
+            img.px[i+1] = max(0, min(255, int(41 * k)))
+            img.px[i+2] = max(0, min(255, int(44 * k)))
+    # stitching lines every 32 px
+    for y in range(16, h, 64):
+        for x in range(w):
+            if (x // 4) % 2 == 0:
+                img.blend(x, y % h, 86, 86, 90, 0.55)
+    add_grain(img, 6, period=140, seed=103)
+    return img
+
+
+def tex_uniform_urban(size=256):
+    """Urban camo fabric: grey/blue/slate blotches with a weave."""
+    img = Img(size, size, (92, 96, 106, 255))
+    w, h = img.w, img.h
+    cols = [(92, 96, 106), (58, 62, 72), (132, 134, 140), (42, 46, 56), (160, 160, 164)]
+    for y in range(h):
+        for x in range(w):
+            u = x / w; v = y / h
+            n = pfbm(u, v, 3, 107, 3) * 0.72 + pfbm(u, v, 9, 109, 2) * 0.28
+            k = max(0, min(len(cols) - 1, int(n * len(cols) * 1.05)))
+            c = cols[k]
+            weave = 0.90 + 0.20 * (0.5 + 0.5 * math.sin((x + y) * math.tau / 4.0))
+            shade = weave * (0.9 + 0.2 * pfbm(u, v, 30, 113, 2))
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(c[0] * shade)))
+            img.px[i+1] = max(0, min(255, int(c[1] * shade)))
+            img.px[i+2] = max(0, min(255, int(c[2] * shade)))
+    add_grain(img, 4, period=160, seed=127)
+    return img
+
+
+def tex_sweater_green(size=256):
+    """Olive drab knit wool: vertical ribbing + fibre fuzz."""
+    img = Img(size, size, (74, 96, 52, 255))
+    w, h = img.w, img.h
+    for y in range(h):
+        for x in range(w):
+            u = x / w; v = y / h
+            rib = 0.86 + 0.24 * (0.5 + 0.5 * math.sin(x / w * math.tau * 16.0))
+            fuzz = 0.86 + 0.30 * pfbm(u, v, 80, 131, 3)
+            k = rib * fuzz
+            r = 70 * k + 6 * fuzz
+            g = 94 * k
+            b = 50 * k
+            i = (y * w + x) * 4
+            img.px[i] = max(0, min(255, int(r)))
+            img.px[i+1] = max(0, min(255, int(g)))
+            img.px[i+2] = max(0, min(255, int(b)))
+    add_grain(img, 5, period=150, seed=137)
+    return img
+
+
+def tex_camo_sleeve(size=256):
+    """Urban camo sleeve (same palette as tex_uniform_urban, finer scale)."""
+    img = tex_uniform_urban(size)
+    return img

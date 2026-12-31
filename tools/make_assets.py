@@ -781,11 +781,16 @@ def sound_catalog_names():
     return sorted(_catalog().keys())
 
 # ------------------------------------------------------------------ .emd
-def make_emd(submeshes):
-    """submeshes: list of (verts, texName) where verts = [v0,v1,...], v=(p,n,uv,c)."""
+def make_emd(submeshes, rig=None):
+    """submeshes: list of (verts, texName) or (verts, texName, boneIdx) where
+    verts = [v0,v1,...], v=(p,n,uv,c), boneIdx = per-vertex bone index (or None).
+    `rig` (optional): dict(bones=[(name, parent, restPos, restRot)], anims=[dict(name, dur,
+    loop, tracks=[(bone, [(t, pos, rot), ...])])]) - written as the v2 "BONE"/"ANIM" blocks
+    read by src/core/model.cpp."""
     out = bytearray(b'ENCEMD1')
     out += struct.pack('<I', len(submeshes))
-    for verts, tex in submeshes:
+    for sm in submeshes:
+        verts, tex = sm[0], sm[1]
         texb = tex.encode()
         out += struct.pack('<III', len(verts), len(verts), len(texb))
         out += texb
@@ -793,6 +798,39 @@ def make_emd(submeshes):
             out += struct.pack('<11f', p[0],p[1],p[2], n[0],n[1],n[2], uv[0],uv[1], c[0],c[1],c[2])
         for i in range(len(verts)):
             out += struct.pack('<I', i)
+    if rig:
+        bones = rig.get('bones') or []
+        out += b'BONE' + struct.pack('<I', len(bones))
+        for name, parent, restp, restr in bones:
+            nb = name.encode()
+            out += struct.pack('<I', len(nb)) + nb
+            out += struct.pack('<i', parent)
+            out += struct.pack('<7f', restp[0], restp[1], restp[2],
+                               restr[0], restr[1], restr[2], restr[3])
+        # version-2 skinning block: every submesh carries a per-vertex uint16 bone index
+        # table (0 = unskinned / no skinning block present in the file).
+        if rig.get('skin'):
+            out += b'SKIN' + struct.pack('<I', len(submeshes))
+            for sm in submeshes:
+                verts = sm[0]
+                bi = sm[2] if len(sm) > 2 and sm[2] is not None else None
+                out += struct.pack('<I', len(verts))
+                for i in range(len(verts)):
+                    out += struct.pack('<H', bi[i] if bi is not None else 0)
+        anims = rig.get('anims') or []
+        out += b'ANIM' + struct.pack('<I', len(anims))
+        for an in anims:
+            nm = an['name'].encode()
+            out += struct.pack('<I', len(nm)) + nm
+            out += struct.pack('<f', float(an.get('dur', 0.0)))
+            out += struct.pack('<i', 1 if an.get('loop') else 0)
+            tracks = an.get('tracks') or []
+            out += struct.pack('<I', len(tracks))
+            for bone, keys in tracks:
+                out += struct.pack('<iI', int(bone), len(keys))
+                for t, pos, rot in keys:
+                    out += struct.pack('<8f', float(t), pos[0], pos[1], pos[2],
+                                       rot[0], rot[1], rot[2], rot[3])
     return bytes(out)
 
 def box_tris(center, size, color=(1,1,1), uvscale=1.0):

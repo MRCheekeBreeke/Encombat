@@ -210,11 +210,23 @@ void Game::onWindowResize(int w, int h) {
 bool Game::startMap(const std::string& name) {
     if (!world_.load(dataDir_, name)) {
         LOGE_C("world", "failed to load map: " + name);
+        // A map that cannot be read must not leave the game in a half-started state: drop
+        // whatever the previous level owned and sit in the mode menu.
+        endMapSession();
+        showMenu(returnScreen_);
         return false;
     }
+    beginPlay(name);
+    return true;
+}
+
+// Common tail of a level start: reset the player, kit, ambience and per-map subsystems.
+void Game::beginPlay(const std::string& name) {
     hasPlayed_ = true;
     inGame_ = true;
     paused_ = false;
+    loading_ = false;
+    loadProgress_ = 1.0f;
     menus_.show(MenuScreen::None);
     audio_.stopMusic();
     player_ = Player{};
@@ -260,7 +272,72 @@ bool Game::startMap(const std::string& name) {
     script_.callHook("on_map_load", {name});
     LOGI_C("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
            std::to_string(player_.pos.z));
-    return true;
+}
+
+// Tear down everything the active level owns so leaving it really unloads the map:
+// physics statics + dynamic bodies, ground weapons, grenades, particles, ballistics and the
+// gameplay sound bed.  Texture/model caches stay (they are data, not level state).
+void Game::endMapSession() {
+    if (g_physics) g_physics->clear();
+    groundWeapons_.clear();
+    grenades_.clear();
+    particles_.clear();
+    if (g_ballistics) g_ballistics->clear();
+    world_.unload();
+    ambTimer_ = 999.0f;
+    audio_.stopAll();            // ambience + every looping gameplay voice
+    inGame_ = false;
+    loading_ = false;
+    pendingMap_.clear();
+}
+
+// Leave a level for the menu it was started from: the world is unloaded (no map in memory,
+// no ambience bed, no gameplay voices) and the mode submenu's music comes back.
+void Game::leaveToMenu() {
+    std::string old = world_.currentMap();
+    bool wasInGame = inGame_;
+    endMapSession();
+    paused_ = false;
+    showMenu(returnScreen_);
+    if (wasInGame) LOGI_C("game", "left map '" + old + "' -> menu (world unloaded)");
+}
+
+// Start a map through the loading screen: the world is loaded immediately so the level
+// itself is what renders behind the overlay, then the screen is held for `seconds` while
+// the progress bar fills before play begins.
+void Game::requestMap(const std::string& name, float seconds) {
+    // Drop the previous level first (its statics and dynamic bodies would otherwise stay in
+    // the physics world under the new map).
+    endMapSession();
+    if (!world_.load(dataDir_, name)) {
+        LOGE_C("world", "failed to load map: " + name);
+        endMapSession();
+        showMenu(returnScreen_);
+        return;
+    }
+    pendingMap_ = name;
+    loading_ = true;
+    // The loading screen shows the map from its spawn point: park the camera there so the
+    // live render behind the overlay is a real view of the level about to start.
+    player_.pos = world_.spawnPos(0) - Vec3(0, 1.7f, 0);
+    player_.yaw = world_.spawnYaw(0);
+    player_.pitch = 0.0f;
+    player_.eyeBlend = player_.eyeHeight();
+    loadTotal_ = seconds > 0.001f ? seconds : 0.001f;
+    loadRemain_ = seconds;
+    loadProgress_ = 1.0f - clampf(loadRemain_ / loadTotal_, 0.0f, 1.0f);
+    menus_.showLoading(name);
+    menus_.setLoadingProgress(loadProgress_);
+    if (g_window) g_window->setMouseCaptured(false);
+    audio_.stopMusic();
+    if (seconds <= 0.001f) finishMapLoad();
+}
+
+void Game::finishMapLoad() {
+    std::string name = pendingMap_;
+    loading_ = false;
+    pendingMap_.clear();
+    beginPlay(name);
 }
 
 void Game::spawnGroundWeapons() {
@@ -383,12 +460,24 @@ void Game::giveWeaponDropping(const WeaponInstance& w, int slot) {
     }
 }
 
+bool Game::wasInGameQuiet() const { return inGame_ || world_.loaded(); }
+
 void Game::showMenu(MenuScreen s) {
     bool wasPaused = paused_;
     paused_ = (s == MenuScreen::Pause);
     if (s == MenuScreen::Pause) pauseShownAt_ = now_;
     if (s == MenuScreen::None) inGame_ = true;
     else if (s != MenuScreen::Pause) inGame_ = false;
+    // Remember which mode menu owns the current session so leaving a level returns there
+    // (SpecOps / Campaign / Multiplayer) rather than to the splash screen.
+    if (s == MenuScreen::SpecOps || s == MenuScreen::Campaign || s == MenuScreen::Multiplayer)
+        returnScreen_ = s;
+    // Any menu screen means the level is no longer being played: the gameplay ambience bed
+    // must stop with the game, otherwise it keeps humming under the menu.
+    if (s != MenuScreen::None && s != MenuScreen::Pause) {
+        ambTimer_ = 999.0f;
+        if (wasInGameQuiet()) audio_.stopAll();
+    }
     menus_.show(s);
     menus_.refresh(*this);
     if (g_window) g_window->setMouseCaptured(s == MenuScreen::None && inGame_);
@@ -527,6 +616,8 @@ void Game::updateGrenades(float dt) {
 }
 
 void Game::updateAmbience(float dt) {
+    // Menu screens have no ambience bed: only an active, running level owns the loop.
+    if (!inGame_ || !world_.loaded()) return;
     ambTimer_ -= dt;
     if (ambTimer_ <= 0.0f) {
         ambTimer_ = 999.0f;   // played once as a long loop; restarted when the map changes
@@ -631,6 +722,16 @@ void Game::tick(float dt) {
         server_.pump();
         return;
     }
+    // Loading screen: the level is already resident and renders behind the overlay; the
+    // progress bar fills with the remaining timer and play starts when it runs out.
+    if (loading_) {
+        now_ += dt;
+        loadRemain_ -= dt;
+        loadProgress_ = 1.0f - clampf(loadRemain_ / loadTotal_, 0.0f, 1.0f);
+        menus_.setLoadingProgress(loadProgress_);
+        if (loadRemain_ <= 0.0f) finishMapLoad();
+        return;
+    }
     // Pause: the world is frozen. Only the menu (and the console overlay) tick.
     if (paused_) {
         particles_.update(0.0f);
@@ -661,7 +762,7 @@ void Game::tick(float dt) {
     }
     updateAmbience(dt);
     audio_.update(dt);
-    if (g_ballistics) g_ballistics->update(dt);
+    if (g_ballistics && inGame_) g_ballistics->update(dt);
     // Flying rockets: a moving 3D emitter (rocket_loop) whose pitch shifts with the Doppler
     // effect as it closes on / recedes from the listener.
     if (g_ballistics) {
@@ -720,9 +821,9 @@ void Game::tick(float dt) {
             g_renderer->setNightVision(player_.nightVision);
             g_renderer->setDamageFlash(player_.damageFlash);
         }
-    } else {
-        audio_.update(dt);
     }
+    // Menus: nothing to advance (the audio bed keeps ticking above; music is handled by the
+    // audio engine itself), the menu input is serviced in handleInput().
 }
 
 void Game::render() {
@@ -730,7 +831,10 @@ void Game::render() {
     Renderer& r = *g_renderer;
     Text* txt = (Text*)g_gameText;
     Color sky = Color::hex(world_.level().skyHex);
-    bool showGame = inGame_ && world_.loaded();
+    // While a level is loading its world is already resident and is what renders behind the
+    // loading overlay (the map is the loading screen's background).
+    const bool loadingView = loading_ && world_.loaded();
+    bool showGame = (inGame_ && world_.loaded()) || loadingView;
     if (showGame) {
         Camera cam = player_.camera();
         r.setCamera(cam);
@@ -783,9 +887,15 @@ void Game::render() {
         // shared the depth buffer with the particles, so a muzzle flash quad in front of the
         // camera covered the gun and made it "disappear".
         r.beginPass(1);
-        player_.renderViewModel(r, *g_modelManager, *g_textureManager, weaponLib_, float(r.width()) / float(r.height()));
+        if (!loadingView)   // the loading screen shows the bare level, not the gun in hand
+            player_.renderViewModel(r, *g_modelManager, *g_textureManager, weaponLib_, float(r.width()) / float(r.height()));
         r.flushPass(1);
         r.endFrame();
+        if (loadingView) {
+            // Loading overlay: gradient + map name + progress bar over the live map view.
+            menus_.renderLoading(r, *txt, now_);
+            return;
+        }
         hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         particles_.render2D(r, *g_textureManager);
         if (showFps_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
