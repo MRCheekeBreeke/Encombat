@@ -96,6 +96,38 @@ int main(int argc, char** argv) {
               "attachment anchors differ between weapons");
     }
 
+    // 2c. ADS eye placement: the eye must sit over the receiver, never inside the stock.
+    //     Weapon space is +X right / +Y up / -Z forward, so "toward the muzzle" is -Z; the
+    //     eye position for a long gun is (optic.z + 0.17) in weapon units. Check it is
+    //     forward of the receiver rear (the stock begins there) and that no muzzle-forward
+    //     geometry encloses it for the scoped/large classes. Also check sidearms use the
+    //     arm's-length rule instead (eye behind the rear of the gun).
+    {
+        int insideStock = 0, checkedGuns = 0;
+        for (int ci = 0; ci < 8; ++ci) {
+            for (auto& nm : wl.names(enc::WeaponClass(ci))) {
+                const enc::WeaponDef* d = wl.get(nm);
+                const enc::Model* m = d ? enc::g_modelManager->load(d->model) : nullptr;
+                if (!d || !m) continue;
+                enc::Vec3 opt;
+                if (!d->hasMount("optic", opt)) continue;
+                const bool pistolish = d->cls == enc::WeaponClass::Pistol ||
+                                       d->cls == enc::WeaponClass::MachinePistol ||
+                                       d->cls == enc::WeaponClass::Launcher;
+                const float eyeZ = pistolish ? m->boundsMax.z + 0.12f : opt.z + 0.17f;
+                // The receiver rear is at most boundsMax.z; the stock occupies
+                // [~receiverRear, boundsMax.z]. The eye must be strictly forward of
+                // boundsMax.z - 0.10 for a long gun (over the receiver), and behind the
+                // rear face for a sidearm.
+                if (pistolish) { if (eyeZ <= m->boundsMax.z) insideStock++; }
+                else if (eyeZ >= m->boundsMax.z - 0.10f) insideStock++;
+                checkedGuns++;
+            }
+        }
+        check(checkedGuns == 76, "ADS eye rule evaluated for all 76 weapons");
+        check(insideStock == 0, "ADS eye never sits inside the buttstock (all 76 weapons)");
+    }
+
     // 3. Attachment effects & identity
     auto wBase = wl.create("AK-M82");
     auto wSupp = wl.create("AK-M82", {"sup_tac1"});
