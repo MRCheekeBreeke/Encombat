@@ -343,6 +343,7 @@ void Game::registerCommands() {
             for (int i = 0; i < n; ++i) {
                 RigidBody rb; rb.halfExtents = Vec3(0.3f); rb.pos = p + Vec3(i * 0.7f, i * 0.2f, 0); rb.setMass(8.0f);
                 rb.material = "tex/crate.etx"; rb.color = Color(0.6f,0.5f,0.35f).rgb();
+                rb.collidesStatics = true;
                 g_physics->addBody(rb);
             }
             return "spawned " + std::to_string(n) + " dynamic 6DOF crate(s)";
@@ -901,9 +902,21 @@ void Game::registerCommands() {
     // Physics
     CV("phys_gravity", "9.81", "гравитация мира (м/с²)", 0, 30, true);
     CV("phys_timescale", "1.0", "масштаб времени физики", 0.1f, 5, true);
-    CV("phys_friction", "0.8", "трение", 0, 2, true);
+    CV("phys_friction", "0.8", "трение (множитель)", 0, 2, true);
     CV("phys_airspeed", "30", "сопротивление воздуха", 0, 200, true);
-    CV("phys_substeps", "2", "подшаги физики", 1, 8, true);
+    CV("phys_substeps", "0", "подшаги физики (0 = авто по dt)", 0, 8, true);
+    CV("phys_playergravity", "15.0", "гравитация игрока (м/с²)", 0, 40, true);
+    CV("phys_jump", "5.4", "скорость прыжка (м/с)", 0, 12, true);
+    CV("phys_runspeed", "4.8", "скорость бега (м/с)", 0.5f, 20, true);
+    CV("phys_sprintspeed", "7.2", "скорость спринта (м/с)", 0.5f, 25, true);
+    CV("phys_crouchspeed", "3.0", "скорость на кортах (м/с)", 0.5f, 15, true);
+    CV("phys_pronespeed", "1.5", "скорость лёжа (м/с)", 0.2f, 10, true);
+    CV("phys_accel", "12", "ускорение на земле", 1, 60, true);
+    CV("phys_airaccel", "3", "ускорение в воздухе", 0, 30, true);
+    CV("phys_playerfriction", "1.0", "сцепление с землёй", 0.05f, 4, true);
+    CV("phys_aircontrol", "1.0", "управление в воздухе", 0, 3, true);
+    CV("phys_stepheight", "0.45", "высота шага на ступеньку (м)", 0, 1.2f, true);
+    CV("phys_slideslope", "1.0", "скольжение по крутым склонам", 0, 3, true);
     // Net
     CV("net_rate", "30", "частота обновления (Гц)", 5, 128, true);
     CV("net_maxpacket", "1400", "макс. размер пакета (байт)", 256, 65535, true);

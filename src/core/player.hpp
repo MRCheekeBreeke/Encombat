@@ -54,6 +54,18 @@ struct Player {
     float staminaDrain = 0.22f;     // units/s while sprinting (about 4.5 s of full sprint)
     float staminaRegen = 0.26f;     // units/s while not sprinting
     float exhaustRecover = 0.28f;   // fraction that must be regained before sprinting again
+    // --- movement / physics tuning (driven by phys_* cvars through Game::applyCvars)
+    float gravity = 15.0f;           // m/s^2 (was a hard-coded 15)
+    float jumpSpeed = 5.4f;          // m/s take-off speed (jump height = v^2 / 2g)
+    float runSpeed = 4.8f, sprintSpeed = 7.2f, crouchSpeed = 3.0f, proneSpeed = 1.5f;
+    float moveAccel = 12.0f, airAccel = 3.0f;
+    float friction = 1.0f;           // ground traction: how fast velocity aligns with the wish dir
+    float airControl = 1.0f;         // multiplier on air acceleration
+    float stepHeight = 0.45f;        // max ledge a walking player climbs (stairs, kerbs, crates)
+    float slideSlope = 1.0f;         // terrain slide strength on steep ground
+    float terminalVel = 55.0f;       // m/s fall speed cap
+    // Diagnostics: how far the capsule climbed a ledge this frame (for the step-smoothing dip)
+    float stepSmooth = 0.0f;
     float sprintFovBlend = 0.0f;    // smoothed sprint FOV kick (0..1)
     // --- aim down sights: optic zoom + scope overlay for long-range optics
     bool reloadStartSound = false, reloadEndSound = false, reloadBoltSound = false;

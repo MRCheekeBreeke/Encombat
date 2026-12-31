@@ -123,6 +123,20 @@ class PhysicsWorld {
 public:
     void setGravity(const Vec3& g) { gravity_ = g; }
     const Vec3& gravity() const { return gravity_; }
+    // Global solver knobs (cvars phys_*): friction scaling, aerodynamic drag scale, the
+    // fixed substep count (0 = automatic from dt) and a simulation timescale that scales the
+    // dt handed to step() without touching gameplay timers.
+    void setFrictionScale(float s) { frictionScale_ = std::max(0.0f, s); }
+    float frictionScale() const { return frictionScale_; }
+    void setAirScale(float s) { airScale_ = std::max(0.0f, s); }
+    float airScale() const { return airScale_; }
+    void setSubsteps(int n) { substeps_ = std::max(0, n); }
+    int substeps() const { return substeps_; }
+    void setTimeScale(float s) { timeScale_ = std::max(0.0f, s); }
+    float timeScale() const { return timeScale_; }
+    // Diagnostics: number of body/substep contact resolutions and pairs tested in the last step.
+    struct Stats { int substeps = 0, contacts = 0, pairTests = 0, awake = 0; };
+    Stats lastStats() const { return stats_; }
     void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "", int material = 0);
     RigidBody& addBody(const RigidBody& b);
     void removeBodyById(uint32_t ownerId, int ownerKind);
@@ -171,8 +185,18 @@ private:
     void applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint);
     void resolveStatic(RigidBody& b, const StaticBox& box);
     void resolveStaticBox(RigidBody& b, const AABB& box);
+    // Exact shape-vs-AABB contact: a sphere is tested against the box surface (closest point),
+    // a cylinder as a vertical axis segment with radius against the box, a box by the SAT
+    // fallback in resolveStaticBox. `n` points out of the box towards the body, `depth` is the
+    // penetration and `contact` the world-space contact point used for the impulse.
+    bool contactStatic(RigidBody& b, const AABB& box, Vec3& n, float& depth, Vec3& contact) const;
     void resolvePair(RigidBody& a, RigidBody& b);
     void clampToBounds(RigidBody& b);
+    float frictionScale_ = 1.0f;
+    float airScale_ = 1.0f;
+    int substeps_ = 0;
+    float timeScale_ = 1.0f;
+    Stats stats_;
 };
 
 } // namespace enc

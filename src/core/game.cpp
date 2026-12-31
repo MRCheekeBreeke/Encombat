@@ -131,7 +131,26 @@ void Game::applyCvars() {
         float g = -getF("phys_gravity", 9.81f);
         if (console_.hasCvar("sv_gravity")) g = -getF("sv_gravity", 800.0f) / 100.0f;
         g_physics->setGravity(Vec3(0, g, 0));
+        g_physics->setFrictionScale(getF("phys_friction", 0.8f));
+        g_physics->setAirScale(getF("phys_airspeed", 30.0f) / 30.0f);
+        g_physics->setSubsteps(getI("phys_substeps", 0));
+        g_physics->setTimeScale(getF("phys_timescale", 1.0f));
     }
+    // Player locomotion is tuned by the same physics cvar family: the world bodies use
+    // phys_gravity / sv_gravity, the player has its own weight (phys_playergravity) plus
+    // explicit speed / jump / traction knobs.
+    player_.gravity = getF("phys_playergravity", 15.0f);
+    player_.jumpSpeed = getF("phys_jump", 5.4f);
+    player_.runSpeed = getF("phys_runspeed", 4.8f);
+    player_.sprintSpeed = getF("phys_sprintspeed", 7.2f);
+    player_.crouchSpeed = getF("phys_crouchspeed", 3.0f);
+    player_.proneSpeed = getF("phys_pronespeed", 1.5f);
+    player_.moveAccel = getF("phys_accel", 12.0f);
+    player_.airAccel = getF("phys_airaccel", 3.0f);
+    player_.friction = getF("phys_playerfriction", 1.0f);
+    player_.airControl = getF("phys_aircontrol", 1.0f);
+    player_.stepHeight = getF("phys_stepheight", 0.45f);
+    player_.slideSlope = getF("phys_slideslope", 1.0f);
     if (g_ballistics) {
         // wind is a standalone command; keep whatever was set.
     }

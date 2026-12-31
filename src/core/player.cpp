@@ -527,8 +527,10 @@ void Player::update(float dt, float now, Input& input, World& world,
         return;
     }
 
-    // Movement
-    float speed = stance == Stance::Prone ? 1.5f : (stance == Stance::Crouch ? 3.0f : (sprinting ? 7.2f : 4.8f));
+    // Movement. Friction and acceleration are real knobs now (phys_friction / speed cvars):
+    // a grounded player with traction converges on the wish velocity in ~1/friction seconds;
+    // in the air the same happens much slower (air control), so a jump keeps its momentum.
+    float speed = stance == Stance::Prone ? proneSpeed : (stance == Stance::Crouch ? crouchSpeed : (sprinting ? sprintSpeed : runSpeed));
     if (ads) speed *= 0.6f;
     Vec3 fwd = Vec3(-std::sin(yaw), 0, -std::cos(yaw));
     Vec3 right = Vec3(std::cos(yaw), 0, -std::sin(yaw));
@@ -540,42 +542,85 @@ void Player::update(float dt, float now, Input& input, World& world,
         if (input.down(Key::A)) wish -= right;
     }
     if (glm::length(wish) > 0.001f) wish = glm::normalize(wish) * speed;
-    float accel = onGround ? 12.0f : 3.0f;
+    // Ground traction: a player standing still holds position (high friction bleeds any
+    // residual slide); in the air the horizontal speed is preserved (Quake-style air control).
+    float accel = onGround ? moveAccel * friction : airAccel * airControl;
     vel.x = lerpf(vel.x, wish.x, std::min(1.0f, dt * accel));
     vel.z = lerpf(vel.z, wish.z, std::min(1.0f, dt * accel));
+    // A slope steeper than the walk limit slides the player downhill even without input.
+    if (onGround && world.hasTerrain()) {
+        Vec3 gn = world.terrain().normalAt(pos.x, pos.z);
+        float steep = 1.0f - gn.y;                     // 0 flat .. 1 vertical
+        if (steep > 0.30f && slideSlope > 0.0f) {
+            Vec3 downhill = glm::normalize(Vec3(gn.x, 0.0f, gn.z) + Vec3(0.0f, 1e-4f, 0.0f));
+            float push = (steep - 0.30f) * 34.0f * slideSlope;
+            vel.x += downhill.x * push * dt;
+            vel.z += downhill.z * push * dt;
+            if (sprinting) sprinting = false;
+        }
+    }
 
     // Jump: one impulse per press, only from the ground (the old onGround test compared the
     // already-updated position with itself, so holding Space let the player keep jumping in
-    // mid-air and "fly").
+    // mid-air and "fly"). Take-off speed comes from the phys_jump cvar.
     jumpBuffer = std::max(0.0f, jumpBuffer - dt);
     if (allowInput && input.pressed(Key::Space)) jumpBuffer = 0.12f;      // small coyote/buffer window
     if (jumpBuffer > 0.0f && onGround && stance != Stance::Prone && vel.y <= 0.01f) {
-        vel.y = 5.4f;
+        vel.y = jumpSpeed;
         onGround = false;
         jumpBuffer = 0.0f;
         jumpCount++;
     }
-    vel.y -= 15.0f * dt;
-    if (vel.y < -55.0f) vel.y = -55.0f;   // terminal velocity
+    vel.y -= gravity * dt;
+    if (vel.y < -terminalVel) vel.y = -terminalVel;   // terminal velocity
 
     // Integrate with capsule collision. The capsule has the same radius in every stance.
+    // Step climbing: when the direct move is blocked by a low ledge (stairs, kerbs, crates up
+    // to stepHeight) the capsule is retried from stepHeight higher and then settles back down
+    // onto the ledge, instead of being stopped dead by a 20 cm kerb.
     const float capR = 0.34f;
     const float capH = stanceHeight();
     Vec3 feet = pos;
     Vec3 nextFeet = feet + vel * dt;
     Vec3 resolved;
     world.moveCapsule(feet, nextFeet, capR, capH, resolved);
+    stepSmooth = 0.0f;
+    if (onGround && stepHeight > 0.01f && glm::length(Vec2(resolved.x - nextFeet.x, resolved.z - nextFeet.z)) > 0.02f) {
+        Vec3 upFeet = feet + Vec3(0.0f, stepHeight, 0.0f);
+        if (!world.overlapsSolid(upFeet, capR, capH)) {
+            Vec3 upNext = upFeet + vel * dt;
+            Vec3 upRes;
+            world.moveCapsule(upFeet, upNext, capR, capH, upRes);
+            // Probe the floor under the raised position, then drop onto it.
+            float fy = 0.0f;
+            if (world.floorBelow(Vec3(upRes.x, upRes.y + 0.05f, upRes.z), capR, stepHeight + 0.05f, fy) &&
+                fy > nextFeet.y + 0.02f && fy <= nextFeet.y + stepHeight + 0.02f) {
+                float gain = fy - resolved.y;
+                if (gain > 0.02f) {
+                    resolved = Vec3(upRes.x, fy, upRes.z);
+                    stepSmooth = gain;
+                    onGround = true;
+                }
+            }
+        }
+    }
 
     // Ground detection: a floor exists directly under the capsule and we are not moving up.
     // resolved >= nextFeet.y means the capsule was pushed up out of a floor: that IS the
     // ground contact, which is how the ceiling/floor push-out is interpreted.
+    // Step-up already found a floor for this frame: the capsule is standing on the ledge.
+    bool steppedUp = stepSmooth > 0.0f;
     bool pushedUp = (nextFeet.y <= feet.y + 1e-5f) && (resolved.y > nextFeet.y + 1e-5f);
-    float floorProbe = resolved.y - (pushedUp ? 0.0f : 0.12f);
+    float floorProbe = resolved.y - ((pushedUp || steppedUp) ? 0.0f : 0.12f);
     bool floorExists = world.floorBelow(Vec3(resolved.x, floorProbe, resolved.z), capR, 0.25f, lastFloorY);
     bool wasOnGround = onGround;
-    onGround = floorExists && vel.y <= 0.01f && (resolved.y - lastFloorY) < 0.06f;
-    if (floorExists && vel.y <= 0.0f && resolved.y < lastFloorY) {
-        resolved.y = lastFloorY;                    // snap onto the floor, no sinking
+    if (steppedUp) {
+        onGround = true;
+    } else {
+        onGround = floorExists && vel.y <= 0.01f && (resolved.y - lastFloorY) < 0.06f;
+        if (floorExists && vel.y <= 0.0f && resolved.y < lastFloorY) {
+            resolved.y = lastFloorY;                // snap onto the floor, no sinking
+        }
     }
     if (floorExists && onGround) {
         if (!wasOnGround && vel.y < -3.0f) landDip = std::min(0.10f, -vel.y * 0.006f);
@@ -585,7 +630,6 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (vel.y > 0.0f && nextFeet.y > feet.y + 1e-4f && resolved.y < nextFeet.y - 1e-4f) {
         vel.y = 0.0f;
     }
-    if (onGround && glm::length(vel) > 0.01f) { /* sliding is fine */ }
     pos = resolved;
     if (pos.y < -30) { pos = world.spawnPos(id) - Vec3(0, 0, 0); vel = Vec3(0); onGround = false; }
 
