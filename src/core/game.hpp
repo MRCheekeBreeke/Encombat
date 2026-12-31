@@ -58,7 +58,10 @@ public:
     // Gives `w` to the player and makes sure whatever it displaces ends up on the ground
     // instead of vanishing.
     void giveWeaponDropping(const WeaponInstance& w, int slot = -1);
-    void spawnGroundWeaponBody(GroundWeapon& gw);
+    // dynamic=true for weapons dropped in play (they fall and tumble); false for weapons the
+    // map placed on stands — those are STATIC bodies (the two-type rule: physical/static),
+    // so they stay displayed where authored.
+    void spawnGroundWeaponBody(GroundWeapon& gw, bool dynamic = true);
     // Key 1/2: put the gun in hand on the floor (as a physics body), then swap to the other
     // slot — or pick up the other slot fresh. One gun in hand at a time: swapping leaves
     // the previous one lying where it fell instead of it vanishing into a second slot.

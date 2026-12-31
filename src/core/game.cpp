@@ -280,7 +280,7 @@ void Game::spawnGroundWeapons() {
         // Map-placed weapons are physical bodies too: they rest on whatever is underneath.
         gw.weapon.vel = Vec3(0);
         groundWeapons_.push_back(gw);
-        spawnGroundWeaponBody(groundWeapons_.back());
+        spawnGroundWeaponBody(groundWeapons_.back(), false);   // map-placed: static body
     }
 }
 
@@ -305,7 +305,7 @@ static void weaponBodySize(const WeaponDef* d, Vec3& halfExtents, float& mass) {
     }
 }
 
-void Game::spawnGroundWeaponBody(GroundWeapon& gw) {
+void Game::spawnGroundWeaponBody(GroundWeapon& gw, bool dynamic) {
     if (!g_physics) return;
     const WeaponDef* d = weaponLib_.get(gw.weapon.defName);
     Vec3 he; float mass = 3.0f;
@@ -314,6 +314,7 @@ void Game::spawnGroundWeaponBody(GroundWeapon& gw) {
     rb.shape = BodyShape::Box;
     rb.halfExtents = he;
     rb.setMass(mass);
+    if (!dynamic) { rb.kind = BodyKind::Static; rb.dynamic = false; }
     rb.pos = gw.weapon.pos;
     rb.orient = gw.weapon.orient;
     rb.linVel = gw.weapon.vel;
