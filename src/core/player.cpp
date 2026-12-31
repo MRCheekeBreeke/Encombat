@@ -755,11 +755,23 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     const float bobV = std::cos(bobPhase * 2.0f) * bobAmp * 0.6f;
     // Hip position: gun held low and to the right. ADS: bore/sight line on the eye line.
     Vec3 hip(0.20f, -0.21f, 0.58f);
-    // ADS puts the sight line on the eye line; the gun sits a little further forward so the
-    // rear of the stock drops out of the centre of the screen instead of forming a black wall.
-    // Keep the rear of the weapon a constant distance from the eye instead of the origin:
-    // longer stocks would otherwise sit right on the lens and fill the lower screen.
-    Vec3 adsPos(0.0f, -sightLocalY, glm::clamp(zRear * scale - 0.02f, 0.16f, 0.62f));
+    // ADS puts the sight line on the eye line. The eye sits `adsEyeRelief` behind the optic's
+    // own origin along the weapon axis, i.e. over the receiver: at that point the eye looks
+    // straight through the optic with the receiver receding below it, and the buttstock
+    // (z > receiver rear) falls behind the camera and is clipped by the near plane. Putting
+    // the eye at the butt plate instead parks the camera *inside* the stock, whose inner
+    // walls filled the lower half of the screen as a brown box.
+    // Long guns: eye on the receiver, `adsEyeRelief` behind the sight, so the stock falls
+    // behind the camera and is near-clipped. Sidearms/launchers are held at arm's length with
+    // the eye clear of the rear of the gun (the cheek-weld rule would press the eye against
+    // the slide and the gun would vanish behind the near plane).
+    float adsZ;
+    if (pistol || d->cls == WeaponClass::Launcher) {
+        adsZ = zRear * scale + 0.12f;
+    } else {
+        adsZ = (optAnchor.z + 0.17f) * scale;
+    }
+    Vec3 adsPos(0.0f, -sightLocalY, glm::clamp(adsZ, 0.06f, 0.62f));
     Vec3 rel = glm::mix(hip, adsPos, adsBlend);
     Vec3 base = c.pos + fwd * rel.z + right * (rel.x + bob)
               + up * (rel.y + bobV + (reloading ? 0.15f : 0.0f));
