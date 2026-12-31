@@ -41,6 +41,11 @@ public:
     float mouseDX() { float v = mouseDX_; mouseDX_ = 0; return v; }
     float mouseDY() { float v = mouseDY_; mouseDY_ = 0; return v; }
 
+    // Mouse wheel: accumulated notches (positive = wheel up / scrollback).
+    void addWheel(float delta) { wheel_ += delta; }
+    float wheel() const { return wheel_; }
+    float takeWheel() { float v = wheel_; wheel_ = 0; return v; }
+
     void pushText(const std::string& s) { text_ += s; }
     std::string takeText() { std::string s = text_; text_.clear(); return s; }
 
@@ -61,19 +66,20 @@ public:
         for (auto& p : pressed_) p = false;
         for (auto& p : mousePressed_) p = false;
         mouseDX_ = 0; mouseDY_ = 0;   // never carry stale look deltas into the next frame
+        wheel_ = 0;
         text_.clear();
         wantPaste_ = false;
         wantCopy_ = false;
         copyBuf_.clear();
     }
-    void clear() { keys_.fill(false); mouse_.fill(false); text_.clear(); }
+    void clear() { keys_.fill(false); mouse_.fill(false); text_.clear(); wheel_ = 0; }
 
 private:
     std::array<bool, 512> keys_{};
     std::array<bool, 512> pressed_{};
     std::array<bool, 3> mouse_{};
     std::array<bool, 3> mousePressed_{};
-    float mouseX_ = 0, mouseY_ = 0, mouseDX_ = 0, mouseDY_ = 0;
+    float mouseX_ = 0, mouseY_ = 0, mouseDX_ = 0, mouseDY_ = 0, wheel_ = 0;
     std::string text_;
     bool wantPaste_ = false, wantCopy_ = false;
     std::string copyBuf_;

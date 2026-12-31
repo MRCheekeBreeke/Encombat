@@ -30,7 +30,7 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
         if (f) raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
     if (raw.size() < 11 || std::memcmp(raw.data(), "ENCEMD1", 7) != 0) {
-        LOGW("bad .emd: " + name);
+        LOGC_W("render", "bad .emd: " + name);
         return false;
     }
     size_t p = 7;

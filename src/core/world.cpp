@@ -92,7 +92,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     Archive* ar = g_textureManager ? &g_textureManager->archive() : nullptr;
     std::vector<uint8_t> raw = readLevelFile(dataDir, mapName, ar);
     if (raw.size() < 32 || std::memcmp(raw.data(), "ENCELVL1", 8) != 0) {
-        LOGE("level not found or bad magic: " + mapName);
+        LOGE_C("world", "level not found or bad magic: " + mapName);
         return false;
     }
     size_t p = 8;
@@ -103,7 +103,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version < 1 || version > 4) { LOGE("unsupported level version " + std::to_string(version)); return false; }
+    if (version < 1 || version > 4) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -146,12 +146,12 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
             t.texture2 = str();
             t.tile = f32();
             if (t.nx < 2 || t.nz < 2 || t.nx > 512 || t.nz > 512 || t.cell <= 0.05f) {
-                LOGE("bad terrain header in level " + mapName);
+                LOGE_C("world", "bad terrain header in level " + mapName);
                 t.present = false;
                 return false;
             }
             size_t n = size_t(t.nx) * t.nz;
-            if (p + n * 4 > raw.size()) { LOGE("truncated terrain heights"); return false; }
+            if (p + n * 4 > raw.size()) { LOGE_C("world", "truncated terrain heights"); return false; }
             t.heights.resize(n);
             std::memcpy(t.heights.data(), raw.data() + p, n * 4);
             p += n * 4;
@@ -258,7 +258,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
         else g_physics->clearBounds();
     }
-    LOGI("loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
+    LOGC_I("world", "loaded map '" + level_.name + "' terrain=" + (level_.terrain.present ?
          (std::to_string(level_.terrain.nx) + "x" + std::to_string(level_.terrain.nz)) : std::string("no")) +
          " boxes=" + std::to_string(level_.boxes.size()) +
          " props=" + std::to_string(level_.props.size()) +
@@ -266,8 +266,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
          " spawns=" + std::to_string(level_.spawns.size()) +
          " targets=" + std::to_string(level_.targets.size()) +
          (level_.hasBounds ? (" bounds=" + std::to_string(level_.boundsMin.x) + ".." + std::to_string(level_.boundsMax.x) +
-                              " x " + std::to_string(level_.boundsMin.z) + ".." + std::to_string(level_.boundsMax.z)) : std::string()),
-         "world");
+                              " x " + std::to_string(level_.boundsMin.z) + ".." + std::to_string(level_.boundsMax.z)) : std::string()));
     return true;
 }
 

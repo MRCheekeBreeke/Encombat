@@ -173,6 +173,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;   // we redraw the whole client area with GDI in software mode
+        case WM_MOUSEWHEEL: {
+            // Wheel notches for the console scrollback (one notch = WHEEL_DELTA = 120).
+            float notches = float(GET_WHEEL_DELTA_WPARAM(wp)) / float(WHEEL_DELTA);
+            w->input().addWheel(notches);
+            return 0;
+        }
         case WM_LBUTTONDOWN: w->input().pressMouse(MouseBtn::Left); return 0;
         case WM_LBUTTONUP: w->input().releaseMouse(MouseBtn::Left); return 0;
         case WM_RBUTTONDOWN: w->input().pressMouse(MouseBtn::Right); return 0;
@@ -210,7 +216,7 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     w_ = width; h_ = height; mode_ = mode; software_ = software;
     winW_ = width; winH_ = height;
 #if !defined(_WIN32) && !defined(ENCOMBAT_X11)
-    LOGI("headless window backend (no display server)");
+    LOGC_I("video", "headless window backend (no display server)");
     return true;
 #elif defined(_WIN32)
     // High-DPI aware so the client area is really 1280x720 and cursor/framebuffer agree.
@@ -234,7 +240,7 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     AdjustWindowRect(&rc, style, FALSE);
     HWND h = CreateWindowExA(0, cls, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
-    if (!h) { LOGE("CreateWindow failed"); return false; }
+    if (!h) { LOGC_E("video", "CreateWindow failed"); return false; }
     SetWindowLongPtr(h, GWLP_USERDATA, (LONG_PTR)this);
     handle_ = h;
     applyIcon();
@@ -252,7 +258,7 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
         applyDisplayModeWin32(mode);
-        LOGI("Window created (software presentation via GDI) " + std::to_string(width) + "x" + std::to_string(height) +
+        LOGC_I("video", "window created (software presentation via GDI) " + std::to_string(width) + "x" + std::to_string(height) +
              (mode == DisplayMode::Windowed ? " windowed" : (mode == DisplayMode::Borderless ? " borderless" : " fullscreen")));
         return true;
     }
@@ -262,11 +268,11 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     pfd.iPixelType = PFD_TYPE_RGBA;
     pfd.cColorBits = 32; pfd.cDepthBits = 24; pfd.cStencilBits = 8;
     int fmt = ChoosePixelFormat(dc, &pfd);
-    if (!fmt) { LOGE("ChoosePixelFormat failed"); ReleaseDC(h, dc); return false; }
-    if (!SetPixelFormat(dc, fmt, &pfd)) { LOGE("SetPixelFormat failed"); ReleaseDC(h, dc); return false; }
+    if (!fmt) { LOGC_E("video", "ChoosePixelFormat failed"); ReleaseDC(h, dc); return false; }
+    if (!SetPixelFormat(dc, fmt, &pfd)) { LOGC_E("video", "SetPixelFormat failed"); ReleaseDC(h, dc); return false; }
     HGLRC rc2 = wglCreateContext(dc);
-    if (!rc2) { LOGE("wglCreateContext failed"); ReleaseDC(h, dc); return false; }
-    if (!wglMakeCurrent(dc, rc2)) { LOGE("wglMakeCurrent failed"); wglDeleteContext(rc2); ReleaseDC(h, dc); return false; }
+    if (!rc2) { LOGC_E("video", "wglCreateContext failed"); ReleaseDC(h, dc); return false; }
+    if (!wglMakeCurrent(dc, rc2)) { LOGC_E("video", "wglMakeCurrent failed"); wglDeleteContext(rc2); ReleaseDC(h, dc); return false; }
     ctx_ = rc2;
     ReleaseDC(h, dc);
     // opengl32.dll only exports GL 1.1; shaders/VBOs/VAOs live in the driver and have to be
@@ -276,7 +282,7 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     const char* ver = (const char*)glGetString(GL_VERSION);
     const char* rend = (const char*)glGetString(GL_RENDERER);
     std::string v = ver ? ver : "unknown";
-    LOGI("OpenGL context: " + v + (rend ? (" / " + std::string(rend)) : std::string()));
+    LOGC_I("video", "OpenGL context: " + v + (rend ? (" / " + std::string(rend)) : std::string()));
     // Hard requirements: the shader pipeline. Everything else is optional.
     static const char* required[] = {
         "glCreateShader", "glShaderSource", "glCompileShader", "glGetShaderiv", "glGetShaderInfoLog",
@@ -285,17 +291,17 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
         "glUniform1i", "glUniform1f", "glUniform2f", "glUniform3f", "glUniform4f",
     };
     if (!glApiReady(required, int(sizeof(required) / sizeof(required[0])))) {
-        LOGE("OpenGL entry points unavailable (driver older than OpenGL 2.0 or GDI Generic fallback)");
+        LOGC_E("video", "OpenGL entry points unavailable (driver older than OpenGL 2.0 or GDI Generic fallback)");
         return false;
     }
     if (!allLoaded) {
-        LOGW("some optional OpenGL entry points are missing; the hardware path will stay disabled");
+        LOGC_W("video", "some optional OpenGL entry points are missing; the hardware path will stay disabled");
         return false;
     }
     int major = 0, minor = 0;
     if (ver) std::sscanf(ver, "%d.%d", &major, &minor);
     if (major < 3 || (major == 3 && minor < 3)) {
-        LOGE("OpenGL 3.3 required for --gl, driver reports " + v);
+        LOGC_E("video", "OpenGL 3.3 required for --gl, driver reports " + v);
         return false;
     }
     ShowWindow(h, SW_SHOW);
@@ -304,7 +310,7 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     return true;
 #else
     Display* dpy = XOpenDisplay(nullptr);
-    if (!dpy) { LOGE("XOpenDisplay failed (no X server)"); return false; }
+    if (!dpy) { LOGC_E("video", "XOpenDisplay failed (no X server)"); return false; }
     int screen = DefaultScreen(dpy);
     XWindow root = RootWindow(dpy, screen);
     XSetWindowAttributes attrs = {};
@@ -316,9 +322,9 @@ bool Window::create(int width, int height, const std::string& title, DisplayMode
     ctx_ = dpy;
     static int visualAttribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
     XVisualInfo* vi = glXChooseVisual(dpy, screen, visualAttribs);
-    if (!vi) { LOGE("glXChooseVisual failed"); return false; }
+    if (!vi) { LOGC_E("video", "glXChooseVisual failed"); return false; }
     GLXContext glctx = glXCreateContext(dpy, vi, nullptr, GL_TRUE);
-    if (!glctx) { LOGE("glXCreateContext failed"); return false; }
+    if (!glctx) { LOGC_E("video", "glXCreateContext failed"); return false; }
     glXMakeCurrent(dpy, win, glctx);
     XStoreName(dpy, win, title.c_str());
     applyDisplayModeX11(mode);
@@ -355,14 +361,14 @@ void Window::applyDisplayModeWin32(DisplayMode m) {
             if (dm.dmPelsWidth != (DWORD)sw || dm.dmPelsHeight != (DWORD)sh) {
                 dm.dmPelsWidth = sw; dm.dmPelsHeight = sh; dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
                 if (ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL)
-                    LOGW("exclusive fullscreen mode switch was refused, using the desktop mode");
+                    LOGC_W("video", "exclusive fullscreen mode switch was refused, using the desktop mode");
             }
         }
     }
     SetWindowLongPtr(h, GWL_STYLE, WS_POPUP | WS_VISIBLE);
     SetWindowPos(h, HWND_TOP, 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     mode_ = m;
-    LOGI(std::string("Display mode -> ") + (m == DisplayMode::Fullscreen ? "fullscreen" : "borderless") +
+    LOGC_I("video", std::string("display mode -> ") + (m == DisplayMode::Fullscreen ? "fullscreen" : "borderless") +
          " " + std::to_string(sw) + "x" + std::to_string(sh));
 #endif
 }
@@ -470,6 +476,14 @@ bool Window::pollEvents() {
             else if (ks == XK_Control_L || ks == XK_Control_R) k = Key::Ctrl;
             else if (ks == XK_Alt_L || ks == XK_Alt_R) k = Key::Alt;
             else if (ks == XK_grave) k = Key::Grave;
+            else if (ks == XK_Delete) k = Key::Delete;
+            else if (ks == XK_Home) k = Key::Home;
+            else if (ks == XK_End) k = Key::End;
+            else if (ks == XK_Insert) k = Key::Insert;
+            else if (ks == XK_Page_Up) k = Key::PageUp;
+            else if (ks == XK_Page_Down) k = Key::PageDown;
+            else if (ks == XK_Left) k = Key::Left;
+            else if (ks == XK_Right) k = Key::Right;
             else if (ks >= XK_0 && ks <= XK_9) k = (Key)((int)Key::Num0 + (ks - XK_0));
             else if (ks >= XK_a && ks <= XK_z) k = (Key)((int)Key::A + (ks - XK_a));
             else if (ks >= XK_A && ks <= XK_Z) k = (Key)((int)Key::A + (ks - XK_A));
@@ -486,6 +500,8 @@ bool Window::pollEvents() {
             if (ev.xbutton.button == 1) input_.pressMouse(MouseBtn::Left);
             else if (ev.xbutton.button == 3) input_.pressMouse(MouseBtn::Right);
             else if (ev.xbutton.button == 2) input_.pressMouse(MouseBtn::Middle);
+            else if (ev.xbutton.button == 4) input_.addWheel(1.0f);    // wheel up
+            else if (ev.xbutton.button == 5) input_.addWheel(-1.0f);   // wheel down
         } else if (ev.type == ButtonRelease) {
             if (ev.xbutton.button == 1) input_.releaseMouse(MouseBtn::Left);
             else if (ev.xbutton.button == 3) input_.releaseMouse(MouseBtn::Right);
@@ -761,7 +777,7 @@ void Window::applyIcon() {
 
 void Window::setIcon(const std::string& pngPath) {
     std::vector<uint8_t> rgba; int iw = 0, ih = 0;
-    if (!decodePngIcon(pngPath, rgba, iw, ih)) { LOGW_C("window", "icon not loaded: " + pngPath); return; }
+    if (!decodePngIcon(pngPath, rgba, iw, ih)) { LOGC_W("video", "icon not loaded: " + pngPath); return; }
     setIconFromRGBA(rgba.data(), iw, ih);
 }
 

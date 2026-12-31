@@ -27,6 +27,8 @@ public:
     bool load(const std::string& name);   // "snd/gunshot.ews"
     void play(const std::string& name, float gain = 1.0f, float pitch = 1.0f, bool loop = false);
     void stopAll();
+    void setMasterGain(float g) { masterGain_ = g; }
+    float masterGain() const { return masterGain_; }
     void update(float dt);
     size_t voiceCount() const { return voices_.size(); }
     size_t soundCount() const { return sounds_.size(); }
@@ -39,6 +41,7 @@ private:
     std::map<std::string, Sound> sounds_;
     std::vector<ActiveVoice> voices_;
     Archive* archive_ = nullptr;
+    float masterGain_ = 1.0f;
 };
 
 } // namespace enc

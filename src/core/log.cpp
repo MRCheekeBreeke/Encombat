@@ -24,6 +24,7 @@ bool Log::fileEnabled_ = true;
 Log::SinkFn Log::sink_;
 int Log::sessionErrors_ = 0;
 int Log::sessionWarnings_ = 0;
+std::string Log::source_ = "client";
 
 namespace {
 std::mutex g_logMutex;
@@ -226,9 +227,11 @@ static std::string nowStamp() {
     return buf;
 }
 
-void Log::write(Level lvl, const std::string& category, const std::string& msg) {
+void Log::write(Level lvl, const std::string& category, const std::string& msg,
+                const char* source, bool toSink) {
     if (int(lvl) < int(level_)) return;
-    std::string line = nowStamp() + " [" + levelName(lvl) + "] [" + category + "] " + msg;
+    std::string src = (source && *source) ? std::string(source) : source_;
+    std::string line = nowStamp() + " [" + levelName(lvl) + "] [" + src + "] [" + category + "] " + msg;
     {
         std::lock_guard<std::mutex> lock(g_logMutex);
         if (lvl == Level::Error) sessionErrors_++;
@@ -244,7 +247,14 @@ void Log::write(Level lvl, const std::string& category, const std::string& msg) 
             std::fflush(g_logFile);
         }
     }
-    if (sink_) sink_(lvl, line);
+    if (toSink && sink_) sink_(lvl, line);
+}
+
+int Log::countLevel(Level l) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    int n = 0;
+    for (const auto& s : lines_) if (s.find(std::string("[") + levelName(l) + "]") != std::string::npos) ++n;
+    return n;
 }
 
 void Log::infof(const std::string& cat, const char* fmt, ...) {

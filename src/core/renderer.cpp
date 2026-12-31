@@ -171,7 +171,7 @@ unsigned Renderer::makeProgram(const char* vs, const char* fs, bool& linked) {
     if (!v || !f) {
         if (v) glDeleteShader(v);
         if (f) glDeleteShader(f);
-        LOGW("shader compile failed, retrying as GLSL ES 3.00: " + (logV.empty() ? logF : logV));
+        LOGC_W("render", "shader compile failed, retrying as GLSL ES 3.00: " + (logV.empty() ? logF : logV));
         std::string esV = glslToES(vs), esF = glslToES(fs);
         logV.clear(); logF.clear();
         v = compileShader(GL_VERTEX_SHADER, esV.c_str(), logV);
@@ -179,7 +179,7 @@ unsigned Renderer::makeProgram(const char* vs, const char* fs, bool& linked) {
         if (!v || !f) {
             if (v) glDeleteShader(v);
             if (f) glDeleteShader(f);
-            LOGE("shader compile: " + (logV.empty() ? logF : logV));
+            LOGC_E("render", "shader compile: " + (logV.empty() ? logF : logV));
             linked = false;
             return 0;
         }
@@ -192,7 +192,7 @@ unsigned Renderer::makeProgram(const char* vs, const char* fs, bool& linked) {
     if (!ok) {
         char buf[2048]; buf[0] = 0;
         glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
-        LOGE(std::string("program link: ") + buf);
+        LOGC_E("render", std::string("program link: ") + buf);
         linked = false;
         glDeleteProgram(p);
         p = 0;
@@ -206,7 +206,7 @@ bool Renderer::init(bool software) {
     if (software) {
         fb_.resize(size_t(w_) * h_ * 4, 255);
         zbuf_.assign(size_t(w_) * h_, 1.0f);
-        LOGI("Renderer initialised (software framebuffer " + std::to_string(w_) + "x" + std::to_string(h_) + ")");
+        LOGC_I("render", "renderer initialised (software framebuffer " + std::to_string(w_) + "x" + std::to_string(h_) + ")");
         return true;
     }
     glEnable(GL_DEPTH_TEST);
@@ -216,7 +216,7 @@ bool Renderer::init(bool software) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClearColor(0.05f, 0.05f, 0.06f, 1.0f);
-    if (!setupShaders()) { LOGE("shader setup failed - OpenGL path unusable"); return false; }
+    if (!setupShaders()) { LOGC_E("render", "shader setup failed - OpenGL path unusable"); return false; }
     // Non-zero default fog for the GL path: uninitialised uFogRange (0,0) makes the shader
     // treat every fragment as fully fogged with uFogColor = black.
     glUseProgram(prog3D_);
@@ -230,7 +230,7 @@ bool Renderer::init(bool software) {
     glGenBuffers(1, &uvbuf_);
     glGenBuffers(1, &nbuf_);
     const char* ver = (const char*)glGetString(GL_VERSION);
-    LOGI("Renderer initialised (OpenGL " + std::string(ver ? ver : "unknown") + ")");
+    LOGC_I("render", "renderer initialised (OpenGL " + std::string(ver ? ver : "unknown") + ")");
     return true;
 }
 
@@ -242,7 +242,7 @@ bool Renderer::setupShaders() {
     if (!ok || !ok2 || prog3D_ == 0 || prog2D_ == 0) return false;
     bool ok3 = true;
     progSky_ = makeProgram(VS_SKY, FS_SKY, ok3);
-    if (!ok3 || progSky_ == 0) LOGW("sky panorama shader failed; falling back to the sky colour");
+    if (!ok3 || progSky_ == 0) LOGC_W("render", "sky panorama shader failed; falling back to the sky colour");
     return true;
 }
 

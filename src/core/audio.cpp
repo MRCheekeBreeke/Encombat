@@ -25,7 +25,7 @@ bool AudioEngine::load(const std::string& name) {
         if (f) raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
     if (raw.size() < 17 || std::memcmp(raw.data(), "ENCEWS1", 7) != 0) {
-        LOGW("bad .ews: " + name); return false;
+        LOGC_W("audio", "bad .ews: " + name); return false;
     }
     Sound s;
     std::memcpy(&s.sampleRate, raw.data() + 7, 4);
@@ -82,7 +82,7 @@ void AudioEngine::mix(int16_t* out, int frames) {
             size_t idx = v.pos + size_t(i * v.pitch);
             if (idx >= total) break;
             int32_t sample = int32_t(s.pcm[idx * ch]) + (ch > 1 ? int32_t(s.pcm[idx * ch + 1]) : 0);
-            sample = int32_t(sample * v.gain * (ch > 1 ? 0.5f : 1.0f));
+            sample = int32_t(sample * v.gain * masterGain_ * (ch > 1 ? 0.5f : 1.0f));
             out[i*2] = (int16_t)clampf(out[i*2] + sample, -32768, 32767);
             out[i*2+1] = (int16_t)clampf(out[i*2+1] + sample, -32768, 32767);
         }

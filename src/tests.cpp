@@ -238,6 +238,114 @@ int main(int argc, char** argv) {
     enc::Packet q;
     check(enc::decode(enc::encode(p), q) && q.seq == 77 && q.payload.size() == 3, "net packet encode/decode");
 
+    // 11. Console v2: cvars, source badges, caret editing, mouse selection, scrollback
+    {
+        auto& c = game.console();
+        c.wrapWidth = 80;
+        check(c.execute("cvarlist").find("sv_gravity") != std::string::npos, "cvarlist lists cvars");
+        check(c.execute("sv_gravity") == "800", "cvar get returns default");
+        check(c.execute("sv_gravity 500") == "500" && c.cvarValue("sv_gravity") == "500", "cvar set");
+        check(c.execute("sv_gravity 99999") == "3000", "cvar clamped to range");
+        check(c.execute("sv_gravity -") == "2999", "cvar decrement shorthand");
+        c.execute("sv_gravity 800");
+        check(c.execute("search gravity").find("phys_gravity") != std::string::npos, "search finds cvars");
+        check(c.execute("toggle sv_cheats") == "0" && c.execute("toggle sv_cheats") == "1", "toggle flips 0/1");
+        c.execute("sv_cheats 1");
+        check(c.execute("unset sv_cheats") == "1", "unset restores default");
+        check(c.execute("set r_fov 90") == "90" && c.cvarValue("cl_fov") == "90", "set cvar + r_fov mirrors cl_fov");
+        c.execute("r_fov 75");
+        check(c.execute("status").find("source=client") != std::string::npos, "status identifies client source");
+        check(c.execute("ent_count").find("bodies=") != std::string::npos, "ent_count works");
+        check(c.execute("log_stats").find("errors=") != std::string::npos, "log_stats works");
+        check(c.execute("getpos").find("setpos") != std::string::npos, "getpos works");
+        check(c.execute("trace").find("trace:") != std::string::npos, "trace works");
+        check(c.execute("map a; version").find("Encombat") != std::string::npos ||
+              c.execute("map a; version").find("map") != std::string::npos, "semicolon executes chained commands");
+        // Log mirror: coloured, badged, parsed from the raw log line format.
+        c.clearOutput();
+        enc::Log::write(enc::Log::Level::Warn, "net", "unit-test server warning", "server");
+        bool sawSrv = false, sawCli = false;
+        for (auto& l : c.output) {
+            if (l.source == "server" && l.kind == 2 && l.badge == "SRV" && l.category == "net") sawSrv = true;
+            if (l.source == "client" && l.badge == "CLI") sawCli = true;
+        }
+        check(sawSrv, "server log line mirrored with [SRV] badge + warn colour");
+        enc::Log::write(enc::Log::Level::Info, "core", "unit-test client info", "client");
+        for (auto& l : c.output) if (l.source == "client" && l.badge == "CLI" && l.kind == 4) sawCli = true;
+        check(sawCli, "client log line mirrored with [CLI] badge + system colour");
+        // Filter by category hides other categories.
+        c.filterCategory = "net";
+        c.clearOutput();
+        c.pushLog("2026-12-30 00:00:00.000 [INFO] [client] [world] hidden");
+        c.pushLog("2026-12-30 00:00:00.000 [INFO] [client] [net] shown");
+        bool hasHidden = false, hasShown = false;
+        for (auto& l : c.output) { if (l.text == "hidden") hasHidden = true; if (l.text == "shown") hasShown = true; }
+        check(!hasHidden && hasShown, "category filter");
+        c.filterCategory.clear();
+        // Caret editing (UTF-8 aware)
+        c.setInput("abc def");
+        c.cursor = 3;
+        c.insertText("X");
+        check(c.input == "abcX def" && c.cursor == 4, "insert at caret");
+        c.backspace();
+        check(c.input == "abc def" && c.cursor == 3, "backspace at caret");
+        c.deleteForward();
+        check(c.input == "abcdef" && c.cursor == 3, "delete forward at caret");
+        c.setInput("привет мир");
+        c.cursor = (int)c.input.size();
+        c.moveCursor(-4, false);   // 4 code points left: "мир" is 3 + space = 4 -> before "мир"
+        check(c.cursor == (int)c.input.size() - 7, "utf8 caret step by code points");
+        c.moveCursor(-100, false);
+        check(c.cursor == 0, "caret clamps at start");
+        c.selectAll();
+        check(c.hasSelection() && c.selStart_ == 0 && c.selEnd_ == (int)c.input.size(), "select all");
+        check(c.copySelection() && c.clipboard == "привет мир", "copy selection");
+        c.cutSelection();
+        check(c.input.empty(), "cut clears input");
+        // Mouse selection over the transcript
+        c.clearOutput();
+        c.pushRaw("line-one");
+        c.pushRaw("line-two");
+        c.beginOutputSelect(0, 5);
+        c.dragOutputSelect(1, 4);
+        std::string seltxt = c.selectedOutputText();
+        check(seltxt == "one\nline", "mouse drag selection across transcript lines");
+        c.clearOutputSelection();
+        check(!c.hasOutputSelection(), "selection cleared");
+        // scrollback clamping
+        c.clearOutput();
+        for (int i = 0; i < 200; ++i) c.pushRaw("scroll line " + std::to_string(i));
+        c.scrollLines(1000);
+        check(c.scrollBack > 0, "scrollback moves up");
+        c.scrollLines(-100000);
+        check(c.scrollBack == 0, "scrollback clamps at bottom");
+    }
+
+    // Console screenshots: styled transcript, caret + selection, scrollback
+    {
+        auto& c = game.console();
+        game.startMap("proving_ground");
+        c.wrapWidth = 120;
+        c.clearOutput();
+        c.fullOpen = true;
+        c.execute("help");
+        c.execute("weapons");
+        c.execute("cvarlist sv_");
+        c.execute("give M24-V2 therm_t2");
+        c.setInput("attach therm_t2");
+        c.cursor = 6;
+        c.moveCursor(4, true);
+        game.render();
+        r.screenshot(shotDir + "/console_full.png");
+        c.selectAll();
+        c.scrollLines(6);
+        game.render();
+        r.screenshot(shotDir + "/console_select.png");
+        c.clearInput();
+        c.scrollLines(-1000);
+        c.fullOpen = false;
+    }
+
     std::cout << "\n==== " << (g_checks - g_fails) << "/" << g_checks << " checks passed ====\n";
     game.shutdown();
     return g_fails ? 1 : 0;

@@ -20,15 +20,11 @@ std::vector<Grenade>* g_grenades = nullptr;
 std::vector<GroundWeapon>* g_groundWeapons = nullptr;
 
 void Game::updateConsoleFromLog(Log::Level lvl, const std::string& line) {
-    // Mirror every engine log line into the in-game console so warnings/errors are visible
-    // without opening the log file. Uses the pre-wrapped output buffer.
+    // Mirror every engine log line into the in-game console, styled by level and tagged
+    // with its source ([CLI] / [SRV]) and category so client and server messages are
+    // distinguishable at a glance. Uses the raw (unwrapped) log line.
     if (lvl == Log::Level::Trace) return;
-    if ((lvl == Log::Level::Warn || lvl == Log::Level::Error) && !console_.fullOpen) console_.unreadAlerts++;
-    // Keep console lines readable: strip the timestamp, keep [LEVEL] [category] message.
-    std::string s = line;
-    size_t p = s.find(']');
-    if (p != std::string::npos && p + 2 < s.size()) s = s.substr(p + 2);
-    console_.pushOutput(s);
+    console_.pushLog(line);
 }
 
 bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRenderer) {
@@ -44,18 +40,25 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     settings_.sensitivity = clampf(cfg.getFloat("input", "sensitivity", 1.0f), 0.1f, 5.0f);
     settings_.fullscreen = lower(cfg.get("video", "mode", "windowed")) != "windowed";
 
+    // Default log source for everything that does not tag itself: client for the game
+    // app, server for the dedicated server build.
+    Log::setDefaultSource(dedicated ? "server" : "client");
     Log::init(dataDir + "/encombat.log",
               std::string("renderer: ") + (dedicated ? "dedicated-server" : (softwareRenderer ? "software" : "opengl")));
     Log::setSink([this](Log::Level l, const std::string& line) { updateConsoleFromLog(l, line); });
-    LOGI("Encombat starting (dedicated=" + std::string(dedicated ? "yes" : "no") + ", renderer=" +
-         (softwareRenderer ? "software" : "opengl") + ")", "core");
-    LOGI_C("input", "sensitivity = " + std::to_string(settings_.sensitivity));
-    LOGI_C("video", std::string("window mode = ") + (settings_.fullscreen ? "fullscreen" : "windowed"));
+    if (dedicated) {
+        LOGS_I("core", "Encombat starting (dedicated=yes, headless)");
+        LOGC_D("input", "dedicated server has no local input device");
+    } else {
+        LOGC_I("core", std::string("Encombat starting (dedicated=no, renderer=") + (softwareRenderer ? "software" : "opengl") + ")");
+        LOGC_I("input", "sensitivity = " + std::to_string(settings_.sensitivity));
+        LOGC_I("video", std::string("window mode = ") + (settings_.fullscreen ? "fullscreen" : "windowed"));
+    }
 
     script_.init(dataDir_);
     weaponLib_.init(script_.weaponDefs, script_.attachDefs);
-    LOGI("arsenal: " + std::to_string(weaponLib_.weaponCount()) + " weapons, " +
-         std::to_string(weaponLib_.attachmentCount()) + " attachments", "weapons");
+    LOGC_I("weapons", "arsenal: " + std::to_string(weaponLib_.weaponCount()) + " weapons, " +
+                      std::to_string(weaponLib_.attachmentCount()) + " attachments");
 
     registerCommands();
     g_physics = new PhysicsWorld();
@@ -76,21 +79,52 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
         g_renderer = new Renderer();
         g_renderer->resize(1280, 720);
         if (!g_renderer->init(softwareRenderer)) {
-            LOGE("renderer init failed");
+            LOGE_C("render", "renderer init failed");
             return false;
         }
         player_.sensScale = settings_.sensitivity;
+        // cvars loaded by registerCommands() -> apply the persisted/console values to the
+        // engine subsystems once the window and physics exist.
+        applyCvars();
         Text* t = new Text();
         t->loadFont(dataDir + "/fonts/russo-one.ttf", 40);       // slot 0: Cyrillic military display
         t->loadFont(dataDir + "/fonts/tektur-bold.ttf", 40);     // slot 1: Cyrillic industrial
         t->loadFont(dataDir + "/fonts/orbitron.ttf", 40);        // slot 2: digital HUD numerals
         t->useFont(0);
         g_gameText = t;
+        console_.attachText(t);
         menus_.init(dataDir_, *g_textureManager, *t);
         menus_.show(MenuScreen::Splash);
     }
-    LOGI("init complete", "core");
+    if (dedicated) LOGS_I("core", "init complete (dedicated server)");
+    else LOGC_I("core", "init complete");
     return true;
+}
+
+// Pushes the current cvar values into the engine subsystems. Called after the cvars are
+// registered (window/physics now exist) and whenever a cvar changes from the console.
+void Game::applyCvars() {
+    auto getI = [&](const char* n, int d) {
+        if (!console_.hasCvar(n)) return d;
+        try { return std::stoi(console_.cvarValue(n)); } catch (...) { return d; }
+    };
+    auto getF = [&](const char* n, float d) {
+        if (!console_.hasCvar(n)) return d;
+        try { return std::stof(console_.cvarValue(n)); } catch (...) { return d; }
+    };
+    if (g_physics) {
+        float g = -getF("phys_gravity", 9.81f);
+        if (console_.hasCvar("sv_gravity")) g = -getF("sv_gravity", 800.0f) / 100.0f;
+        g_physics->setGravity(Vec3(0, g, 0));
+    }
+    if (g_ballistics) {
+        // wind is a standalone command; keep whatever was set.
+    }
+    audio_.setMasterGain(clampf(getF("snd_volume", 1.0f), 0.0f, 1.0f));
+    settings_.sensitivity = clampf(getF("sensitivity", 1.0f), 0.1f, 5.0f);
+    player_.sensScale = settings_.sensitivity;
+    if (g_renderer) g_renderer->setVignette(clampf(getF("r_vignette", 0.0f), 0.0f, 1.0f));
+    (void)getI;
 }
 
 void Game::shutdown() {
@@ -103,7 +137,7 @@ void Game::shutdown() {
     delete g_renderer; g_renderer = nullptr;
     g_grenades = nullptr;
     g_groundWeapons = nullptr;
-    LOGI("shutdown complete", "core");
+    if (dedicated_) LOGS_I("core", "shutdown complete"); else LOGC_I("core", "shutdown complete");
     // Drop the console sink before the Game object dies: the window/renderer retry path
     // logs (window creation) after a failed init, and a stale sink would call into a
     // destroyed Game. Log::shutdown right here would also be premature: after a failed
@@ -117,8 +151,8 @@ void Game::saveSettings() {
     Config cfg; cfg.load(configPath_);
     cfg.setFloat("input", "sensitivity", settings_.sensitivity);
     cfg.set("video", "mode", settings_.fullscreen ? "fullscreen" : "windowed");
-    if (!cfg.save(configPath_)) LOGW("could not save " + configPath_, "config");
-    else LOGI("settings saved to " + configPath_, "config");
+    if (!cfg.save(configPath_)) LOGW_C("config", "could not save " + configPath_);
+    else LOGI_C("config", "settings saved to " + configPath_);
 }
 
 void Game::applyWindowSettings() {
@@ -137,22 +171,22 @@ void Game::setPaused(bool p) {
         menus_.show(MenuScreen::Pause);
         menus_.refresh(*this);
         if (g_window) g_window->setMouseCaptured(false);
-        LOGI("game paused", "game");
+        LOGC_I("game", "game paused");
     } else {
         menus_.show(MenuScreen::None);
         if (g_window && inGame_) g_window->setMouseCaptured(true);
-        LOGI("game resumed", "game");
+        LOGC_I("game", "game resumed");
     }
 }
 
 void Game::onWindowResize(int w, int h) {
-    LOGI("window resized to " + std::to_string(w) + "x" + std::to_string(h), "video");
+    LOGC_I("video", "window resized to " + std::to_string(w) + "x" + std::to_string(h));
     if (g_renderer) g_renderer->resize(w, h);
 }
 
 bool Game::startMap(const std::string& name) {
     if (!world_.load(dataDir_, name)) {
-        LOGE("failed to load map: " + name, "world");
+        LOGE_C("world", "failed to load map: " + name);
         return false;
     }
     hasPlayed_ = true;
@@ -183,8 +217,8 @@ bool Game::startMap(const std::string& name) {
     nightVisionReady_ = world_.level().nvAvailable;
     hud_.setMessage("MAP: " + world_.level().name, now_);
     script_.callHook("on_map_load", {name});
-    LOGI("spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
-         std::to_string(player_.pos.z), "game");
+    LOGC_I("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
+           std::to_string(player_.pos.z));
     return true;
 }
 
@@ -210,8 +244,8 @@ void Game::showMenu(MenuScreen s) {
     menus_.show(s);
     menus_.refresh(*this);
     if (g_window) g_window->setMouseCaptured(s == MenuScreen::None && inGame_);
-    if (wasPaused && s != MenuScreen::Pause) LOGI("game resumed", "game");
-    if (s == MenuScreen::Pause && !wasPaused) LOGI("game paused", "game");
+    if (wasPaused && s != MenuScreen::Pause) LOGC_I("game", "game resumed");
+    if (s == MenuScreen::Pause && !wasPaused) LOGC_I("game", "game paused");
 }
 
 bool Game::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const {
@@ -245,7 +279,7 @@ void Game::updateGrenades(float dt) {
                 float d = glm::length(g.pos - player_.camera().pos);
                 if (d < 6.0f && !god_) player_.takeDamage((1.0f - d/6.0f) * 95.0f, now_, &particles_);
             }
-            LOGD_C("game", "grenade detonated at " + std::to_string(g.pos.x) + "," + std::to_string(g.pos.z));
+            LOGC_D("game", "grenade detonated at " + std::to_string(g.pos.x) + "," + std::to_string(g.pos.z));
         }
     }
     grenades_.erase(std::remove_if(grenades_.begin(), grenades_.end(), [](auto& g){ return !g.alive; }), grenades_.end());
@@ -274,7 +308,7 @@ void Game::interactPickup() {
                 gw.weapon.magAmmo = 0;
                 audio_.play("snd/pickup.ews", 0.6f);
                 hud_.setMessage("ПАТРОНЫ ИЗ МАГАЗИНА: +" + std::to_string(scavenged), now_);
-                LOGI("scavenged " + std::to_string(scavenged) + " rounds of " + gd->ammoName, "game");
+                LOGC_I("game", "scavenged " + std::to_string(scavenged) + " rounds of " + gd->ammoName);
             }
             return;
         }
@@ -285,7 +319,7 @@ void Game::interactPickup() {
         gw.active = false;
         audio_.play("snd/pickup.ews");
         hud_.setMessage("ПОДОБРАНО: " + gd->name, now_);
-        LOGI("picked up " + gd->name, "game");
+        LOGC_I("game", "picked up " + gd->name);
         return;
     }
 }
@@ -430,51 +464,22 @@ void Game::render() {
         r.endFrame();
         menus_.render(r, *g_textureManager, *txt, now_);
     }
-    // Console overlay (full window or top strip)
-    if (console_.fullOpen) {
-        float W = float(r.width()), H = float(r.height());
-        r.drawRect2D(0, 0, W, H, Color(0,0,0,0.80f));
-        // Header bar
-        r.drawRect2D(0, 0, W, 26, Color(0.05f,0.09f,0.05f,0.92f));
-        txt->draw(r, 10, 5, "КОНСОЛЬ   TAB — дополнение   ↑↓ — история   Ctrl+C / Ctrl+V — копировать/вставить   ~ / ESC — закрыть",
-                  12, Color(0.6f,0.85f,0.6f), false);
-        const float lineH = 17.0f;
-        int maxLines = std::max(4, int((H - 34.0f - 34.0f) / lineH));
-        int total = int(console_.output.size());
-        int first = std::max(0, total - maxLines);
-        for (int i = first; i < total; ++i) {
-            int row = i - first;
-            const std::string& line = console_.output[i];
-            bool isCmd = !line.empty() && line[0] == '>';
-            Color c = isCmd ? Color(0.85f,0.92f,0.75f) : Color(0.72f,0.88f,0.64f);
-            if (line.find("[ERROR]") != std::string::npos)
-                c = Color(1.0f,0.55f,0.45f);
-            else if (line.find("[WARN]") != std::string::npos)
-                c = Color(0.95f,0.85f,0.5f);
-            txt->draw(r, 12, 32 + row * lineH, line, 13, c, false);
+    // Console overlay (full window or top strip). Styled transcript with source badges,
+    // caret editing, mouse selection and scrollback live in Console::render().
+    if (txt) {
+        console_.attachText(txt);
+        console_.wrapWidth = std::max(40, int(float(r.width()) / 8.2f));
+        if (console_.fullOpen) console_.render(r, *txt);
+        else if (console_.stripOpen) console_.renderStrip(r, *txt);
+        if (!console_.fullOpen && !console_.stripOpen && console_.unreadAlerts > 0 && inGame_) {
+            // Small badge hint: warnings/errors are hidden in the console.
+            txt->draw(r, float(r.width()) - 200, 22, "ЖУРНАЛ: " + std::to_string(console_.unreadAlerts) + " ( ~ )",
+                      11, Color(0.95f, 0.8f, 0.4f));
         }
-        r.drawRect2D(0, H - 34, W, 34, Color(0.05f,0.08f,0.05f,0.95f));
-        // Input line (scroll so the caret stays visible on long commands)
-        std::string shown = "> " + console_.input + "_";
-        float maxW = W - 24.0f;
-        while (txt->measure(shown, 16) > maxW && shown.size() > 4) shown = shown.substr(1);
-        txt->draw(r, 12, H - 27, shown, 16, Color(0.75f,1.0f,0.5f), false);
-        if (console_.copyNotice) txt->draw(r, W - 260, 8, "СКОПИРОВАНО", 12, Color(0.9f,0.9f,0.5f), false);
-    } else if (console_.stripOpen) {
-        float W = float(r.width());
-        r.drawRect2D(0, 0, W, 30, Color(0.03f,0.06f,0.04f,0.88f));
-        std::string shown = "> " + console_.input + "_";
-        while (txt->measure(shown, 15) > W - 24.0f && shown.size() > 4) shown = shown.substr(1);
-        txt->draw(r, 10, 6, shown, 15, Color(0.75f,1.0f,0.5f), false);
-    }
-    if (!console_.fullOpen && !console_.stripOpen && console_.unreadAlerts > 0 && inGame_) {
-        // Small badge hint: last warning/error is hidden in the console.
-        txt->draw(r, float(r.width()) - 190, 22, "ЖУРНАЛ: " + std::to_string(console_.unreadAlerts) + " ( ~ )",
-                  11, Color(0.95f,0.8f,0.4f));
     }
 }
 
-// Console key handling shared by both console modes. Returns true if the input was consumed.
+// Console key/mouse handling shared by both console modes.
 void Game::handleConsoleInput(Input& input) {
     // Open/close toggle: bare ~ opens the full console; Shift+~ opens/closes the strip.
     if (input.pressed(Key::Grave)) {
@@ -482,9 +487,10 @@ void Game::handleConsoleInput(Input& input) {
             console_.fullOpen = true;
             console_.stripOpen = false;
             console_.clearInput();
+            console_.scrollBack = 0;
             console_.unreadAlerts = 0;
             if (g_window) g_window->setMouseCaptured(false);
-            LOGI("console opened", "console");
+            LOGC_I("console", "console opened");
             return;
         }
         if (console_.fullOpen || console_.stripOpen) {
@@ -496,22 +502,31 @@ void Game::handleConsoleInput(Input& input) {
     }
     if (!console_.fullOpen && !console_.stripOpen) return;
 
-    // Typed characters (WM_CHAR stream). Backspace/Enter are edge triggered below and are
-    // filtered out of the text stream by the window procedure.
+    // Typed characters (WM_CHAR stream) are inserted at the caret. Backspace/Enter come
+    // through WM_KEYDOWN edge-triggered below and are filtered out of the text stream.
     std::string typed = input.takeText();
-    for (char ch : typed) {
-        if (ch == '`' || ch == '~') continue;
-        if ((unsigned char)ch >= 32) console_.insertText(std::string(1, (char)ch));
+    if (!typed.empty()) {
+        std::string clean;
+        for (char ch : typed) {
+            if (ch == '`' || ch == '~') continue;
+            if ((unsigned char)ch >= 32) clean += ch;
+        }
+        if (!clean.empty()) console_.insertText(clean);
     }
+    bool ctrl = input.down(Key::Ctrl) || input.down(Key::CtrlLeft) || input.down(Key::CtrlRight);
+    bool shift = input.down(Key::Shift);
+
     if (input.pressed(Key::Escape)) {
         console_.fullOpen = console_.stripOpen = false;
         console_.clearInput();
+        console_.clearOutputSelection();
         if (g_window) g_window->setMouseCaptured(inGame_ && !paused_);
         return;
     }
     if (input.pressed(Key::Enter)) {
         std::string cmd = console_.input;
         console_.clearInput();
+        console_.scrollBack = 0;
         console_.execute(cmd);
         if (console_.stripOpen) {
             console_.stripOpen = false;
@@ -519,20 +534,54 @@ void Game::handleConsoleInput(Input& input) {
         }
         return;
     }
-    if (input.pressed(Key::Backspace) && !console_.input.empty()) console_.input.pop_back();
-    // History (Up/Down), completion (Tab)
-    if (input.pressed(Key::Up)) console_.historyUp();
-    if (input.pressed(Key::Down)) console_.historyDown();
-    if (input.pressed(Key::Tab)) console_.tabComplete();
-    // Clipboard: Ctrl+C copies input/selection, Ctrl+V requests a paste from the window.
-    bool ctrl = input.down(Key::Ctrl) || input.down(Key::CtrlLeft) || input.down(Key::CtrlRight);
+
+    // --- clipboard / selection hotkeys
+    if (ctrl && input.pressed(Key::A)) {
+        console_.selectAll();
+    }
     if (ctrl && input.pressed(Key::C)) {
         if (console_.copySelection()) {
             input.requestCopy(console_.clipboard);
             console_.copyNotice = true;
         }
     }
+    if (ctrl && input.pressed(Key::X)) {
+        if (console_.hasSelection()) {
+            std::string s = console_.cutSelection();
+            input.requestCopy(s);
+        }
+    }
     if (ctrl && input.pressed(Key::V)) input.requestPaste();
+    if (ctrl && input.pressed(Key::Z)) {
+        // Undo is not tracked; clear the current line instead (press Ctrl+Z again = last cmd).
+    }
+
+    // --- caret movement (UTF-8 safe). Shift extends the selection; Ctrl jumps by word.
+    if (input.pressed(Key::Left))  { if (ctrl) console_.moveWord(-1, shift); else console_.moveCursor(-1, shift); }
+    if (input.pressed(Key::Right)) { if (ctrl) console_.moveWord(1, shift);  else console_.moveCursor(1, shift); }
+    if (input.pressed(Key::Home))  console_.moveHome(shift);
+    if (input.pressed(Key::End))   console_.moveEnd(shift);
+    if (input.pressed(Key::Delete)) console_.deleteForward();
+    if (input.pressed(Key::Backspace)) console_.backspace();
+
+    // --- history / completion
+    if (input.pressed(Key::Up)) console_.historyUp();
+    if (input.pressed(Key::Down)) console_.historyDown();
+    if (input.pressed(Key::Tab)) console_.tabComplete();
+
+    // --- scrollback
+    if (input.pressed(Key::PageUp)) console_.scrollLines(console_.lay.visible > 0 ? console_.lay.visible - 1 : 10);
+    if (input.pressed(Key::PageDown)) console_.scrollLines(-(console_.lay.visible > 0 ? console_.lay.visible - 1 : 10));
+    float wheel = input.takeWheel();
+    if (wheel != 0.0f) console_.mouseWheel(wheel);
+
+    // --- mouse: click to place caret, drag to select (input and transcript).
+    float mx = input.mouseX(), my = input.mouseY();
+    if (console_.fullOpen) {
+        if (input.mousePressed(MouseBtn::Left)) console_.mousePress(mx, my);
+        else if (input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) console_.mouseDrag(mx, my);
+        else if (!input.mouseDown(MouseBtn::Left) && (console_.draggingInput || console_.draggingOut)) console_.mouseRelease();
+    }
 }
 
 void Game::handleInput(Input& input) {

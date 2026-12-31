@@ -33,7 +33,7 @@ bool Archive::load(const std::string& path) {
     if (!f) return false;
     file_.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (file_.size() < 12 || std::memcmp(file_.data(), "ENCPAK1\0", 8) != 0) {
-        LOGW("bad archive magic: " + path);
+        LOGC_W("render", "bad archive magic: " + path);
         return false;
     }
     uint32_t count = 0;
@@ -54,7 +54,7 @@ bool Archive::load(const std::string& path) {
         index_[e.name] = entries_.size();
         entries_.push_back(e);
     }
-    LOGI("archive loaded: " + path + " (" + std::to_string(count) + " entries)");
+    LOGC_I("render", "archive loaded: " + path + " (" + std::to_string(count) + " entries)");
     return true;
 }
 
@@ -116,10 +116,10 @@ unsigned TextureManager::load(const std::string& name) {
     if (!ok) {
         std::ifstream f(dataDir_ + "/" + name, std::ios::binary);
         if (f) raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        else { LOGW("texture missing: " + name); return 0; }
+        else { LOGC_W("render", "texture missing: " + name); return 0; }
     }
     if (raw.size() < 16 || std::memcmp(raw.data(), "ENCETX1", 7) != 0) {
-        LOGW("bad .etx magic: " + name); return 0;
+        LOGC_W("render", "bad .etx magic: " + name); return 0;
     }
     Texture t;
     int c = 0;
@@ -128,7 +128,7 @@ unsigned TextureManager::load(const std::string& name) {
     t.channels = raw[11];
     uint8_t flags = raw[12];
     uint32_t len = uint32_t(raw[13]) | (uint32_t(raw[14]) << 8) | (uint32_t(raw[15]) << 16);
-    if (raw.size() < 16 + len) { LOGW("truncated .etx: " + name); return 0; }
+    if (raw.size() < 16 + len) { LOGC_W("render", "truncated .etx: " + name); return 0; }
     if (flags & 1) {
         t.pixels.resize(size_t(t.width) * t.height * 4);
         mz_ulong sz = t.pixels.size();
@@ -161,7 +161,7 @@ unsigned TextureManager::loadPNG(const std::string& path) {
     if (it != cache_.end()) return it->second;
     int c = 4, w = 0, h = 0;
     unsigned char* p = stbi_load(path.c_str(), &w, &h, &c, 4);
-    if (!p) { LOGW("png load failed: " + path); return 0; }
+    if (!p) { LOGC_W("render", "png load failed: " + path); return 0; }
     Texture t;
     t.width = w; t.height = h; t.channels = 4;
     t.pixels.assign(p, p + size_t(t.width) * t.height * 4);

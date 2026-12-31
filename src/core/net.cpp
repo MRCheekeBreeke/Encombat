@@ -39,7 +39,7 @@ bool UdpSocket::open(uint16_t port, bool broadcast) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
     if (::bind(fd_, (sockaddr*)&addr, sizeof(addr)) == NET_ERR) {
-        LOGE("UDP bind failed on port " + std::to_string(port));
+        LOGS_E("net", "UDP bind failed on port " + std::to_string(port));
         close(); return false;
     }
 #if !defined(_WIN32)
@@ -111,7 +111,7 @@ bool decode(const std::vector<uint8_t>& raw, Packet& p) {
 bool NetServer::start(uint16_t port) {
     port_ = port;
     if (!sock_.open(port, true)) return false;
-    LOGI("server listening on UDP port " + std::to_string(port));
+    LOGS_I("net", "server listening on UDP port " + std::to_string(port));
     return true;
 }
 void NetServer::stop() { sock_.close(); clients_.clear(); }
@@ -145,14 +145,14 @@ void NetServer::pump() {
             }
             std::vector<uint8_t> payload = {uint8_t(cid)};
             reply(PacketType::Accept, payload);
-            LOGI("client connected " + host + ":" + std::to_string(port) + " id=" + std::to_string(cid));
+            LOGS_I("net", "client connected " + host + ":" + std::to_string(port) + " id=" + std::to_string(cid));
         } else if (p.type == PacketType::Disconnect) {
             clients_.erase(std::remove_if(clients_.begin(), clients_.end(), [&](auto& c){ return c.host==host && c.port==port; }), clients_.end());
         } else if (p.type == PacketType::Ping) {
             reply(PacketType::Pong);
         } else if (p.type == PacketType::Command && cid > 0) {
             std::string cmd(p.payload.begin(), p.payload.end());
-            LOGI("client " + std::to_string(cid) + " cmd: " + cmd);
+            LOGS_I("net", "client " + std::to_string(cid) + " cmd: " + cmd);
         }
     }
 }
@@ -176,7 +176,7 @@ bool NetClient::connectTo(const std::string& host, uint16_t port) {
     auto wire = encode(p);
     sock_.send(wire.data(), wire.size(), host_, port_);
     connected_ = true;
-    LOGI("connecting to " + host + ":" + std::to_string(port));
+    LOGC_I("net", "connecting to " + host + ":" + std::to_string(port));
     return true;
 }
 void NetClient::disconnect() {
@@ -196,7 +196,7 @@ void NetClient::pump() {
         if (!decode(raw, p)) continue;
         if (p.type == PacketType::Accept && p.payload.size() >= 1) {
             localId_ = p.payload[0];
-            LOGI("server accepted, local id=" + std::to_string(localId_));
+            LOGC_I("net", "server accepted, local id=" + std::to_string(localId_));
         } else if (p.type == PacketType::State) {
             states_.clear();
             if (p.payload.size() >= 1) {

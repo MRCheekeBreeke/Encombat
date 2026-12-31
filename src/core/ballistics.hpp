@@ -30,6 +30,7 @@ class Ballistics {
 public:
     void setQuery(SegmentHit q) { query_ = q; }
     void setWind(const Vec3& w) { wind_ = w; }
+    const Vec3& wind() const { return wind_; }
     void fire(const Vec3& origin, const Vec3& dir, const AmmoType& ammo, int ownerId = 0);
     void update(float dt);
     void clear() { projectiles_.clear(); }

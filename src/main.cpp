@@ -52,6 +52,7 @@ volatile int g_keepMainCppLink = 0;
 
 int runClientApp(const LaunchArgs& a) {
     if (a.showHelp) { printHelp(); return 0; }
+    Log::setDefaultSource("client");
     Config cfg; cfg.load(a.dataDir + "/config.ini");
     // Renderer selection. The hardware OpenGL path is preferred (the CPU rasteriser is the
     // slow fallback): --software forces the CPU, --gl forces hardware, otherwise the config
@@ -98,13 +99,13 @@ int runClientApp(const LaunchArgs& a) {
         win.destroy();
         win = Window();
         if (!win.create(width, height, title, mode, useSoftware, a.dataDir + "/art/icon.png")) {
-            LOGE(std::string("window creation failed (") + (useSoftware ? "software" : "opengl") + ")");
+            LOGE_C("video", std::string("window creation failed (") + (useSoftware ? "software" : "opengl") + ")");
             return false;
         }
         g_window = &win;
         auto g = std::make_unique<Game>();
         if (!g->init(a.dataDir, false, useSoftware)) {
-            if (!useSoftware) LOGE("OpenGL renderer init failed");
+            if (!useSoftware) LOGE_C("render", "OpenGL renderer init failed");
             g->shutdown();
             g_window = nullptr;
             win.destroy();
@@ -114,9 +115,9 @@ int runClientApp(const LaunchArgs& a) {
         return true;
     };
     if (!attempt(software) && !software) {
-        LOGE("falling back to the software renderer (CPU) - performance will be lower");
+        LOGE_C("render", "falling back to the software renderer (CPU) - performance will be lower");
         software = true;
-        if (!attempt(true)) { LOGE("software window creation failed"); Log::shutdown(); return 1; }
+        if (!attempt(true)) { LOGE_C("video", "software window creation failed"); Log::shutdown(); return 1; }
     } else if (!game) {
         Log::shutdown();
         return 1;
@@ -131,8 +132,8 @@ int runClientApp(const LaunchArgs& a) {
         if (g_renderer) g_renderer->resize(win.width(), win.height());
     }
     if (!a.execCmd.empty()) game->console().execute(a.execCmd);
-    LOGI("main loop starting (" + std::to_string(win.width()) + "x" + std::to_string(win.height()) +
-         ", " + (software ? "software" : "opengl") + " renderer)", "core");
+    LOGC_I("core", "main loop starting (" + std::to_string(win.width()) + "x" + std::to_string(win.height()) +
+         ", " + (software ? "software" : "opengl") + " renderer)");
 
     auto last = std::chrono::steady_clock::now();
     while (!game->wantsQuit() && win.pollEvents()) {
@@ -150,7 +151,7 @@ int runClientApp(const LaunchArgs& a) {
         }
         win.input().endFrame();
     }
-    LOGI("main loop exited", "core");
+    LOGC_I("core", "main loop exited");
     g_onWindowResize = nullptr;
     game->shutdown();
     game.reset();
@@ -162,8 +163,9 @@ int runClientApp(const LaunchArgs& a) {
 
 int runDedicatedServer(const LaunchArgs& a) {
     if (a.showHelp) { printHelp(); return 0; }
+    Log::setDefaultSource("server");
     Game game;
-    if (!game.init(a.dataDir, true)) { LOGE("server init failed"); return 1; }
+    if (!game.init(a.dataDir, true)) { LOGS_E("core", "server init failed"); return 1; }
     auto statusFn = [&](const std::vector<std::string>&) -> std::string { return game.console().execute("sv_status"); };
     game.console().registerCommand("status", statusFn, "status — серверная статистика");
     if (!a.execCmd.empty()) {
@@ -173,7 +175,7 @@ int runDedicatedServer(const LaunchArgs& a) {
         game.console().execute("map " + (ms.empty() ? std::string("proving_ground") : ms[0]));
         game.console().execute("sv_start " + std::to_string(a.port));
     }
-    LOGI("dedicated server running; type 'help', 'map <name>', 'sv_start [port]', 'quit'");
+    LOGS_I("core", "dedicated server running; type 'help', 'map <name>', 'sv_start [port]', 'quit'");
     std::string line;
     while (!game.wantsQuit()) {
         if (std::getline(std::cin, line)) {

@@ -91,7 +91,7 @@ void PhysicsWorld::clampToBounds(RigidBody& b) {
     b.sleeping = false; b.sleepTimer = 0;
     b.invInertia = b.invInertiaLocal;
     respawnCount_++;
-    LOGW_C("physics", "body " + std::to_string(b.id) + " left the level, restored to spawn");
+    LOGC_W("physics", "body " + std::to_string(b.id) + " left the level, restored to spawn");
 }
 
 void PhysicsWorld::resolveStatic(RigidBody& b, const AABB& box) {

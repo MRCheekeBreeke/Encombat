@@ -115,6 +115,7 @@ inline bool capsuleVsAABB(const Vec3& foot, float radius, float height, const AA
 class PhysicsWorld {
 public:
     void setGravity(const Vec3& g) { gravity_ = g; }
+    const Vec3& gravity() const { return gravity_; }
     void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "");
     RigidBody& addBody(const RigidBody& b);
     void clear();

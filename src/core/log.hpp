@@ -20,13 +20,24 @@ public:
     static const std::string& path() { return path_; }
     static void shutdown();
 
-    static void write(Level lvl, const std::string& category, const std::string& msg);
+    // `source` tags where the line came from: "client" (local game/client subsystem) or
+    // "server" (dedicated server / server-side network code). nullptr = process default,
+    // set with setDefaultSource() at startup (client app -> "client", server app -> "server").
+    // `toSink=false` writes the line to the file/ring only (used for console echo lines that
+    // are already shown in the console).
+    static void write(Level lvl, const std::string& category, const std::string& msg,
+                      const char* source = nullptr, bool toSink = true);
+    static void setDefaultSource(const std::string& s) { source_ = s; }
+    static const std::string& defaultSource() { return source_; }
     static void setLevel(Level lvl) { level_ = lvl; }
     static Level level() { return level_; }
     static void setSink(SinkFn fn) { sink_ = std::move(fn); }
     static void setEcho(bool on) { echo_ = on; }
     static void setFileEnabled(bool on) { fileEnabled_ = on; }
 
+    // NOTE: info/warn/error take (msg, category) and are kept for older call sites;
+    // LOGD_C/LOGI_C/LOGW_C/LOGE_C and the LOGC_*/LOGS_* macros take the category first —
+    // use those in new code.
     static void trace(const std::string& cat, const std::string& msg) { write(Level::Trace, cat, msg); }
     static void debug(const std::string& cat, const std::string& msg) { write(Level::Debug, cat, msg); }
     static void info(const std::string& msg, const std::string& cat = "core") { write(Level::Info, cat, msg); }
@@ -39,6 +50,10 @@ public:
     static const std::vector<std::string>& lines() { return lines_; }
     static void clear() { lines_.clear(); }
     static std::string levelName(Level l);
+    static int sessionErrors() { return sessionErrors_; }
+    static int sessionWarnings() { return sessionWarnings_; }
+    // Counts across the in-memory ring (not just the session counters) for `log_stats`.
+    static int countLevel(Level l);
 
 private:
     static std::vector<std::string> lines_;
@@ -49,6 +64,7 @@ private:
     static SinkFn sink_;
     static int sessionErrors_;
     static int sessionWarnings_;
+    static std::string source_;
 };
 
 } // namespace enc
@@ -62,3 +78,13 @@ private:
 #define LOGE_C(cat, msg) enc::Log::error((msg), (cat))
 #define LOGD_C(cat, msg) enc::Log::debug((cat), (msg))
 #define LOGT_C(cat, msg) enc::Log::trace((cat), (msg))
+// Explicit-source variants: server-side messages (net server, dedicated server) use S,
+// client-side messages use C. Anything not tagged uses the process default source.
+#define LOGS_D(cat, msg) enc::Log::write(enc::Log::Level::Debug, (cat), (msg), "server")
+#define LOGS_I(cat, msg) enc::Log::write(enc::Log::Level::Info, (cat), (msg), "server")
+#define LOGS_W(cat, msg) enc::Log::write(enc::Log::Level::Warn, (cat), (msg), "server")
+#define LOGS_E(cat, msg) enc::Log::write(enc::Log::Level::Error, (cat), (msg), "server")
+#define LOGC_D(cat, msg) enc::Log::write(enc::Log::Level::Debug, (cat), (msg), "client")
+#define LOGC_I(cat, msg) enc::Log::write(enc::Log::Level::Info, (cat), (msg), "client")
+#define LOGC_W(cat, msg) enc::Log::write(enc::Log::Level::Warn, (cat), (msg), "client")
+#define LOGC_E(cat, msg) enc::Log::write(enc::Log::Level::Error, (cat), (msg), "client")

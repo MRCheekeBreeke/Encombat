@@ -20,7 +20,7 @@ static int lua_print(lua_State* L) {
         const char* t = lua_tostring(L, i);
         if (t) s += t;
     }
-    LOGI("[lua] " + s);
+    LOGC_I("script", "[lua] " + s);
     return 0;
 }
 
@@ -109,7 +109,7 @@ bool Script::init(const std::string& dataDir) {
 
 bool Script::runFile(const std::string& path) {
     if (luaL_dofile((lua_State*)L_, path.c_str()) != LUA_OK) {
-        LOGE(std::string("lua error in ") + path + ": " + (lua_tostring((lua_State*)L_, -1) ? lua_tostring((lua_State*)L_, -1) : "?"));
+        LOGC_E("script", std::string("lua error in ") + path + ": " + (lua_tostring((lua_State*)L_, -1) ? lua_tostring((lua_State*)L_, -1) : "?"));
         lua_pop((lua_State*)L_, 1);
         return false;
     }
@@ -118,7 +118,7 @@ bool Script::runFile(const std::string& path) {
 
 bool Script::runString(const std::string& code) {
     if (luaL_dostring((lua_State*)L_, code.c_str()) != LUA_OK) {
-        LOGE(std::string("lua error: ") + (lua_tostring((lua_State*)L_, -1) ? lua_tostring((lua_State*)L_, -1) : "?"));
+        LOGC_E("script", std::string("lua error: ") + (lua_tostring((lua_State*)L_, -1) ? lua_tostring((lua_State*)L_, -1) : "?"));
         lua_pop((lua_State*)L_, 1);
         return false;
     }
@@ -170,7 +170,7 @@ void Script::callHook(const std::string& name, const std::vector<std::string>& a
     lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
     for (auto& a : args) lua_pushstring(L, a.c_str());
     if (lua_pcall(L, (int)args.size(), 0, 0) != LUA_OK) {
-        LOGE(std::string("hook ") + name + ": " + (lua_tostring(L, -1) ? lua_tostring(L, -1) : "?"));
+        LOGC_E("script", std::string("hook ") + name + ": " + (lua_tostring(L, -1) ? lua_tostring(L, -1) : "?"));
         lua_pop(L, 1);
     }
     lua_settop(L, top);

@@ -47,6 +47,7 @@ public:
     Menus& menus() { return menus_; }
     std::vector<GroundWeapon>& groundWeapons() { return groundWeapons_; }
     void registerCommands();
+    void applyCvars();
 
 private:
     std::string dataDir_;
