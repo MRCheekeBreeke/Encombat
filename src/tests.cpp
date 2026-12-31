@@ -96,6 +96,118 @@ int main(int argc, char** argv) {
               "attachment anchors differ between weapons");
     }
 
+    // 2b2. v2 models: every view model carries a skeleton (7 bones), a skinning table and
+    //      the view-model clips; the hands model binds to the same bone names.
+    {
+        int withBones = 0, withSkin = 0, withIdle = 0, withFire = 0, withReload = 0, withHands = 0;
+        for (int ci = 0; ci < 8; ++ci) {
+            for (auto& nm : wl.names(enc::WeaponClass(ci))) {
+                const enc::WeaponDef* d = wl.get(nm);
+                if (!d) continue;
+                const enc::Model* m = enc::g_modelManager->load(d->model);
+                if (!m) continue;
+                if (m->bones.size() == 7) withBones++;
+                bool skinned = !m->submeshes.empty() && m->submeshes[0].skinned();
+                if (skinned) withSkin++;
+                if (m->findAnim("idle")) withIdle++;
+                if (m->findAnim("fire")) withFire++;
+                if (m->findAnim("reload")) withReload++;
+                if (skinned && m->findBone("hand_r") >= 0 && m->findBone("hand_l") >= 0) withHands++;
+            }
+        }
+        check(withBones == 76, "all 76 view models carry the 7-bone view skeleton");
+        check(withSkin == 76, "all 76 view models ship a per-vertex bone table");
+        check(withIdle == 76 && withFire == 76 && withReload == 76, "all 76 models carry idle/fire/reload clips");
+        check(withHands == 76, "all 76 view models expose hand_r/hand_l bones for the hands mesh");
+        const enc::Model* arms = enc::g_modelManager->load("models/c_arms_marine.emd");
+        check(arms && arms->findBone("hand_r") >= 0 && arms->findBone("hand_l") >= 0,
+              "hands model binds to the view-model hand bones");
+        // Pose sampling actually moves the animated bones: the fire clip must carry the bolt
+        // bone somewhere inside its duration and the reload clip must drop the magazine.
+        const enc::Model* ak = enc::g_modelManager->load(wl.get("AK-M82")->model);
+        if (ak) {
+            const enc::Animation* fire = ak->findAnim("fire");
+            const enc::Animation* reload = ak->findAnim("reload");
+            bool boltMoved = false, magMoved = false;
+            if (fire) {
+                int bolt = ak->findBone("bolt");
+                std::vector<enc::Vec3> pp; std::vector<enc::Quat> pr;
+                for (float t = 0.0f; t <= fire->duration; t += 0.01f) {
+                    ak->samplePose(*fire, t, pp, pr);
+                    if (bolt >= 0 && size_t(bolt) < pp.size() && std::abs(pp[size_t(bolt)].z) > 0.01f) boltMoved = true;
+                }
+            }
+            if (reload) {
+                int mag = ak->findBone("mag");
+                std::vector<enc::Vec3> pp; std::vector<enc::Quat> pr;
+                for (float t = 0.0f; t <= reload->duration; t += 0.05f) {
+                    ak->samplePose(*reload, t, pp, pr);
+                    if (mag >= 0 && size_t(mag) < pp.size() && pp[size_t(mag)].y < -0.09f) magMoved = true;
+                }
+            }
+            check(boltMoved, "fire clip drives the bolt/slide bone");
+            check(magMoved, "reload clip drops the magazine bone");
+        }
+    }
+
+    // 2b3. Software rasteriser coverage: a rotated quad split into two triangles must fill
+    //      solid with no holes along the shared diagonal or the outer edges. The per-row
+    //      analytic x-span used ceil(x) instead of ceil(x - 0.5), so the boundary pixel
+    //      column was skipped by BOTH triangles -> 1-px vertical cracks (seen as rows of
+    //      dark dashes where the ground leaked through the view-model forearms).
+    {
+        int W = r.width(), H = r.height();
+        enc::Camera cam;
+        cam.pos = enc::Vec3(0, 0, 0); cam.yaw = 0; cam.pitch = 0; cam.fov = 60.0f;
+        // Quad in the camera plane (camera looks down -Z), two triangles sharing a diagonal,
+        // tilted 23 degrees so all three edges are sloped relative to the pixel grid.
+        float ax = -0.55f, ay = -0.55f, bx = 0.55f, by = -0.55f, cx = 0.55f, cy = 0.55f, dx = -0.55f, dy = 0.55f;
+        const float ca = std::cos(0.40f), sa = std::sin(0.40f);
+        auto R = [&](float x, float y, float& ox, float& oy) { ox = x * ca - y * sa; oy = x * sa + y * ca; };
+        float rx[4], ry[4];
+        R(ax, ay, rx[0], ry[0]); R(bx, by, rx[1], ry[1]); R(cx, cy, rx[2], ry[2]); R(dx, dy, rx[3], ry[3]);
+        const float z = -1.2f;
+        float verts[] = {
+            rx[0], ry[0], z,  rx[1], ry[1], z,  rx[2], ry[2], z,
+            rx[0], ry[0], z,  rx[2], ry[2], z,  rx[3], ry[3], z,
+        };
+        r.beginFrame(enc::Color(0, 0, 0, 1));
+        r.setCamera(cam);
+        r.beginPass(0);
+        r.drawMesh(verts, 6, nullptr, nullptr, glm::identity<enc::Mat4>(), enc::Color(1, 1, 1, 1), 0, false);
+        r.flushPass(0);
+        r.endFrame();
+        const uint8_t* fb = r.framebufferRGBA();
+        int holes = 0, lit = 0, rowsWithHoles = 0;
+        bool rowsOk = fb != nullptr;
+        if (fb) {
+            int y0 = H, y1 = -1;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const uint8_t* p = fb + (size_t(y) * W + x) * 4;
+                    if (p[0] > 128) { lit++; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+                }
+            // Every scanline strictly inside the quad's vertical extent must be one solid run.
+            for (int y = y0 + 2; y <= y1 - 2; ++y) {
+                int first = -1, last = -1;
+                for (int x = 0; x < W; ++x) {
+                    const uint8_t* p = fb + (size_t(y) * W + x) * 4;
+                    if (p[0] > 128) { if (first < 0) first = x; last = x; }
+                }
+                if (first < 0) continue;
+                int gap = 0;
+                for (int x = first; x <= last; ++x) {
+                    const uint8_t* p = fb + (size_t(y) * W + x) * 4;
+                    if (p[0] <= 128) gap++;
+                }
+                if (gap > 0) { holes += gap; rowsWithHoles++; }
+            }
+        }
+        rowsOk = rowsOk && lit > 1000;
+        check(rowsOk, "software rasteriser: rotated quad covers the frame");
+        check(holes == 0, "software rasteriser: no crack pixels between edge-sharing triangles");
+    }
+
     // 2c. ADS eye placement: the eye must sit over the receiver, never inside the stock.
     //     Weapon space is +X right / +Y up / -Z forward, so "toward the muzzle" is -Z; the
     //     eye position for a long gun is (optic.z + 0.17) in weapon units. Check it is

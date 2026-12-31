@@ -1329,7 +1329,7 @@ def tex_gun_wood(size=256):
         for x in range(w):
             # grain runs along X: noise stretched 10x in X, warped
             warp = 0.06 * pfbm(x / w, y / h * 2.0, 6, 37, 2)
-            g = pfbm(x / w * 0.8, (y / h + warp) * 10.0, 26, 41, 3)
+            g = pfbm(x / w, (y / h + warp) * 10.0, 26, 41, 3)   # integer spans: tiles in X and Y
             band = 0.5 + 0.5 * math.sin((y / h + warp) * math.tau * 9.0 + g * 5.0)
             k = 0.72 + 0.34 * band + 0.20 * (g - 0.5)
             r = 128 * k + band * 16
@@ -1392,11 +1392,11 @@ def tex_skin(size=256):
             img.px[i+1] = max(0, min(255, int(g)))
             img.px[i+2] = max(0, min(255, int(b)))
     rn = random.Random(89)
-    for _ in range(240):                      # dark hair follicles
-        x = rn.randrange(w); y = rn.randrange(h)
-        img.blend(x, y, 92, 64, 44, 0.35)
+    for _ in range(150):                      # dark hair follicles (kept subtle: strong dots
+        x = rn.randrange(w); y = rn.randrange(h)   # read as orange speckle on the forearm)
+        img.blend(x, y, 132, 96, 68, 0.22)
         if rn.random() < 0.4:
-            img.blend((x + 1) % w, y, 110, 80, 58, 0.22)
+            img.blend((x + 1) % w, y, 142, 106, 78, 0.16)
     for _ in range(26):                       # faint veins / creases
         x = rn.randrange(w); y = rn.randrange(h)
         ang = rn.uniform(0, math.pi)
@@ -1441,13 +1441,16 @@ def tex_uniform_urban(size=256):
             n = pfbm(u, v, 3, 107, 3) * 0.72 + pfbm(u, v, 9, 109, 2) * 0.28
             k = max(0, min(len(cols) - 1, int(n * len(cols) * 1.05)))
             c = cols[k]
-            weave = 0.90 + 0.20 * (0.5 + 0.5 * math.sin((x + y) * math.tau / 4.0))
-            shade = weave * (0.9 + 0.2 * pfbm(u, v, 30, 113, 2))
+            # Weave at a 16-px period, not 4 px: the view-model sleeves are sampled
+            # point-filtered by the software rasteriser at roughly 1/3 texel per screen
+            # pixel, so sub-8-px detail turned into TV static on the forearms.
+            weave = 0.96 + 0.08 * (0.5 + 0.5 * math.sin((x + y) * math.tau / 16.0))
+            shade = weave * (0.94 + 0.12 * pfbm(u, v, 12, 113, 2))
             i = (y * w + x) * 4
             img.px[i] = max(0, min(255, int(c[0] * shade)))
             img.px[i+1] = max(0, min(255, int(c[1] * shade)))
             img.px[i+2] = max(0, min(255, int(c[2] * shade)))
-    add_grain(img, 4, period=160, seed=127)
+    add_grain(img, 3, period=64, seed=127)
     return img
 
 

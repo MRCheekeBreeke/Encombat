@@ -80,14 +80,22 @@ class Mesh:
     def box(self, c, s, bevel=0.003, mat=None, taper=0.0, uvk=1.0):
         m = mat or self.cur
         col, uvs = MATS[m][1], MATS[m][2] * uvk
-        t = mg.bevel_box(c, s, bevel, col, uvs, taper)
+        # Chamfers on parts smaller than ~12 mm are sub-pixel in the view model but cost 44
+        # vertices each (rail teeth, knurling, pins). Those get plain 12-triangle boxes.
+        if min(s) < 0.012 and taper == 0.0:
+            t = mg.box_tris(c, s, col, uvs)
+        else:
+            t = mg.bevel_box(c, s, bevel, col, uvs, taper)
         self.add(t, m)
 
     def boxr(self, c, s, rot_x=0.0, rot_y=0.0, rot_z=0.0, bevel=0.002, mat=None, uvk=1.0):
         """Oriented chamfered box (rotated about its own centre)."""
         m = mat or self.cur
         col, uvs = MATS[m][1], MATS[m][2] * uvk
-        t = mg.bevel_box((0, 0, 0), s, bevel, col, uvs)
+        if min(s) < 0.012:
+            t = mg.box_tris((0, 0, 0), s, col, uvs)
+        else:
+            t = mg.bevel_box((0, 0, 0), s, bevel, col, uvs)
         t = mg.transform(t, translate=c, rot_x=rot_x, rot_y=rot_y, rot_z=rot_z)
         self.add(t, m)
 

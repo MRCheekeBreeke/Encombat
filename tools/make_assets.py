@@ -789,14 +789,41 @@ def make_emd(submeshes, rig=None):
     read by src/core/model.cpp."""
     out = bytearray(b'ENCEMD1')
     out += struct.pack('<I', len(submeshes))
+    # Deduplicate identical vertices within a submesh and write a real index buffer: the
+    # part library emits flat triangles, so shared vertices between adjacent faces (and
+    # between coplanar box faces of the same part) cut the file roughly in half.
+    dedup = []
     for sm in submeshes:
         verts, tex = sm[0], sm[1]
+        bones = sm[2] if len(sm) > 2 and sm[2] is not None else None
+        key = {}
+        uniq = []
+        ubon = []
+        idx = []
+        for k, (p, n, uv, c) in enumerate(verts):
+            b = bones[k] if bones is not None else 0
+            kk = (round(p[0], 5), round(p[1], 5), round(p[2], 5),
+                  round(n[0], 3), round(n[1], 3), round(n[2], 3),
+                  round(uv[0], 4), round(uv[1], 4), b)
+            j = key.get(kk)
+            if j is None:
+                j = len(uniq)
+                key[kk] = j
+                uniq.append((p, n, uv, c))
+                ubon.append(b)
+            idx.append(j)
+        # dedupe only when it actually shrinks the vertex block (39 B/vert vs 4 B/index)
+        if len(uniq) < len(verts) and (len(verts) - len(uniq)) * 11 > len(verts) - len(uniq) + 8:
+            dedup.append((uniq, tex, idx, ubon))
+        else:
+            dedup.append((verts, tex, None, bones))
+    for verts, tex, idx, bones in dedup:
         texb = tex.encode()
-        out += struct.pack('<III', len(verts), len(verts), len(texb))
+        out += struct.pack('<III', len(verts), len(idx) if idx is not None else len(verts), len(texb))
         out += texb
         for p, n, uv, c in verts:
             out += struct.pack('<11f', p[0],p[1],p[2], n[0],n[1],n[2], uv[0],uv[1], c[0],c[1],c[2])
-        for i in range(len(verts)):
+        for i in (idx if idx is not None else range(len(verts))):
             out += struct.pack('<I', i)
     if rig:
         bones = rig.get('bones') or []
@@ -811,12 +838,12 @@ def make_emd(submeshes, rig=None):
         # table (0 = unskinned / no skinning block present in the file).
         if rig.get('skin'):
             out += b'SKIN' + struct.pack('<I', len(submeshes))
-            for sm in submeshes:
-                verts = sm[0]
-                bi = sm[2] if len(sm) > 2 and sm[2] is not None else None
-                out += struct.pack('<I', len(verts))
-                for i in range(len(verts)):
-                    out += struct.pack('<H', bi[i] if bi is not None else 0)
+            for si in range(len(submeshes)):
+                # bone index per WRITTEN vertex (deduped layout carries its own bone table)
+                dverts, _dtex, _didx, dbon = dedup[si]
+                out += struct.pack('<I', len(dverts))
+                for i in range(len(dverts)):
+                    out += struct.pack('<H', 0 if not dbon else int(dbon[i]))
         anims = rig.get('anims') or []
         out += b'ANIM' + struct.pack('<I', len(anims))
         for an in anims:
@@ -2419,6 +2446,18 @@ def main():
     gen('tex/rubber_dark.etx',    gen_tex.tex_rubber(128), (128, 128))
     gen('tex/car_paint.etx',      gen_tex.tex_car_paint(128), (128, 128))
     # foliage: opaque crown mass + two alpha cards (conifer spray / broadleaf cluster)
+    # gun / hands / cloth materials for the v2 weapon models and view-model arms
+    gen('tex/gun_steel.etx',      gen_tex.tex_gun_steel(256), (256, 256))
+    gen('tex/gun_blued.etx',      gen_tex.tex_gun_blued(256), (256, 256))
+    gen('tex/gun_polymer.etx',    gen_tex.tex_gun_polymer(256), (256, 256))
+    gen('tex/gun_polymer_tan.etx', gen_tex.tex_gun_polymer_tan(256), (256, 256))
+    gen('tex/gun_wood.etx',       gen_tex.tex_gun_wood(256), (256, 256))
+    gen('tex/gun_camo.etx',       gen_tex.tex_gun_camo(256), (256, 256))
+    gen('tex/skin.etx',           gen_tex.tex_skin(256), (256, 256))
+    gen('tex/glove_black.etx',    gen_tex.tex_glove_black(256), (256, 256))
+    gen('tex/uniform_urban.etx',  gen_tex.tex_uniform_urban(256), (256, 256))
+    gen('tex/sweater_green.etx',  gen_tex.tex_sweater_green(256), (256, 256))
+    gen('tex/camo_sleeve.etx',    gen_tex.tex_camo_sleeve(256), (256, 256))
     gen('tex/foliage_leaf.etx',   gen_tex.tex_foliage_dense(256, 5, (58, 104, 44)), (256, 256))
     gen('tex/foliage_needles.etx', gen_tex.tex_foliage_needles(256, 4), (256, 256))
     gen('tex/foliage_conifer.etx', gen_tex.tex_foliage(256, 'conifer', 5), (256, 256))
@@ -2459,8 +2498,16 @@ def main():
         wname, wcls = row[0], row[1]
         subs, anch = gm.weapon_emd(wname, wcls, row)
         slug = wname.lower().replace(' ', '_').replace('.', '')
-        assets['models/weapon_' + slug + '.emd'] = make_emd(subs)
-        attach_anchors[wname] = anch
+        # v2 detailed multi-material model (bones + clips) drives the first-person view;
+        # the old single-material mesh stays as the WorldWeapon model for dropped guns
+        # until the physics-side naming is switched over.
+        vsubs, vanch, vrig = gm.vmodel_emd(wname, wcls, row)
+        assets['models/weapon_' + slug + '.emd'] = make_emd(vsubs, rig=vrig)
+        attach_anchors[wname] = vanch
+    # view-model hands (bound to the weapon skeleton: hand_r / hand_l)
+    for arm_skin in ('marine', 'desert', 'dark'):
+        asubs, arig = gm.arms_emd(arm_skin)
+        assets['models/c_arms_' + arm_skin + '.emd'] = make_emd(asubs, rig=arig)
     # keep the old class names as aliases so older maps/saves still resolve
     for cls in ('pistol','machine_pistol','pdw','assault_rifle','shotgun','sniper','lmg','launcher'):
         assets.setdefault('models/weapon_'+cls+'.emd', weapon_model(cls))

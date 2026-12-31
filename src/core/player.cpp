@@ -133,6 +133,7 @@ bool Player::reload(const WeaponLibrary& lib) {
     if (res <= 0) return false;
     reloading = true;
     reloadTimer = d->reloadTime;
+    reloadAnimLen = d->reloadTime;
     // Reload sounds fire from update() at the right moments (mag out / mag in / bolt rack).
     reloadStartSound = true;
     reloadEndSound = true;
@@ -228,6 +229,7 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
     }
     w->magAmmo--;
     fireCooldown = 60.0f / float(d->fireRateRPM);
+    fireAnimT = 0.0f;
     WeaponLibrary::Effective eff = lib.effective(*w);
     Camera c = camera();
     Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
@@ -304,6 +306,8 @@ void Player::update(float dt, float now, Input& input, World& world,
                     const WeaponLibrary& lib, ParticleSystem* fx, Ballistics& ball,
                     AudioEngine& audio, bool allowInput) {
     fireCooldown = std::max(0.0f, fireCooldown - dt);
+    fireAnimT += dt;
+    viewTime += dt;
     damageFlash = std::max(0.0f, damageFlash - dt * 1.4f);
     recoilPitch = lerpf(recoilPitch, 0.0f, std::min(1.0f, dt * 9.0f));
     recoilYaw = lerpf(recoilYaw, 0.0f, std::min(1.0f, dt * 9.0f));
@@ -684,6 +688,47 @@ bool Player::toggleUnderbarrel(const WeaponLibrary& lib) {
     return true;
 }
 
+void Player::viewPose(const Model* model, std::vector<Mat4>& outWorld) const {
+    if (!model || model->bones.empty()) return;
+    std::vector<Vec3> basePos(model->bones.size());
+    std::vector<Quat> baseRot(model->bones.size());
+    for (size_t i = 0; i < model->bones.size(); ++i) {
+        basePos[i] = model->bones[i].restPos;
+        baseRot[i] = model->bones[i].restRot;
+    }
+    auto applyClip = [&](const Animation* an, float t, float weight) {
+        if (!an || weight <= 0.0f) return;
+        std::vector<Vec3> p; std::vector<Quat> r;
+        model->samplePose(*an, t, p, r);
+        for (size_t i = 0; i < basePos.size() && i < p.size(); ++i) {
+            basePos[i] = glm::mix(basePos[i], p[i], weight);
+            Quat qa = baseRot[i], qb = r[i];
+            if (glm::dot(qa, qb) < 0.0f) qb = -qb;
+            baseRot[i] = glm::normalize(glm::mix(qa, qb, weight));
+        }
+    };
+    // idle sway is the looping base layer
+    if (const Animation* aIdle = model->findAnim("idle")) applyClip(aIdle, viewTime, 1.0f);
+    if (reloading) {
+        if (const Animation* aReload = model->findAnim("reload"); aReload && reloadAnimLen > 0.01f) {
+            // the clip is authored for 2.0 s; stretch it to the weapon's actual reload time
+            float played = std::max(0.0f, reloadAnimLen - reloadTimer);
+            float t = played * (aReload->duration / reloadAnimLen);
+            float fade = std::min(1.0f, std::min(played / 0.14f, reloadTimer / 0.14f));
+            applyClip(aReload, t, fade);
+        }
+    }
+    // fire kick: one-shot, re-triggered by fire() (fireAnimT reset there, advanced in update)
+    if (const Animation* aFire = model->findAnim("fire"); aFire && fireAnimT >= 0.0f && fireAnimT <= aFire->duration)
+        applyClip(aFire, fireAnimT, reloading ? 0.35f : 1.0f);
+    if (const Animation* aMelee = model->findAnim("melee"); aMelee && meleeTimer > 0.0f) {
+        float played = 0.35f - meleeTimer;
+        float t = std::min(aMelee->duration, played * (aMelee->duration / 0.35f));
+        applyClip(aMelee, t, 1.0f);
+    }
+    model->poseToWorld(basePos, baseRot, outWorld);
+}
+
 void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& tex,
                              const WeaponLibrary& lib, float aspect) const {
     WeaponInstance* w = const_cast<Player*>(this)->active();
@@ -785,8 +830,32 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     // Sprinting: the weapon is canted down and away from the centre.
     if (sprinting) vm = vm * glm::rotate(Mat4(1.0f), 0.22f, Vec3(0, 1, 0)) * glm::rotate(Mat4(1.0f), 0.10f, Vec3(1, 0, 0));
 
+    // --- v2 view-model pose: the skeleton's own clips drive the gun mesh (and the hands
+    // model, which is bound to the same bone names). Idle is the looping base; reload
+    // replaces it while reloading; fire and melee are short one-shot clips on top.
+    std::vector<Mat4> poseWorld;
+    const bool skinned = model && !model->bones.empty() && model->submeshes[0].skinned();
+    if (skinned) viewPose(model, poseWorld);
+
+    // v2 models carry real materials (mid-tone textures), so the view-model tint stays near
+    // 1.0 instead of the 1.42 boost the old vertex-coloured meshes needed.
     if (model) {
-        models.draw(model, vm, Color(1.42f, 1.42f, 1.48f, 1));
+        if (skinned && poseWorld.size() == model->bones.size()) {
+            models.drawPose(model, poseWorld, vm, Color(1.06f, 1.06f, 1.10f, 1));
+            // Hands: c_arms_<skin>.emd carries the view model's bone names, so the same pose
+            // puts each hand on this weapon's grip / handguard.
+            const Model* arms = models.load("models/c_arms_marine.emd");
+            if (arms && !arms->bones.empty()) {
+                std::vector<Mat4> aw(arms->bones.size(), Mat4(1.0f));
+                for (size_t i = 0; i < arms->bones.size(); ++i) {
+                    const int gb = model->findBone(arms->bones[i].name);
+                    if (gb >= 0 && size_t(gb) < poseWorld.size()) aw[i] = poseWorld[size_t(gb)];
+                }
+                models.drawPose(arms, aw, vm, Color(1.0f, 1.0f, 1.0f, 1));
+            }
+        } else {
+            models.draw(model, vm, Color(1.42f, 1.42f, 1.48f, 1));
+        }
     } else {
         r.drawBoxModel(Vec3(0, 0, 0), Vec3(0.06f, 0.09f, len), vm, Color(0.22f, 0.24f, 0.26f));
     }

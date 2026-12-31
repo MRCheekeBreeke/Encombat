@@ -1536,6 +1536,14 @@ void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftV
     tris_.push_back(t);
 }
 
+// Sub-pixel edge tolerance: the barycentric weights are stepped incrementally along a
+// span (w0 += dW0dx ...), and float drift makes edge-sharing pixels fail both triangles'
+// "w >= 0" test, leaving 1-px crack lines through thin geometry (the view-model forearms
+// showed rows of dark dashes where background leaked through the sleeve). Accepting a
+// tiny negative weight closes the cracks; overlapping pixels are resolved by the depth
+// test that already guards every write.
+static const float kEdgeEps = 1.0e-4f;
+
 void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const SoftVert& a = t.v[0];
     const SoftVert& b = t.v[1];
@@ -1603,11 +1611,17 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
             const double px0 = double(bxl) + 0.5;
             const double w0r = w0row, w1r = w1row;
             const double dx0 = double(dW0dx), dx1 = double(dW1dx);
+            // Pixel centres sit at xi + 0.5: an edge with weight v(x) = v0 + d*(q - px0)
+            // is non-negative for q >= x (d > 0) / q <= x (d < 0), i.e. xi >= x - 0.5.
+            // Using ceil(x)/floor(x) here skipped the boundary pixel on the left edge, so
+            // adjacent triangles both dropped it and the frame got 1-px crack columns
+            // through thin view-model geometry. Both sides are widened to be safe; the
+            // per-pixel weight test below is the actual gate.
             auto clip = [&](double v, double d) {
                 if (std::abs(d) < 1e-14) { if (v < 0.0) { xl = bxr + 1; } return; }
                 double x = px0 - v / d;
-                if (d > 0) { double cc = std::ceil(x); if (cc > xl) xl = (cc > double(bxr)) ? bxr + 1 : int(cc); }
-                else       { double ff = std::floor(x); if (ff < xr) xr = (ff < double(bxl)) ? bxl - 1 : int(ff); }
+                if (d > 0) { double cc = std::ceil(x - 0.5) - 1.0; if (cc > xl) xl = (cc > double(bxr)) ? bxr + 1 : int(cc); }
+                else       { double ff = std::floor(x - 0.5) + 1.0; if (ff < xr) xr = (ff < double(bxl)) ? bxl - 1 : int(ff); }
             };
             clip(w1r, dx1);
             clip(w0r, dx0);
@@ -1626,7 +1640,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                 // buffer untouched so nothing is occluded by the shadow volume.
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                    if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
                         dst[0] = uint8_t(dst[0] * tR);
                         dst[1] = uint8_t(dst[1] * tG);
                         dst[2] = uint8_t(dst[2] * tB);
@@ -1638,7 +1652,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                 // Fast path: no blending, no alpha fetch, straight opaque store.
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                    if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
                         if (t.twoSided && pix) {
                             // Foliage card: cut out the transparent texels (same rule as the
                             // GL shader's discard) so the sprite holds its silhouette instead
@@ -1695,7 +1709,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
             } else {
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                    if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
                         if (!t.additive) zbuf_[zi] = z;
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
                         if (pix) {

@@ -151,6 +151,36 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
         std::memcpy(sm.indices.data(), raw.data() + p, ic * 4); p += ic * 4;
         m.submeshes.push_back(std::move(sm));
     }
+    // Indexed submeshes (deduplicated vertex+index buffers from the packer) are expanded
+    // back into the flat triangle lists the renderer draws, keeping the bone table aligned:
+    // the SKIN block that follows indexes the deduplicated vertex list, so the expansion
+    // happens right after it is read.
+    auto expandIndexed = [&]() {
+        for (auto& sm : m.submeshes) {
+            if (sm.indices.size() == sm.verts.size()) continue;    // already flat
+            if (sm.indices.empty() || sm.boneIdx.size() != sm.verts.size()) {
+                // cannot expand safely without a bone table: fall back to identity order
+                sm.indices.resize(sm.verts.size());
+                for (size_t i = 0; i < sm.indices.size(); ++i) sm.indices[i] = uint32_t(i);
+                continue;
+            }
+            std::vector<uint16_t> nb(sm.indices.size());
+            std::vector<Vertex> nv(sm.indices.size());
+            for (size_t i = 0; i < sm.indices.size(); ++i) {
+                uint32_t k = sm.indices[i];
+                if (k >= sm.verts.size()) k = 0;
+                nv[i] = sm.verts[k];
+                nb[i] = sm.boneIdx[k];
+            }
+            sm.verts.swap(nv);
+            sm.boneIdx.swap(nb);
+            sm.indices.resize(sm.verts.size());
+            for (size_t i = 0; i < sm.indices.size(); ++i) sm.indices[i] = uint32_t(i);
+        }
+    };
+    bool anyIndexed = false;
+    for (auto& sm : m.submeshes) if (sm.indices.size() != sm.verts.size() && !sm.indices.empty()) anyIndexed = true;
+
     // ---- optional version-2 blocks: skeleton, skinning, animations --------------------
     if (p + 8 <= raw.size() && std::memcmp(raw.data() + p, "BONE", 4) == 0) {
         p += 4;
@@ -189,6 +219,7 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
             }
         }
     }
+    if (anyIndexed) expandIndexed();
     if (p + 8 <= raw.size() && std::memcmp(raw.data() + p, "ANIM", 4) == 0) {
         p += 4;
         uint32_t na = 0; std::memcpy(&na, raw.data() + p, 4); p += 4;

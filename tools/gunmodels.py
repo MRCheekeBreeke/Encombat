@@ -669,9 +669,9 @@ ANCHOR_ORDER = ('muzzle', 'optic', 'mag', 'grip', 'underbarrel')
 
 
 def anchors_str(name, cls, row):
-    """Serialised per-weapon mount points for the Lua weapon definition."""
-    _g, anchors, _z = build_weapon(name, cls, row)
-    return '|'.join('%s:%.4f,%.4f,%.4f' % ((k,) + tuple(anchors[k])) for k in ANCHOR_ORDER)
+    """Serialised per-weapon mount points for the Lua weapon definition (v2 model anchors)."""
+    _m, anchors, _rig, _meta = build_vmodel(name, cls, row)
+    return '|'.join('%s:%.4f,%.4f,%.4f' % ((k,) + tuple(anchors[k])) for k in ('muzzle', 'optic', 'mag', 'grip', 'underbarrel'))
 
 
 # ---------------------------------------------------------------- attachments
@@ -1192,8 +1192,8 @@ def build_vmodel(name, cls, row, lod=False):
         'bolt': (0.0, bolt_y, bolt_z),
         'trigger': (0.0, -rh * 0.9, grip_z + 0.03),
         'mag': (0.0, -rh * 0.95, mag_z),
-        'hand_r': (0.0, -rh * 0.9 - 0.06, grip_z - 0.02),
-        'hand_l': (0.0, fore_y - 0.035, fore_z),
+        'hand_r': (0.0, -rh * 0.86 - 0.052, grip_z - 0.012),
+        'hand_l': (0.0, fore_y, fore_z),
     }
     rig = _vmodel_rig(rest)
     rig['anims'] = _vmodel_anims((0, 0, 0), bolt_z, bolt_y, -rh * 0.95,
@@ -1305,115 +1305,210 @@ def _finger(m, base, limbs, mat, bone, r0=0.0072, bend_z=0.0, bend_x=0.0, cream=
         m.box((x, y + 0.004, z + 0.004), (0.0075, 0.0016, 0.010), 0.0006, 'skin' if mat != 'skin' else 'skin')
 
 
-def _forearm(m, rings, mat, bone, segs=16):
-    """Lofted forearm/sleeve: rings = [(x, y, z, r), ...] along the limb axis."""
+# UV tiles per metre for the sleeve/hand materials.  The view-model forearm is ~30 px
+# wide for a 76 mm diameter (~370 px/m) on a 1280-wide frame, so the gun-part default of
+# 4-5 tiles/m (256 texels per tile -> >1000 texels/m) oversampled the camo 3x across the
+# limb: point-sampled by the software path, the camo's thin fingers aliased into 1-px
+# dark dashes.  <1 tile/m keeps the texel density at or below one texel per pixel.
+ARM_UVK = {'urban': 2.4, 'camo': 2.4, 'camo_tan': 2.4, 'sweater': 2.0,
+           'skin': 2.2, 'skin_tan': 2.2, 'skin_dark': 2.2,
+           'glove': 2.6, 'glove_tan': 2.6}
+
+
+def _limb(m, rings, mat, bone, segs=16):
+    """Loft a tube through 3D centreline rings [(x, y, z, r), ...].
+
+    Every ring is emitted in the plane PERPENDICULAR to the local tangent, with a frame
+    parallel-transported along the path.  The earlier version stacked the rings in XY at
+    fixed z: fine for a limb pointing along Z, but the forearms drop down, forward and
+    outward, so consecutive rings sat almost in the same plane, cut through each other and
+    folded the sleeve surface into sliver triangles -- which sampled stray dark camo
+    texels and showed up as dark streaks running down the arm."""
     col = gp.MATS[mat][1]
-    uvs = gp.MATS[mat][2]
-    tris = []
-    prev = None
-    for ri, (x, y, z, rr) in enumerate(rings):
-        ring = []
+    uvs = ARM_UVK.get(mat, gp.MATS[mat][2])
+    n = len(rings)
+
+    def sub3(a, b):
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    def dot3(a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    # tangents + parallel-transported frames
+    frames = []
+    prev_u = None
+    for i, (x, y, z, r) in enumerate(rings):
+        if i == 0:
+            t = sub3(rings[1], rings[0])
+        elif i == n - 1:
+            t = sub3(rings[-1], rings[-2])
+        else:
+            t = sub3(rings[i + 1], rings[i - 1])
+        T = mg._norm(t)
+        ref = (0.0, 0.0, 1.0) if abs(T[2]) < 0.9 else (1.0, 0.0, 0.0)
+        if prev_u is not None:
+            u = sub3(prev_u, (T[0] * dot3(prev_u, T), T[1] * dot3(prev_u, T), T[2] * dot3(prev_u, T)))
+            if dot3(u, u) < 1e-8:
+                u = cross(ref, T)
+        else:
+            u = cross(ref, T)
+        U = mg._norm(u)
+        V = mg._norm(cross(T, U))
+        prev_u = U
+        frames.append((U, V))
+
+    ringpts = []
+    for i, (x, y, z, r) in enumerate(rings):
+        U, V = frames[i]
+        pts = []
         for si in range(segs + 1):
             a = si / float(segs) * math.pi * 2.0
-            # slightly flattened ellipse, limbs are not perfect cylinders
-            ring.append((x + math.cos(a) * rr * 1.10, y + math.sin(a) * rr * 0.96, z))
-        if prev is not None:
-            x0, y0, z0, r0_ = rings[ri - 1]
-            for si in range(segs):
-                p00, p01 = prev[si], prev[si + 1]
-                p10, p11 = ring[si], ring[si + 1]
-                def nn(p, cx, cy, cz):
-                    return mg._norm((p[0] - cx, p[1] - cy, p[2] - cz))
-                n00 = nn(p00, x0, y0, z0); n01 = nn(p01, x0, y0, z0)
-                n10 = nn(p10, x, y, z); n11 = nn(p11, x, y, z)
-                u0 = si / float(segs) * 2.0 * math.pi * rr * 5.0
-                u1 = (si + 1) / float(segs) * 2.0 * math.pi * rr * 5.0
-                tris += mg._tri(p00, p10, p11, n00, n10, n11,
-                                (u0, z0 * 5.0), (u0, z * 5.0), (u1, z * 5.0), col)
-                tris += mg._tri(p00, p11, p01, n00, n11, n01,
-                                (u0, z0 * 5.0), (u1, z * 5.0), (u1, z0 * 5.0), col)
-        prev = ring
+            ca, sa = math.cos(a) * 1.10, math.sin(a) * 0.96   # flattened ellipse
+            pts.append((x + (U[0] * ca + V[0] * sa) * r,
+                        y + (U[1] * ca + V[1] * sa) * r,
+                        z + (U[2] * ca + V[2] * sa) * r))
+        ringpts.append(pts)
+
+    # V from the real arc length so the fabric doesn't stretch round the bend
+    arc = [0.0]
+    for i in range(1, n):
+        d = sub3(rings[i][:3], rings[i - 1][:3])
+        arc.append(arc[-1] + math.sqrt(dot3(d, d)))
+
+    def nrm(a, U, V):
+        c, sn = math.cos(a), math.sin(a)
+        return mg._norm((U[0] * c + V[0] * sn, U[1] * c + V[1] * sn, U[2] * c + V[2] * sn))
+
+    tris = []
+    for i in range(1, n):
+        r0, r1 = rings[i - 1][3], rings[i][3]
+        U0, V0 = frames[i - 1]
+        U1, V1 = frames[i]
+        prev, ring = ringpts[i - 1], ringpts[i]
+        v0, v1 = arc[i - 1] * uvs, arc[i] * uvs
+        for si in range(segs):
+            a0 = si / float(segs) * math.pi * 2.0
+            a1 = (si + 1) / float(segs) * math.pi * 2.0
+            p00, p01 = prev[si], prev[si + 1]
+            p10, p11 = ring[si], ring[si + 1]
+            n00 = nrm(a0, U0, V0); n01 = nrm(a1, U0, V0)
+            n10 = nrm(a0, U1, V1); n11 = nrm(a1, U1, V1)
+            ua0, ua1 = a0 * r0 * uvs, a1 * r0 * uvs
+            ub0, ub1 = a0 * r1 * uvs, a1 * r1 * uvs
+            tris += mg._tri(p00, p10, p11, n00, n10, n11,
+                            (ua0, v0), (ub0, v1), (ub1, v1), col)
+            tris += mg._tri(p00, p11, p01, n00, n11, n01,
+                            (ua0, v0), (ub1, v1), (ua1, v0), col)
     m.add(tris, mat, bone=bone)
 
 
-def _cuff(m, ring, mat, bone, segs=16, bulge=1.18, width=0.026):
-    """A sleeve cuff: a short flared ring around the wrist."""
-    x, y, z, rr = ring
-    _forearm(m, [(x * 0.94, y * 0.94, z - 0.006, rr * 1.02),
-                 (x, y, z + 0.004, rr * bulge),
-                 (x * 1.03, y * 1.03, z + width, rr * bulge * 0.98),
-                 (x * 1.05, y * 1.05, z + width + 0.006, rr * 1.04)], mat, bone, segs)
+def _cuff(m, r0, r1, mat, bone, segs=16, margin=0.006):
+    """Turned-back sleeve cuff: a short flared band hugging the sleeve.
+
+    Built from the two sleeve rings it spans (r0 -> r1) and always left `margin` wider
+    than the sleeve *at the same point along the axis*.  The previous version scaled a
+    single ring radius, so its last band dipped inside the already-widening sleeve: the
+    two camo surfaces interleaved per pixel and sampled different texels, which read as
+    dark dashes running down the forearm."""
+    x0, y0, z0, a0 = r0
+    x1, y1, z1, a1 = r1
+    dx, dy, dz = _axis(r0, r1)
+    L = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) or 1.0
+
+    def at(t, extra):
+        """Ring t metres along the axis, matching the sleeve's own radius + extra."""
+        f = max(0.0, min(1.0, t / L))
+        return (x0 + dx * t, y0 + dy * t, z0 + dz * t,
+                a0 + (a1 - a0) * f + extra)
+
+    _limb(m, [at(-0.004, margin - 0.002),
+              at(0.003, margin),
+              at(0.013, margin + 0.002),
+              at(0.019, margin - 0.001)],
+          mat, bone, segs)
+
+
+def _axis(a, b):
+    """Unit vector from ring point a to b (the forearm's local direction)."""
+    d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    l = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) or 1.0
+    return (d[0] / l, d[1] / l, d[2] / l)
 
 
 def _arm_hand_r(m, sk, bone):
-    """Right hand wrapped around the pistol grip.  Bone-local: the bone sits at the grip
-    centre, +X right, +Y up, -Z forward. The grip is ~0.032 wide (x -0.016..0.016) and its
-    front/back straps run z -0.02..+0.03, so the palm rides the right side and the fingers
-    close across the front strap."""
+    """Right hand wrapped around the pistol grip, authored in the hand bone's LOCAL frame
+    (origin = the grip pivot on the weapon). The grip volume, relative to that pivot, is
+    roughly x -0.016..0.016, y -0.058..0.052, z -0.054..0.016 (front strap at z = -0.054)."""
     skin, glove, sleeve = sk['skin'], sk['glove'], sk['sleeve']
     m.bone(bone)
-    # --- heel of the hand + backstrap -----------------------------------------------
-    m.boxr((0.020, 0.002, 0.026), (0.020, 0.078, 0.040), 0.08, 0.0, 0.0, 0.010, skin)
-    m.boxr((0.026, 0.004, 0.024), (0.014, 0.062, 0.034), 0.08, 0.0, 0.0, 0.008, glove_i(glove))  # padded back
-    m.boxr((-0.014, 0.006, 0.020), (0.016, 0.052, 0.036), 0.18, 0.0, 0.10, 0.008, glove_i(glove))  # palm pad
-    # --- four fingers across the front strap --------------------------------------------
-    base_y = [0.036, 0.016, -0.004, -0.024]
-    lens = [0.024, 0.026, 0.025, 0.021]
+    # --- back of the hand on the right side of the grip, heel behind the backstrap ----
+    m.boxr((0.030, -0.002, -0.008), (0.024, 0.084, 0.062), 0.05, 0.0, 0.0, 0.010, glove)
+    m.boxr((0.034, 0.002, -0.014), (0.014, 0.060, 0.040), 0.05, 0.0, 0.0, 0.007, glove)
+    m.boxr((0.020, -0.004, -0.050), (0.020, 0.070, 0.016), 0.08, 0.0, 0.0, 0.006, skin)   # palm
+    # --- four fingers: forward past the front strap, then curled left onto the far side --
+    base_y = [0.030, 0.010, -0.010, -0.028]
     for k in range(4):
-        y = base_y[k]; L = lens[k]; r = 0.0074 - k * 0.0004
-        base = (0.024, y, 0.010)
-        limbs = [(-0.004, 0.0, -L, r),                    # across the front strap
-                 (-L * 0.95, 0.0, -L * 0.30, r * 0.94),   # curl inboard
-                 (-L * 0.72, 0.0, L * 0.44, r * 0.86)]    # wrap onto the left side
-        _finger(m, base, limbs, glove_i(glove), bone)
-    # --- thumb along the left side of the grip -------------------------------------------
-    _finger(m, (-0.026, 0.040, 0.026),
-            [(0.002, 0.014, -0.020, 0.0090), (0.004, 0.020, -0.016, 0.0082),
-             (0.002, 0.012, -0.012, 0.0074)], glove_i(glove), bone)
-    # --- wrist + forearm (bare wrist, then sleeve) ---------------------------------------
-    rings = [(0.006, -0.018, 0.006, 0.028),
-             (0.014, -0.040, 0.040, 0.030),
-             (0.024, -0.066, 0.084, 0.034),
-             (0.036, -0.094, 0.136, 0.038),
-             (0.048, -0.120, 0.192, 0.042)]
-    _forearm(m, rings[:3], skin, bone)
-    _cuff(m, rings[2], sleeve, bone)
-    _forearm(m, [(0.024, -0.066, 0.086, 0.036), (0.036, -0.094, 0.138, 0.041),
-                 (0.048, -0.120, 0.194, 0.045), (0.058, -0.140, 0.244, 0.049)], sleeve, bone)
+        y = base_y[k]; r = 0.0072 - k * 0.0005
+        _finger(m, (0.026, y, -0.040),
+                [(-0.002, 0.0, -0.026, r),                    # forward past the front strap
+                 (-0.020, 0.0, -0.010, r * 0.94),             # curl inboard round the corner
+                 (-0.022, 0.0, 0.016, r * 0.86)], glove, bone)  # onto the left side
+    # --- thumb along the left side of the grip, pointing up-forward --------------------
+    _finger(m, (-0.026, 0.036, -0.012),
+            [(0.002, 0.008, 0.020, 0.0088), (0.004, 0.012, 0.016, 0.0080),
+             (0.002, 0.008, 0.012, 0.0072)], glove, bone)
+    # --- wrist + forearm: drops down-right out of the bottom of the frame.  The sleeve is
+    # built on the SAME centreline with a ring 4 mm wider than the skin, so the two never
+    # intersect (overlapping rings made the skin poke through as orange speckles).
+    R = [(0.018, -0.026, 0.030, 0.024),
+         (0.026, -0.056, 0.044, 0.026),
+         (0.036, -0.100, 0.060, 0.029),
+         (0.048, -0.170, 0.086, 0.032),
+         (0.060, -0.260, 0.124, 0.035),
+         (0.070, -0.360, 0.170, 0.037),
+         (0.078, -0.460, 0.220, 0.038)]
+    _limb(m, R[:2], skin, bone)                          # bare wrist
+    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.004),
+          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.004), sleeve, bone)
+    _limb(m, [(x, y, z, r + 0.004) for (x, y, z, r) in R[1:]], sleeve, bone)
     return m
 
 
 def _arm_hand_l(m, sk, bone):
-    """Left hand cupping the handguard from below.  Bone-local: bone sits under the
-    handguard; the handguard bottom is 0.032 above it.  Palm under, fingers over the
-    left side, thumb on the near side."""
+    """Left hand cupping the handguard from below. Local frame origin = under the handguard
+    (the handguard's bottom face is the y = 0 plane here)."""
     skin, glove, sleeve = sk['skin'], sk['glove'], sk['sleeve']
     m.bone(bone)
-    m.boxr((-0.004, 0.004, 0.000), (0.050, 0.022, 0.092), 0.04, 0.0, -0.20, 0.010, glove_i(glove))
-    m.boxr((-0.018, 0.010, 0.002), (0.020, 0.018, 0.076), 0.04, 0.0, -0.22, 0.008, skin)
+    # palm pressed up against the handguard underside
+    m.boxr((-0.002, -0.012, 0.000), (0.048, 0.024, 0.088), 0.03, 0.0, -0.16, 0.010, glove)
+    m.boxr((-0.016, -0.010, 0.004), (0.020, 0.020, 0.072), 0.03, 0.0, -0.18, 0.007, skin)
+    # fingers curling up the left side
     for k in range(4):
-        zz = -0.034 + k * 0.023
-        r = 0.0076 - k * 0.0004
-        _finger(m, (-0.022, 0.010, zz),
-                [(-0.008, 0.012, 0.001, r), (-0.001, 0.016, -0.002, r * 0.95),
-                 (0.005, 0.012, -0.003, r * 0.88)], glove_i(glove), bone)
-    _finger(m, (-0.030, 0.020, 0.036),
-            [(-0.004, 0.010, -0.018, 0.0092), (-0.001, 0.008, -0.018, 0.0084),
-             (0.002, 0.004, -0.012, 0.0076)], glove_i(glove), bone)
-    rings = [(-0.006, -0.010, 0.004, 0.029),
-             (-0.024, -0.034, 0.044, 0.032),
-             (-0.046, -0.062, 0.092, 0.037),
-             (-0.070, -0.090, 0.146, 0.041),
-             (-0.092, -0.114, 0.204, 0.045)]
-    _forearm(m, rings[:3], skin, bone)
-    _cuff(m, rings[2], sleeve, bone)
-    _forearm(m, [(-0.046, -0.062, 0.094, 0.039), (-0.070, -0.090, 0.148, 0.044),
-                 (-0.092, -0.114, 0.206, 0.048), (-0.110, -0.132, 0.252, 0.052)], sleeve, bone)
+        zz = -0.030 + k * 0.022
+        r = 0.0072 - k * 0.0004
+        _finger(m, (-0.018, -0.008, zz),
+                [(-0.010, 0.010, 0.001, r), (-0.002, 0.020, -0.002, r * 0.95),
+                 (0.006, 0.014, -0.003, r * 0.88)], glove, bone)
+    # thumb on the near side pointing forward
+    _finger(m, (-0.028, 0.002, 0.032),
+            [(-0.004, 0.008, -0.018, 0.0088), (-0.001, 0.008, -0.018, 0.0080),
+             (0.002, 0.004, -0.012, 0.0072)], glove, bone)
+    # wrist + forearm dropping down-left out of the frame (same centreline trick as the right)
+    R = [(-0.006, -0.026, 0.016, 0.024),
+         (-0.018, -0.056, 0.026, 0.026),
+         (-0.032, -0.100, 0.036, 0.029),
+         (-0.048, -0.170, 0.056, 0.032),
+         (-0.064, -0.260, 0.084, 0.035),
+         (-0.078, -0.360, 0.118, 0.037),
+         (-0.090, -0.460, 0.152, 0.038)]
+    _limb(m, R[:2], skin, bone)
+    _cuff(m, (R[1][0], R[1][1], R[1][2], R[1][3] + 0.004),
+          (R[2][0], R[2][1], R[2][2], R[2][3] + 0.004), sleeve, bone)
+    _limb(m, [(x, y, z, r + 0.004) for (x, y, z, r) in R[1:]], sleeve, bone)
     return m
-
-
-def glove_i(glove):
-    return glove
 
 
 ARMS_SKINS = {
@@ -1433,26 +1528,16 @@ ARM_PIVOT_L = (0.0, 0.0, 0.0)
 
 def arms_emd(skin='marine'):
     """Build a c_arms_* model (hands + forearms bound to the view-model skeleton).
-    Geometry is in weapon space; the two hand bones use the view model's names and rest
-    pivots so ModelManager::drawPose(arms, weaponBoneWorld, vm) puts the hands on the gun.
+    Geometry is authored in each hand bone's LOCAL frame and every arm bone rests at the
+    origin (identity inverse bind), so ModelManager::drawPose(arms, gunBoneWorld, vm) with
+    the VIEW MODEL's hand bone matrices drops each hand exactly onto that weapon's grip and
+    handguard (the gun skeleton's hand bones sit at the grip / fore-end pivots).
     Returns (submeshes_with_bones, rig)."""
     sk = ARMS_SKINS.get(skin, ARMS_SKINS['marine'])
     m = gp.Mesh()
     _arm_hand_r(m, sk, ARMS_BONE_R)
     _arm_hand_l(m, sk, ARMS_BONE_L)
-    # _arm_hand_r/_arm_hand_l author around the local origin; lift to weapon space
     subs = m.submeshes(with_bones=True)
-    baked = []
-    for tris, tex, bones in subs:
-        nt = []
-        for (p, n, uv, c), b in zip(tris, bones):
-            pv = ARM_PIVOT_R if b == ARMS_BONE_R else ARM_PIVOT_L
-            nt.append(((p[0] + pv[0], p[1] + pv[1], p[2] + pv[2]), n, uv, c))
-        baked.append((nt, tex, bones))
-    bones = []
-    for i, nm in enumerate(BONE_NAMES):
-        pos = ARM_PIVOT_R if nm == 'hand_r' else (ARM_PIVOT_L if nm == 'hand_l' else (0.0, 0.0, 0.0))
-        par = 0 if i in (ARMS_BONE_R, ARMS_BONE_L) else -1
-        bones.append((nm, par, pos, (0.0, 0.0, 0.0, 1.0)))
+    bones = [(nm, -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)) for nm in BONE_NAMES]
     rig = dict(bones=bones, skin=True, anims=[])
-    return baked, rig
+    return subs, rig

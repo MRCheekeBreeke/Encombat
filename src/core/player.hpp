@@ -42,6 +42,10 @@ struct Player {
     bool sprinting = false, ads = false, reloading = false;
     float reloadTimer = 0, fireCooldown = 0, recoilPitch = 0, recoilYaw = 0;
     float adsBlend = 0, bobPhase = 0, meleeTimer = 0;
+    // --- view-model animation state (v2 skeleton clips: idle/fire/reload/melee)
+    float viewTime = 0.0f;         // continuous clock for the looping idle sway
+    float fireAnimT = -1.0f;       // >= 0 while the fire clip plays (reset by fire(), advanced in update)
+    float reloadAnimLen = 1.0f;    // length of the current reload, for clip normalisation
     // --- sprint stamina (Shift): a finite sprint pool. Sprinting drains it, standing/walking
     // refills it; at zero the player is exhausted and has to wait for a partial refill before
     // sprinting again (hysteresis so it does not stutter on the boundary).
@@ -115,6 +119,9 @@ struct Player {
                 class AudioEngine& audio, bool allowInput);
     void renderViewModel(class Renderer& r, class ModelManager& models, class TextureManager& tex,
                          const WeaponLibrary& lib, float screenAspect) const;
+    // Samples the view-model clip stack (idle base; reload replaces; fire/melee on top) into
+    // per-bone model-space matrices for `model`.
+    void viewPose(const class Model* model, std::vector<Mat4>& outWorld) const;
     Camera camera() const;
     float eyeHeight() const;
     // Collision capsule height for the current stance (full body height).
