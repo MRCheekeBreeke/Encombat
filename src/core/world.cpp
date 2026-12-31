@@ -339,6 +339,10 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         if (has("camo_net")) return 2.2f;
         return 2.0f;
     };
+    // Static boxes are batched by texture: a city block has 400+ boxes with six faces each,
+    // which used to be ~2500 separate draws (and, on GL, 2500 vertex-buffer uploads per
+    // frame). Opaque and depth-tested, so the submission order does not matter.
+    r.beginGeoBatch();
     for (auto& b : level_.boxes) {
         if (!b.visible) continue;               // invisible boundary walls
         unsigned tid = b.texture.empty() ? 0 : tex.get(b.texture);
@@ -356,6 +360,7 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
             r.drawBox(b.pos, b.size, tint, tid, tid != 0);
         }
     }
+    r.flushGeoBatch();
     // Static decorative models (trees, vehicles, towers): visual only, no collision.
     // Frustum + distance culling: forest maps have 650+ trees and most of them are behind
     // the camera or far past the fog wall, so skipping them saves hundreds of draws.

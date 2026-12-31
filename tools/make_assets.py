@@ -1905,7 +1905,9 @@ def level_city_block():
     skyline_ring(150, 30, 30, 110)
     skyline_ring(215, 26, 40, 150)
     # outer industrial belt: low warehouse slabs, tank farms, chimneys and radio masts that
-    # fill the gaps between the towers, then a mountain range on the far horizon
+    # fill the gaps between the towers. No mountain backdrop here on purpose: a city block
+    # sits in a basin of buildings, not under alpine ridges - the skyline rings above are
+    # what closes the horizon (mountains stay on the forest / winter / proving maps).
     for i in range(40):
         ang = (i + rnd.uniform(-0.4, 0.4)) / 40.0 * math.pi * 2
         r = 128 + rnd.uniform(-14, 22)
@@ -1920,8 +1922,6 @@ def level_city_block():
         if rnd.random() < 0.35:
             decor.append(deco(x + rnd.uniform(-4, 4), h + 2.0, z + rnd.uniform(-4, 4), 2.0, 4.0, 2.0,
                               'tex/roof_metal.etx', (0.42, 0.44, 0.46)))
-    # distant ridges behind the city (silhouette only, heavily fogged)
-    backdrop_mountains(random.Random(912), 300, 20, 120, 210, scale=(2.6, 4.2), y=-18.0)
     # street lamps around the block: real lamp models with a warm emissive head
     for i in range(16):
         ang = i / 16.0 * math.pi * 2

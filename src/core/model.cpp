@@ -157,23 +157,26 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
     // happens right after it is read.
     auto expandIndexed = [&]() {
         for (auto& sm : m.submeshes) {
-            if (sm.indices.size() == sm.verts.size()) continue;    // already flat
-            if (sm.indices.empty() || sm.boneIdx.size() != sm.verts.size()) {
-                // cannot expand safely without a bone table: fall back to identity order
-                sm.indices.resize(sm.verts.size());
-                for (size_t i = 0; i < sm.indices.size(); ++i) sm.indices[i] = uint32_t(i);
-                continue;
-            }
-            std::vector<uint16_t> nb(sm.indices.size());
+            if (sm.indices.empty() || sm.indices.size() == sm.verts.size()) continue;  // already flat
+            // Indexed submeshes (deduplicated vertex block + index buffer) must be expanded
+            // back to the flat triangle lists the renderer draws. The old code skipped the
+            // expansion whenever there was no bone table, which silently left every SKIN-less
+            // model (mountains, watchtowers, boulders, trees) with only its first
+            // deduplicated vertices and an identity index list: they rendered as a cloud of
+            // disconnected shards. The bone table is optional here - only carry it over when
+            // it is present and aligned with the deduplicated vertex list.
+            const bool hasBones = sm.boneIdx.size() == sm.verts.size();
             std::vector<Vertex> nv(sm.indices.size());
+            std::vector<uint16_t> nb;
+            if (hasBones) nb.resize(sm.indices.size());
             for (size_t i = 0; i < sm.indices.size(); ++i) {
                 uint32_t k = sm.indices[i];
                 if (k >= sm.verts.size()) k = 0;
                 nv[i] = sm.verts[k];
-                nb[i] = sm.boneIdx[k];
+                if (hasBones) nb[i] = sm.boneIdx[k];
             }
             sm.verts.swap(nv);
-            sm.boneIdx.swap(nb);
+            if (hasBones) sm.boneIdx.swap(nb);
             sm.indices.resize(sm.verts.size());
             for (size_t i = 0; i < sm.indices.size(); ++i) sm.indices[i] = uint32_t(i);
         }

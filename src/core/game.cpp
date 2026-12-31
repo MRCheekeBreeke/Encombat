@@ -267,6 +267,18 @@ void Game::beginPlay(const std::string& name) {
     if (name == "city_block") ambSound_ = "snd/amb_city.ews";
     else if (name == "forest_mountain") ambSound_ = "snd/amb_forest.ews";
     else if (name == "winter_base") ambSound_ = "snd/amb_wind.ews";
+    // Pre-decode the ambience bed here (during the loading screen) instead of lazily on the
+    // first gameplay tick: the .ews is deflate-compressed PCM, and decoding it inside
+    // updateAmbience() froze the first second of play for ~15 ms. The same applies to the
+    // common weapon foley so the first shot does not hitch either.
+    audio_.has(ambSound_);
+    for (const char* sfx : {"snd/rifle_556.ews", "snd/pistol_45.ews", "snd/suppressed.ews",
+                            "snd/shell_insert.ews", "snd/mag_out.ews", "snd/mag_in.ews",
+                            "snd/weapon_switch.ews", "snd/dry_fire.ews", "snd/bolt_rack.ews",
+                            "snd/step_concrete1.ews", "snd/step_concrete2.ews", "snd/step_concrete3.ews",
+                            "snd/step_concrete4.ews", "snd/impact_concrete.ews", "snd/hitmarker.ews"}) {
+        audio_.has(sfx);
+    }
     ambTimer_ = 0.2f;
     hud_.setMessage("MAP: " + world_.level().name, now_);
     script_.callHook("on_map_load", {name});
@@ -896,6 +908,9 @@ void Game::render() {
             menus_.renderLoading(r, *txt, now_);
             return;
         }
+        // HUD + menus + console are all 2D quads: one batched stream (one upload, a handful
+        // of draws) instead of one glBufferData + draw call per glyph.
+        r.beginBatch2D();
         hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         particles_.render2D(r, *g_textureManager);
         if (showFps_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
@@ -903,21 +918,26 @@ void Game::render() {
             // Freeze-frame: re-render the pause menu over the last game frame.
             menus_.renderPause(r, *g_textureManager, *txt, now_);
         }
+        r.flushBatches2D();
     } else {
         Camera cam; cam.pos = Vec3(0, 1.7f, 10);
         r.setCamera(cam);
         r.setSky(0);
         r.beginFrame(Color(0.03f,0.04f,0.05f));
         r.endFrame();
+        r.beginBatch2D();
         menus_.render(r, *g_textureManager, *txt, now_);
+        r.flushBatches2D();
     }
     // Console overlay (full window or top strip). Styled transcript with source badges,
     // caret editing, mouse selection and scrollback live in Console::render().
     if (txt) {
         console_.attachText(txt);
         console_.wrapWidth = std::max(40, int(float(r.width()) / 8.2f));
+        r.beginBatch2D();
         if (console_.fullOpen) console_.render(r, *txt);
         else if (console_.stripOpen) console_.renderStrip(r, *txt);
+        r.flushBatches2D();
         if (!console_.fullOpen && !console_.stripOpen && console_.unreadAlerts > 0 && inGame_) {
             // Small badge hint: warnings/errors are hidden in the console.
             txt->draw(r, float(r.width()) - 200, 22, "ЖУРНАЛ: " + std::to_string(console_.unreadAlerts) + " ( ~ )",

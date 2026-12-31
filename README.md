@@ -9,7 +9,7 @@
 ```bash
 make -j2              # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data   # пересобрать ассеты, уровни и assets.epk
-./build/encombat_tests --data data        # 129 проверок
+./build/encombat_tests --data data        # 139 проверок
 ```
 
 ## Кросс-сборка под Windows x64 (zig)

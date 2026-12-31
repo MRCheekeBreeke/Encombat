@@ -240,6 +240,29 @@ int main(int argc, char** argv) {
         check(insideStock == 0, "ADS eye never sits inside the buttstock (all 76 weapons)");
     }
 
+    // 2d. Indexed (deduplicated) submeshes must be expanded to full triangle lists. The
+    //     mesh packer deduplicates vertices and writes an index buffer; the loader used to
+    //     skip the expansion for every submesh without a bone table, so SKIN-less models
+    //     (mountains, watchtowers, boulders, trees) kept only their first deduplicated
+    //     vertices and drew as a cloud of disconnected shards.
+    {
+        struct Exp { const char* name; int minTris; };
+        const Exp exp[] = {
+            {"models/mountain_a.emd", 200}, {"models/mountain_b.emd", 200},
+            {"models/mountain_snow.emd", 200}, {"models/boulder.emd", 60},
+            {"models/watchtower.emd", 900}, {"models/tree_conifer.emd", 120},
+        };
+        int expanded = 0, total = int(sizeof(exp) / sizeof(exp[0]));
+        for (const auto& e : exp) {
+            const enc::Model* m = enc::g_modelManager->load(e.name);
+            if (!m) continue;
+            int tris = 0;
+            for (auto& sm : m->submeshes) tris += int(sm.verts.size() / 3);
+            if (tris >= e.minTris) expanded++;
+        }
+        check(expanded == total, "indexed static models expand to their full triangle lists");
+    }
+
     // 3. Attachment effects & identity
     auto wBase = wl.create("AK-M82");
     auto wSupp = wl.create("AK-M82", {"sup_tac1"});

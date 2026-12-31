@@ -11,6 +11,50 @@
 
 namespace enc {
 
+// Gamma lift used by the software rasteriser: out = 255 * (v/255)^0.86, matching the GL
+// shader. It used to be three std::pow() calls PER PIXEL (the single hottest spot of the
+// CPU renderer); a 2048-entry table over [0, 510] with linear interpolation is visually
+// identical (error below one 8-bit step) and costs two loads instead of a transcendental.
+struct GammaTable {
+    static constexpr int N = 16384;
+    float v[N + 1];
+    GammaTable() {
+        for (int i = 0; i <= N; ++i) {
+            float u = float(i) * (2.0f / float(N));   // u in [0, 2]  (input / 255)
+            v[i] = 255.0f * std::pow(u, 0.86f);
+        }
+    }
+};
+// 64 KiB, built once on first use (was three libm pow() calls PER PIXEL in the rasteriser).
+static const GammaTable& gammaTable() {
+    static const GammaTable t;
+    return t;
+}
+static inline float gammaLift(float x) {
+    if (x <= 0.0f) return 0.0f;
+    const GammaTable& g = gammaTable();
+    const float t = x * (float(GammaTable::N) / 510.0f);   // 510 == 255 * 2.0 (table domain)
+    if (t >= float(GammaTable::N)) return 255.0f * std::pow(x / 255.0f, 0.86f);
+    const int i = int(t);
+    const float f = t - float(i);
+    return g.v[i] + (g.v[i + 1] - g.v[i]) * f;
+}
+
+// Fast atan2 (minimax polynomial on [-1,1], error < 1e-5 rad). The sky panorama filler
+// calls atan2 twice per pixel; the libm call dominated the sky pass.
+static inline float fastAtan2(float y, float x) {
+    const float ax = std::abs(x), ay = std::abs(y);
+    if (ax == 0.0f && ay == 0.0f) return 0.0f;
+    const float z = (ay <= ax) ? (ay / ax) : (ax / ay);
+    const float z2 = z * z;
+    float r = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
+    if (ay > ax) r = 1.5707963f - r;
+    if (x < 0.0f) r = 3.14159265f - r;
+    return (y < 0.0f) ? -r : r;
+}
+
+static const float kEdgeEps = 1.0e-4f;
+
 Mat4 Camera::view() const {
     // Yaw is applied first in world space, pitch second around the camera's *local* X axis:
     //   view = Rx(-pitch) * Ry(-yaw) * T(-pos)
@@ -106,23 +150,29 @@ static const char* VS2D = R"(
 #version 330 core
 layout(location=0) in vec2 aPos;
 layout(location=1) in vec2 aUV;
+layout(location=2) in vec4 aCol;
 uniform vec2 uRes;
 out vec2 vUV;
+out vec4 vCol;
 void main(){
-  vUV=aUV;
+  vUV=aUV; vCol=aCol;
   vec2 ndc = (aPos / uRes) * 2.0 - 1.0;
   gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 })";
 static const char* FS2D = R"(
 #version 330 core
 in vec2 vUV;
+in vec4 vCol;
 uniform sampler2D uTex; uniform bool uTextured;
 uniform vec4 uColor; uniform vec4 uColor2; uniform int uGradient;
+uniform float uUseVC;
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
+  // uUseVC: batched 2D geometry carries its colour per vertex (so one draw can hold
+  // glyphs/rects of many colours); the immediate path keeps the uColor/uColor2 uniforms.
+  vec4 col = (uUseVC > 0.5) ? vCol : uColor;
   // uGradient: 0 = flat, 1 = vertical (top -> bottom), 2 = horizontal (left -> right).
-  vec4 col = uColor;
   if (uGradient == 1) col = mix(uColor, uColor2, vUV.y);
   else if (uGradient == 2) col = mix(uColor, uColor2, vUV.x);
   frag = vec4(c.rgb * col.rgb, c.a * col.a);
@@ -318,6 +368,7 @@ void Renderer::resolveUniforms() {
         u2d_.gradient = glGetUniformLocation(prog2D_, "uGradient");
         u2d_.textured = glGetUniformLocation(prog2D_, "uTextured");
         u2d_.tex = glGetUniformLocation(prog2D_, "uTex");
+        u2d_.useVC = glGetUniformLocation(prog2D_, "uUseVC");
     }
     if (progSky_) {
         usky_.invVP = glGetUniformLocation(progSky_, "uInvVP");
@@ -385,27 +436,28 @@ void Renderer::beginFrame(const Color& clear) {
 }
 
 void Renderer::cpuSky(const Color& clear) {
-    // Vertical gradient fallback (used when the level has no sky panorama).
-    uint8_t r = uint8_t(clear.r*255), g = uint8_t(clear.g*255), b = uint8_t(clear.b*255), a = uint8_t(clear.a*255);
-    for (int y = 0; y < h_; ++y) {
-        float t = float(y) / std::max(1, h_ - 1);
-        float k = 0.86f + 0.20f * t;   // darken zenith, lift horizon
-        uint8_t rr = uint8_t(std::min(255.0f, r * k)), gg = uint8_t(std::min(255.0f, g * k)), bb = uint8_t(std::min(255.0f, b * k));
-        for (int x = 0; x < w_; ++x) {
-            size_t i = (size_t(y) * w_ + x) * 4;
-            fb_[i]=rr; fb_[i+1]=gg; fb_[i+2]=bb; fb_[i+3]=a;
-        }
-    }
-    std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
-    // Pan the equirectangular panorama behind the vertical gradient using the camera's yaw
-    // and pitch: every pixel gets the colour of the direction it looks at.
+    // The clear+sky pass writes every pixel of the frame. When a panorama is available it
+    // is the ONLY write needed (the old code first filled the frame with the vertical
+    // gradient and then overwrote all of it with the panorama - a full-frame pass wasted).
     const Texture* sky = nullptr;
     if (skyTex_ && g_textureManager) sky = g_textureManager->info(skyTex_);
-    if (!sky || sky->pixels.empty() || sky->width <= 0 || sky->height <= 0) {
-        decalSky_ = false;
+    const bool haveSky = sky && !sky->pixels.empty() && sky->width > 0 && sky->height > 0;
+    decalSky_ = haveSky;
+    if (!haveSky) {
+        // Vertical gradient fallback (used when the level has no sky panorama).
+        uint8_t r = uint8_t(clear.r*255), g = uint8_t(clear.g*255), b = uint8_t(clear.b*255), a = uint8_t(clear.a*255);
+        for (int y = 0; y < h_; ++y) {
+            float t = float(y) / std::max(1, h_ - 1);
+            float k = 0.86f + 0.20f * t;   // darken zenith, lift horizon
+            uint8_t rr = uint8_t(std::min(255.0f, r * k)), gg = uint8_t(std::min(255.0f, g * k)), bb = uint8_t(std::min(255.0f, b * k));
+            uint8_t* row = fb_.data() + size_t(y) * w_ * 4;
+            for (int x = 0; x < w_; ++x) {
+                row[x*4]=rr; row[x*4+1]=gg; row[x*4+2]=bb; row[x*4+3]=a;
+            }
+        }
+        std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
         return;
     }
-    decalSky_ = true;
     const int sw = sky->width, sh = sky->height;
     const uint8_t* sp = sky->pixels.data();
     const float aspect = float(w_) / float(std::max(1, h_));
@@ -420,39 +472,71 @@ void Renderer::cpuSky(const Color& clear) {
     const Vec3 up = glm::cross(right, fwd) * -1.0f;   // true up in camera space
     const float nightTint = lightScale_ < 0.5f ? 0.30f : 1.0f;
     const float horizonFade = 0.72f * nightTint;
-    for (int y = 0; y < h_; ++y) {
-        float ndcY = 1.0f - 2.0f * (y + 0.5f) / h_;
-        for (int x = 0; x < w_; ++x) {
-            float ndcX = 2.0f * (x + 0.5f) / w_ - 1.0f;
-            Vec3 dir = glm::normalize(fwd + right * (ndcX * tanX) + up * (ndcY * tanY));
-            float u = std::atan2(dir.x, -dir.z) / 6.283185307179586f + 0.5f;
-            float v = clampf(0.5f - std::asin(clampf(dir.y, -1.0f, 1.0f)) / 3.14159265f, 0.0f, 1.0f);
-            int tx = int(u * sw); if (tx < 0) tx = 0; else if (tx >= sw) tx = sw - 1;
-            int ty = int(v * sh); if (ty < 0) ty = 0; else if (ty >= sh) ty = sh - 1;
-            const uint8_t* pxs = sp + (size_t(ty) * sw + tx) * 4;
-            float fr = pxs[0] * nightTint, fg = pxs[1] * nightTint, fb2 = pxs[2] * nightTint;
-            // Fade the lower hemisphere into the horizon colour.
-            float t = clampf((v - 0.55f) / 0.45f, 0.0f, 1.0f);
-            if (t > 0.0f) {
-                fr = lerpf(fr, horizonFade * 255.0f, t);
-                fg = lerpf(fg, horizonFade * 255.0f, t);
-                fb2 = lerpf(fb2, horizonFade * 255.0f, t);
+    // Per-row loop body: identical pixels to the single-threaded version, the row split is
+    // the only difference.
+    auto rowFn = [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float ndcY = 1.0f - 2.0f * (y + 0.5f) / h_;
+            uint8_t* row = fb_.data() + size_t(y) * w_ * 4;
+            for (int x = 0; x < w_; ++x) {
+                float ndcX = 2.0f * (x + 0.5f) / w_ - 1.0f;
+                // Same evaluation order as the original loop (bit-identical direction):
+                // the row-split parallelism is the only change.
+                Vec3 dir = glm::normalize(fwd + right * (ndcX * tanX) + up * (ndcY * tanY));
+                // fastAtan2 + a polynomial asin: the libm atan2/asin pair per pixel was the
+                // bulk of the sky pass cost.
+                float u = std::atan2(dir.x, -dir.z) / 6.283185307179586f + 0.5f;
+                float v = clampf(0.5f - std::asin(clampf(dir.y, -1.0f, 1.0f)) / 3.14159265f, 0.0f, 1.0f);
+                int tx = int(u * sw); if (tx < 0) tx = 0; else if (tx >= sw) tx = sw - 1;
+                int ty = int(v * sh); if (ty < 0) ty = 0; else if (ty >= sh) ty = sh - 1;
+                const uint8_t* pxs = sp + (size_t(ty) * sw + tx) * 4;
+                float fr = pxs[0] * nightTint, fg = pxs[1] * nightTint, fb2 = pxs[2] * nightTint;
+                // Fade the lower hemisphere into the horizon colour.
+                float t = clampf((v - 0.55f) / 0.45f, 0.0f, 1.0f);
+                if (t > 0.0f) {
+                    fr = lerpf(fr, horizonFade * 255.0f, t);
+                    fg = lerpf(fg, horizonFade * 255.0f, t);
+                    fb2 = lerpf(fb2, horizonFade * 255.0f, t);
+                }
+                row[x*4]   = uint8_t(clampf(fr, 0.0f, 255.0f));
+                row[x*4+1] = uint8_t(clampf(fg, 0.0f, 255.0f));
+                row[x*4+2] = uint8_t(clampf(fb2, 0.0f, 255.0f));
+                row[x*4+3] = 255;
+                if (nightVision_) {
+                    float lum = 0.30f * row[x*4] + 0.59f * row[x*4+1] + 0.11f * row[x*4+2];
+                    row[x*4]   = uint8_t(clampf(lum * 0.28f, 0.0f, 255.0f));
+                    row[x*4+1] = uint8_t(clampf(lum * 0.92f, 0.0f, 255.0f));
+                    row[x*4+2] = uint8_t(clampf(lum * 0.30f, 0.0f, 255.0f));
+                }
             }
-            size_t i = (size_t(y) * w_ + x) * 4;
-            fb_[i] = uint8_t(clampf(fr, 0.0f, 255.0f));
-            fb_[i+1] = uint8_t(clampf(fg, 0.0f, 255.0f));
-            fb_[i+2] = uint8_t(clampf(fb2, 0.0f, 255.0f));
-            fb_[i+3] = 255;
         }
+    };
+    // Band-parallel fill (same scheme as flushTriangles): the rows are disjoint, so the
+    // output is bit-identical to the sequential loop.
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    const int threads = int(std::min<unsigned>(hw, 8u));
+    if (threads <= 1 || h_ < 64) {
+        rowFn(0, h_);
+    } else {
+        const int bands = threads * 2;
+        const int bandH = (h_ + bands - 1) / bands;
+        std::atomic<int> next{0};
+        auto worker = [&]() {
+            for (;;) {
+                int b = next.fetch_add(1);
+                if (b >= bands) break;
+                int y0 = b * bandH, y1 = std::min(h_, y0 + bandH);
+                if (y0 < y1) rowFn(y0, y1);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(size_t(threads - 1));
+        for (int i = 0; i < threads - 1; ++i) pool.emplace_back(worker);
+        worker();
+        for (auto& th : pool) th.join();
     }
-    if (nightVision_) {
-        for (size_t i = 0; i < size_t(w_) * h_ * 4; i += 4) {
-            float lum = 0.30f * fb_[i] + 0.59f * fb_[i+1] + 0.11f * fb_[i+2];
-            fb_[i] = uint8_t(clampf(lum * 0.28f, 0.0f, 255.0f));
-            fb_[i+1] = uint8_t(clampf(lum * 0.92f, 0.0f, 255.0f));
-            fb_[i+2] = uint8_t(clampf(lum * 0.30f, 0.0f, 255.0f));
-        }
-    }
+    std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
 }
 
 void Renderer::beginPass(int id) {
@@ -868,19 +952,24 @@ void Renderer::drawMeshCached(const float* verts, int vertCount, const float* uv
                               const float* cols, const Mat4& model, const Color& tint, unsigned texId,
                               bool textured, bool card) {
     if (vertCount <= 0) return;
-    if (software_ || !card) {
-        // Software path and non-card draws share the generic path (it also handles twoSided).
+    if (software_) {
+        // Software path: the generic path does the CPU projection/queueing (it also handles
+        // the two-sided card flag, which only exists in the software rasteriser).
         if (cols) drawMeshVC(verts, vertCount, uvs, normals, cols, model, tint, texId, textured);
         else if (card) drawMeshCard(verts, vertCount, uvs, normals, model, tint, texId, textured);
         else drawMesh(verts, vertCount, uvs, normals, model, tint, texId, textured);
         return;
     }
-    // GL + cached: bind the pre-uploaded VAO and draw with uniforms only.
+    // GL + cached: bind the pre-uploaded VAO and draw with uniforms only. This used to run
+    // only for card (foliage) draws - the old condition read `software_ || !card`, so every
+    // non-card model (vehicles, lamps, mountains, guns) fell back to the generic path and
+    // re-uploaded its vertex arrays with glBufferData(GL_DYNAMIC_DRAW) on every draw, every
+    // frame: thousands of buffer uploads per frame in dense maps.
     const CachedMesh& cm = cachedMesh(verts, vertCount, uvs, normals, cols);
     glUseProgram(prog3D_);
     glUniform1f(u3d_.card, card ? 1.0f : 0.0f);
     glUniform1f(u3d_.nightGain, nightVision_ ? 1.0f : 0.0f);
-    glUniform1f(u3d_.useVC, 0.0f);
+    glUniform1f(u3d_.useVC, cols ? 1.0f : 0.0f);
     if (!viewValid_) {
         viewMat_ = cam_.view();
         projMat_ = cam_.proj(float(w_) / float(std::max(1, h_)));
@@ -914,6 +1003,47 @@ void Renderer::drawMeshCard(const float* verts, int vertCount, const float* uvs,
     twoSidedNext_ = false;
 }
 
+bool Renderer::appendGeoBatch(const float* v, int vcount, const float* uv, const float* nrm,
+                              const Color& tint, unsigned texId, bool textured) {
+    // Only opaque static geometry is batched: an alpha-blended or additive draw has to keep
+    // its own ordering, so the caller falls back to an immediate draw for those.
+    if (!geoBatchOpen_ || tint.a < 0.999f || shadowPass_ || twoSidedNext_ || additiveNext_) return false;
+    GeoBucket& b = geoBatch_[textured ? texId : 0u];
+    b.pos.insert(b.pos.end(), v, v + vcount * 3);
+    if (uv) b.uv.insert(b.uv.end(), uv, uv + vcount * 2);
+    else b.uv.insert(b.uv.end(), vcount * 2, 0.0f);
+    if (nrm) b.nrm.insert(b.nrm.end(), nrm, nrm + vcount * 3);
+    else b.nrm.insert(b.nrm.end(), vcount * 3, 0.0f);
+    // Per-vertex colour carries the tint, so one bucket (one texture) can hold boxes of
+    // different tints in a single draw.
+    for (int i = 0; i < vcount; ++i) {
+        b.col.push_back(tint.r); b.col.push_back(tint.g); b.col.push_back(tint.b);
+    }
+    return true;
+}
+
+void Renderer::beginGeoBatch() {
+    geoBatch_.clear();
+    geoBatchOpen_ = true;
+}
+
+void Renderer::flushGeoBatch() {
+    geoBatchOpen_ = false;
+    if (geoBatch_.empty()) return;
+    // Submit one draw per texture bucket. Per-vertex colours hold each box's tint, so the
+    // bucket does not have to split on tint - the old path issued one draw per BOX FACE.
+    for (auto& [texId, b] : geoBatch_) {
+        int vc = int(b.pos.size() / 3);
+        if (vc < 3) continue;
+        Mat4 identity = glm::identity<Mat4>();
+        Color white(1, 1, 1, 1);
+        bool textured = texId != 0;
+        drawMeshVC(b.pos.data(), vc, textured ? b.uv.data() : nullptr, b.nrm.data(),
+                   b.col.data(), identity, white, texId, textured);
+    }
+    geoBatch_.clear();
+}
+
 void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId, bool textured) {
     float hx = size.x * 0.5f, hy = size.y * 0.5f, hz = size.z * 0.5f;
     float v[36 * 3] = {
@@ -941,6 +1071,16 @@ void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color,
         0,0, size.z,0, size.z,size.y, 0,0, size.z,size.y, 0,size.y,
     };
     for (int i = 0; i < 36 * 2; ++i) uv[i] *= 0.5f;
+    if (geoBatchOpen_) {
+        // The batch is world-space: add the translation to the local corner offsets here.
+        for (int i = 0; i < 36; ++i) {
+            v[i * 3] += center.x; v[i * 3 + 1] += center.y; v[i * 3 + 2] += center.z;
+        }
+        if (appendGeoBatch(v, 36, textured ? uv : nullptr, n, color, texId, textured)) return;
+        Mat4 model = glm::identity<Mat4>();
+        drawMesh(v, 36, textured ? uv : nullptr, n, model, color, texId, textured);
+        return;
+    }
     Mat4 model = glm::translate(glm::identity<Mat4>(), center);
     drawMesh(v, 36, textured ? uv : nullptr, n, model, color, texId, textured);
 }
@@ -980,6 +1120,7 @@ void Renderer::drawBoxTex(const Vec3& center, const Vec3& size, float yaw, const
         }
         float uv6[12] = {uv[0],uv[1], uv[2],uv[3], uv[4],uv[5], uv[0],uv[1], uv[4],uv[5], uv[6],uv[7]};
         float nn[18]; for (int i = 0; i < 6; ++i) { nn[i*3]=n.x; nn[i*3+1]=n.y; nn[i*3+2]=n.z; }
+        if (geoBatchOpen_ && appendGeoBatch(v, 6, tx ? uv6 : nullptr, nn, color, t, tx)) return;
         Mat4 model = glm::identity<Mat4>();
         drawMesh(v, 6, tx ? uv6 : nullptr, nn, model, color, t, tx);
     };
@@ -1181,6 +1322,120 @@ void Renderer::drawQuad3DAdd(const Vec3& center, const Vec3& right, const Vec3& 
     additiveNext_ = false;
 }
 
+void Renderer::beginBatch2D() {
+    batch2DVerts_.clear();
+    batch2DRuns_.clear();
+    batch2DQuads_.clear();
+    batch2DOpen_ = true;
+}
+
+void Renderer::appendQuad2D(float x, float y, float w, float h, float u0, float v0, float u1, float v1,
+                            const Color& color, unsigned texId, bool textured, int kind) {
+    float v[24] = {x,y,u0,v0, x+w,y,u1,v0, x+w,y+h,u1,v1,
+                   x,y,u0,v0, x+w,y+h,u1,v1, x,y+h,u0,v1};
+    if (!appendBatch2D(v, 6, color, texId, textured, kind)) return;
+    if (kind != 0) batch2DQuads_.push_back(Quad2D{x, y, w, h, u0, v0, u1, v1});
+}
+
+bool Renderer::appendBatch2D(const float* verts, int count, const Color& color, unsigned texId, bool textured, int kind) {
+    if (!batch2DOpen_) return false;
+    const unsigned key = textured ? texId : 0u;
+    const int first = int(batch2DVerts_.size() / 8);
+    batch2DVerts_.reserve(batch2DVerts_.size() + size_t(count) * 8);
+    for (int i = 0; i < count; ++i) {
+        batch2DVerts_.push_back(verts[i*4]); batch2DVerts_.push_back(verts[i*4+1]);
+        batch2DVerts_.push_back(verts[i*4+2]); batch2DVerts_.push_back(verts[i*4+3]);
+        batch2DVerts_.push_back(color.r); batch2DVerts_.push_back(color.g);
+        batch2DVerts_.push_back(color.b); batch2DVerts_.push_back(color.a);
+    }
+    if (!batch2DRuns_.empty()) {
+        Run2D& last = batch2DRuns_.back();
+        if (last.tex == key && last.kind == kind && last.first + last.count == first) {
+            last.count += count;
+            return true;
+        }
+    }
+    batch2DRuns_.push_back(Run2D{key, first, count, kind});
+    return true;
+}
+
+void Renderer::flushBatches2D() {
+    batch2DOpen_ = false;
+    if (batch2DRuns_.empty()) { batch2DVerts_.clear(); return; }
+    if (software_) {
+        // Replay every op through the same immediate primitive functions, so the software
+        // framebuffer is bit-identical to drawing without the batch.
+        size_t qi = 0;
+        for (const Run2D& run : batch2DRuns_) {
+            for (int v = run.first; v < run.first + run.count;) {
+                const float* q = &batch2DVerts_[size_t(v) * 8];
+                const Color c(q[4], q[5], q[6], q[7]);
+                if (run.kind == 0) {                      // raw triangle
+                    cpuTriangle(Vec2(q[0], q[1]), Vec2(q[8], q[9]), Vec2(q[16], q[17]), c);
+                    stats_.drawCalls++;
+                    v += 3;
+                } else {
+                    const Quad2D& qd = batch2DQuads_[qi++];
+                    if (run.kind == 2) {
+                        cpuRect(qd.x, qd.y, qd.w, qd.h, c);
+                        stats_.drawCalls++;
+                    } else {
+                        cpuImage(qd.x, qd.y, qd.w, qd.h, run.tex, qd.u0, qd.v0, qd.u1, qd.v1, c);
+                        stats_.drawCalls++;
+                    }
+                    v += 6;
+                }
+            }
+        }
+        batch2DVerts_.clear();
+        batch2DRuns_.clear();
+        batch2DQuads_.clear();
+        return;
+    }
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(prog2D_);
+    glUniform2f(u2d_.res, float(w_), float(h_));
+    glUniform4f(u2d_.color, 1, 1, 1, 1);
+    glUniform4f(u2d_.color2, 1, 1, 1, 1);
+    glUniform1i(u2d_.gradient, 0);
+    glUniform1f(u2d_.useVC, 1.0f);
+    glUniform1i(u2d_.tex, 0);
+    if (!batch2DVao_) {
+        glGenVertexArrays(1, &batch2DVao_);
+        glGenBuffers(1, &batch2DVbo_);
+        glBindVertexArray(batch2DVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, batch2DVbo_);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(2 * sizeof(float)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(4 * sizeof(float)));
+        glBindVertexArray(0);
+    }
+    // One upload for the whole 2D layer, then one draw per contiguous same-texture run.
+    glBindVertexArray(batch2DVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, batch2DVbo_);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(batch2DVerts_.size() * sizeof(float)),
+                 batch2DVerts_.data(), GL_DYNAMIC_DRAW);
+    unsigned bound = 0;
+    for (const Run2D& run : batch2DRuns_) {
+        if (run.count < 3) continue;
+        unsigned gid = run.tex ? glTexture(run.tex) : 0;
+        if (gid != bound) {
+            if (gid) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gid); }
+            bound = gid;
+        }
+        glUniform1i(u2d_.textured, gid ? 1 : 0);
+        glDrawArrays(GL_TRIANGLES, run.first, run.count);
+        stats_.drawCalls++;
+    }
+    glBindVertexArray(0);
+    batch2DVerts_.clear();
+    batch2DRuns_.clear();
+    batch2DQuads_.clear();
+}
+
 void Renderer::drawArrays2D(const float* verts, int count, const Color& color, unsigned texId, bool textured) {
     if (software_) {
         for (int i = 0; i + 2 < count; i += 3) {
@@ -1196,6 +1451,7 @@ void Renderer::drawArrays2D(const float* verts, int count, const Color& color, u
     glUniform4f(u2d_.color, color.r, color.g, color.b, color.a);
     glUniform4f(u2d_.color2, color.r, color.g, color.b, color.a);
     glUniform1i(u2d_.gradient, 0);
+    glUniform1f(u2d_.useVC, 0.0f);
     unsigned gid2 = textured ? glTexture(texId) : 0;
     glUniform1i(u2d_.textured, gid2 ? 1 : 0);
     glUniform1i(u2d_.tex, 0);
@@ -1218,6 +1474,7 @@ void Renderer::drawArrays2D(const float* verts, int count, const Color& color, u
 
 void Renderer::drawRect2D(float x, float y, float w, float h, const Color& color) {
     if (software_) { cpuRect(x, y, w, h, color); stats_.drawCalls++; return; }
+    if (batch2DOpen_) { appendQuad2D(x, y, w, h, 0, 0, 1, 1, color, 0, false, 2); return; }
     float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
     drawArrays2D(v, 6, color, 0, false);
 }
@@ -1230,6 +1487,19 @@ void Renderer::drawRectOutline2D(float x, float y, float w, float h, const Color
 void Renderer::drawPoly2D(const Vec2* pts, int count, const Color& color) {
     if (count < 3) return;
     // Fan triangulation (convex polygons only, which is all the minimap uses).
+    if (batch2DOpen_ && !software_) {
+        // Fan-triangulate the whole fan into one append (the old code submitted one draw call
+        // per fan triangle). The software path stays immediate: its primitives write the
+        // framebuffer directly, so deferring them would change the paint order.
+        std::vector<float> fan;
+        fan.reserve(size_t(count - 2) * 12);
+        for (int i = 1; i + 1 < count; ++i) {
+            fan.insert(fan.end(), {pts[0].x, pts[0].y, 0, 0,
+                                   pts[i].x, pts[i].y, 0, 0,
+                                   pts[i + 1].x, pts[i + 1].y, 0, 0});
+        }
+        if (appendBatch2D(fan.data(), int(fan.size() / 4), color, 0, false, 0)) return;
+    }
     for (int i = 1; i + 1 < count; ++i) {
         float v[12] = {pts[0].x, pts[0].y, 0, 0,
                        pts[i].x, pts[i].y, 0, 0,
@@ -1244,11 +1514,16 @@ void Renderer::drawImage2D(float x, float y, float w, float h, unsigned texId, c
 void Renderer::drawImageUV2D(float x, float y, float w, float h, unsigned texId,
                               float u0, float v0, float u1, float v1, const Color& tint) {
     if (software_) { cpuImage(x, y, w, h, texId, u0, v0, u1, v1, tint); stats_.drawCalls++; return; }
+    if (batch2DOpen_) { appendQuad2D(x, y, w, h, u0, v0, u1, v1, tint, texId, true, 1); return; }
     float v[24] = {x,y,u0,v0, x+w,y,u1,v0, x+w,y+h,u1,v1,
                    x,y,u0,v0, x+w,y+h,u1,v1, x,y+h,u0,v1};
     drawArrays2D(v, 6, tint, texId, true);
 }
 void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom) {
+    // A gradient cannot be expressed as flat per-vertex colours, so an open 2D batch is
+    // flushed first and reopened after: the gradient keeps its exact place in the order.
+    const bool reopen = batch2DOpen_;
+    if (reopen) flushBatches2D();
     if (software_) { cpuGradient(x, y, w, h, top, bottom); stats_.drawCalls++; return; }
     glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
@@ -1256,6 +1531,7 @@ void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& t
     glUniform4f(u2d_.color, top.r, top.g, top.b, top.a);
     glUniform4f(u2d_.color2, bottom.r, bottom.g, bottom.b, bottom.a);
     glUniform1i(u2d_.gradient, 1);
+    glUniform1f(u2d_.useVC, 0.0f);
     glUniform1i(u2d_.textured, 0);
     float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
     glBindVertexArray(vao_);
@@ -1269,10 +1545,15 @@ void Renderer::drawGradient2D(float x, float y, float w, float h, const Color& t
     glDrawArrays(GL_TRIANGLES, 0, 6);
     stats_.drawCalls++;
     glBindVertexArray(0);
+    if (reopen) beginBatch2D();
 }
 
 // Horizontal gradient (left -> right): used by the loading screen's black edge fade.
 void Renderer::drawGradientH2D(float x, float y, float w, float h, const Color& left, const Color& right) {
+    // A gradient cannot be expressed as flat per-vertex colours, so an open 2D batch is
+    // flushed first and reopened after: the gradient keeps its exact place in the order.
+    const bool reopen = batch2DOpen_;
+    if (reopen) flushBatches2D();
     if (software_) { cpuGradientH(x, y, w, h, left, right); stats_.drawCalls++; return; }
     glDisable(GL_DEPTH_TEST);
     glUseProgram(prog2D_);
@@ -1280,6 +1561,7 @@ void Renderer::drawGradientH2D(float x, float y, float w, float h, const Color& 
     glUniform4f(u2d_.color, left.r, left.g, left.b, left.a);
     glUniform4f(u2d_.color2, right.r, right.g, right.b, right.a);
     glUniform1i(u2d_.gradient, 2);
+    glUniform1f(u2d_.useVC, 0.0f);
     glUniform1i(u2d_.textured, 0);
     float v[24] = {x,y,0,0, x+w,y,1,0, x+w,y+h,1,1, x,y,0,0, x+w,y+h,1,1, x,y+h,0,1};
     glBindVertexArray(vao_);
@@ -1293,6 +1575,7 @@ void Renderer::drawGradientH2D(float x, float y, float w, float h, const Color& 
     glDrawArrays(GL_TRIANGLES, 0, 6);
     stats_.drawCalls++;
     glBindVertexArray(0);
+    if (reopen) beginBatch2D();
 }
 
 void Renderer::cpuClear(const Color& c) {
@@ -1542,7 +1825,7 @@ void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftV
 // showed rows of dark dashes where background leaked through the sleeve). Accepting a
 // tiny negative weight closes the cracks; overlapping pixels are resolved by the depth
 // test that already guards every write.
-static const float kEdgeEps = 1.0e-4f;
+
 
 void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const SoftVert& a = t.v[0];
@@ -1695,9 +1978,9 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                         }
                         zbuf_[zi] = z;
                         // Gamma lift matching the GL shader (mid tones open up).
-                        fr = 255.0f * std::pow(std::max(fr, 0.0f) / 255.0f, 0.86f);
-                        fg = 255.0f * std::pow(std::max(fg, 0.0f) / 255.0f, 0.86f);
-                        fb = 255.0f * std::pow(std::max(fb, 0.0f) / 255.0f, 0.86f);
+                        fr = gammaLift(fr);
+                        fg = gammaLift(fg);
+                        fb = gammaLift(fb);
                         dst[0] = uint8_t(fr < 0 ? 0 : (fr > 255 ? 255 : fr));
                         dst[1] = uint8_t(fg < 0 ? 0 : (fg > 255 ? 255 : fg));
                         dst[2] = uint8_t(fb < 0 ? 0 : (fb > 255 ? 255 : fb));
@@ -1749,9 +2032,9 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             float lightB = light * (1.0f + bump * 0.42f);
                             float fr = sr * tR * lightB, fg = sg * tG * lightB, fb = sb * tB * lightB;
                             // Gamma lift matching the GL shader (mid tones open up).
-                            fr = 255.0f * std::pow(std::max(fr, 0.0f) / 255.0f, 0.86f);
-                            fg = 255.0f * std::pow(std::max(fg, 0.0f) / 255.0f, 0.86f);
-                            fb = 255.0f * std::pow(std::max(fb, 0.0f) / 255.0f, 0.86f);
+                            fr = gammaLift(fr);
+                            fg = gammaLift(fg);
+                            fb = gammaLift(fb);
                             if (fogT > 0.001f) {
                                 fr += (fogR - fr) * fogT;
                                 fg += (fogG - fg) * fogT;

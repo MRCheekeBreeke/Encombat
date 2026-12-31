@@ -93,6 +93,14 @@ public:
     void beginShadowBatch();
     void flushShadowBatch();
     bool shadowBatchPending() const;
+    // Static geometry batch: while open, drawBox/drawBoxTex/drawBoxRot append their
+    // world-space vertices into per-texture buckets instead of issuing a draw per face, and
+    // flushGeoBatch() submits one draw per bucket. A city block has ~420 boxes (6 faces
+    // each): the old path issued ~2500 draws, every one re-uploading its vertex buffers
+    // (glBufferData(GL_DYNAMIC_DRAW) in GL; a fresh view/projection pair on the CPU).
+    void beginGeoBatch();
+    void flushGeoBatch();
+    bool geoBatchPending() const { return !geoBatch_.empty(); }
 
     // 2D overlay (screen space, pixels)
     void drawRect2D(float x, float y, float w, float h, const Color& color);
@@ -102,6 +110,12 @@ public:
                        float u0, float v0, float u1, float v1, const Color& tint = Color(1,1,1,1));
     void drawGradient2D(float x, float y, float w, float h, const Color& top, const Color& bottom);
     void drawGradientH2D(float x, float y, float w, float h, const Color& left, const Color& right);
+    // Batched 2D: while open, drawRect2D/drawImageUV2D/drawPoly2D/drawRectOutline2D append
+    // quads into one vertex buffer (per-vertex colour) and flushBatches2D() submits one draw
+    // per texture. The HUD and the menus are hundreds of glyph quads - one draw call per
+    // glyph and one glBufferData per glyph before.
+    void beginBatch2D();
+    void flushBatches2D();
     // Filled convex polygon in screen space (minimap shapes, rotated footprints, arrows).
     void drawPoly2D(const Vec2* pts, int count, const Color& color);
 
@@ -133,11 +147,36 @@ private:
     // Shadow batch: per-vertex (pos3) and shade colour (3) + normal (3).
     std::vector<float> shadowBatchPos_, shadowBatchCol_, shadowBatchNrm_;
     bool shadowBatchOpen_ = false;
+    // Static geometry batch: world-space vertices bucketed by texture (see beginGeoBatch).
+    struct GeoBucket { std::vector<float> pos, uv, nrm, col; };
+    std::map<unsigned, GeoBucket> geoBatch_;
+    bool geoBatchOpen_ = false;
+    bool appendGeoBatch(const float* v, int vcount, const float* uv, const float* nrm,
+                        const Color& tint, unsigned texId, bool textured);
+    // 2D batch: ONE vertex stream of x,y,u,v,r,g,b,a (8 floats per vertex) plus an ordered
+    // list of runs (texture, first vertex, vertex count). Consecutive quads of the same
+    // texture merge into one run, so the draw order stays exactly the submission order (the
+    // UI layers panels under text under panels) while the whole HUD costs a handful of draws
+    // and a single buffer upload instead of one upload+draw per glyph.
+    std::vector<float> batch2DVerts_;
+    // kind: 0 = raw triangles (poly fan), 1 = textured quad (image/glyph), 2 = flat rect quad.
+    // The software path replays each op through the same per-primitive functions with the
+    // ORIGINAL x/y/w/h and UVs (stored alongside, because (x+w)-x is not exactly w in float),
+    // so the batched output is bit-identical to the immediate one; GL draws the runs directly.
+    struct Run2D { unsigned tex = 0; int first = 0, count = 0; int kind = 0; };
+    std::vector<Run2D> batch2DRuns_;
+    struct Quad2D { float x, y, w, h, u0, v0, u1, v1; };
+    std::vector<Quad2D> batch2DQuads_;    // one entry per 6-vertex quad (kind 1 / 2)
+    bool batch2DOpen_ = false;
+    unsigned batch2DVao_ = 0, batch2DVbo_ = 0;
+    bool appendBatch2D(const float* verts, int count, const Color& color, unsigned texId, bool textured, int kind = 0);
+    void appendQuad2D(float x, float y, float w, float h, float u0, float v0, float u1, float v1,
+                      const Color& color, unsigned texId, bool textured, int kind);
     std::map<const void*, CachedMesh> meshCache_;
     const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
     struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
                  lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1; } u3d_;
-    struct U2D { int res=-1, color=-1, color2=-1, gradient=-1, textured=-1, tex=-1; } u2d_;
+    struct U2D { int res=-1, color=-1, color2=-1, gradient=-1, textured=-1, tex=-1, useVC=-1; } u2d_;
     struct USky { int invVP=-1, tint=-1, horizon=-1, camPos=-1, sky=-1, nightGain=-1; } usky_;
     bool uniformsResolved_ = false;
     void resolveUniforms();
