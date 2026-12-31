@@ -266,6 +266,7 @@ void Game::beginPlay(const std::string& name) {
     // Key 1/2 drops the gun in hand on the floor (physics body) and switches, so nothing
     // in the player's hands ever disappears.
     player_.onSwitchRequest = [this]() { dropAndSwitchWeapon(); };
+    player_.onMuzzleFlash = [this](const Vec3& p) { lights_.muzzleFlash(p, 1.0f); };
     // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
     auto w1 = weaponLib_.create("AK-M82");
     auto w2 = weaponLib_.create("Kestrel .45");
@@ -281,6 +282,7 @@ void Game::beginPlay(const std::string& name) {
     spawnGroundWeapons();
     server_.setMapName(name);
     nightVisionReady_ = world_.level().nvAvailable;
+    spawnMapLights();
     // Ambience bed per level mood: wind on open maps, city wash on urban, forest birds/breeze.
     ambSound_ = "snd/amb_wind.ews";
     if (name == "city_block") ambSound_ = "snd/amb_city.ews";
@@ -310,6 +312,9 @@ void Game::beginPlay(const std::string& name) {
 // gameplay sound bed.  Texture/model caches stay (they are data, not level state).
 void Game::endMapSession() {
     if (g_physics) g_physics->clear();
+    lights_.clear();
+    flashlightOn_ = false;
+    flashlightShadow_ = false;
     groundWeapons_.clear();
     grenades_.clear();
     particles_.clear();
@@ -532,6 +537,7 @@ void Game::onExplosion(const Vec3& pos, float radius, float damage, bool flash, 
     float r = std::max(0.5f, radius);
     if (flash) {
         particles_.spawnExplosion(pos, 1.0f);
+        lights_.addDynamic(pos, Vec3(0.92f, 0.96f, 1.0f), 26.0f, 3.2f, 0.28f);
         particles_.screenEffect("tex/flash.etx", 0.5f, 0.5f, 2.8f, 1.2f, Color(1, 1, 1, 0.85f));
         audio_.playAt("snd/explosion_flash.ews", 1.0f, randf(0.95f, 1.05f), pos);
         float d = glm::length(pos - player_.camera().pos);
@@ -544,6 +550,7 @@ void Game::onExplosion(const Vec3& pos, float radius, float damage, bool flash, 
         return;
     }
     particles_.spawnExplosion(pos, clampf(r * 0.75f, 1.2f, 6.0f));
+    lights_.explosion(pos, r, clampf(r * 0.16f, 0.8f, 1.6f));
     // Scorch mark on the ground under the blast + debris.
     Vec3 down = pos - Vec3(0, 0.4f, 0);
     Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
@@ -857,6 +864,216 @@ void Game::tick(float dt) {
     // audio engine itself), the menu input is serviced in handleInput().
 }
 
+// --- lighting ----------------------------------------------------------------------------
+// Map lights are derived from the static decoration list: any street lamp gets a warm sodium
+// pool under its head (the model's arm puts the head 1.55 m to the -Z side of the pole), and
+// watchtowers get a small working light. Night maps get a moon key light instead of the
+// afternoon sun; the beacon lamps on towers blink.
+void Game::spawnMapLights() {
+    lights_.clear();
+    blinker_ = 0.0f;
+    const auto& decos = world_.level().decos;
+    bool night = world_.level().night;
+    int lampIdx = 0;
+    for (const auto& d : decos) {
+        if (d.model.empty()) continue;
+        if (d.model.find("lamp") != std::string::npos) {
+            float cr = std::cos(d.yaw), sr = std::sin(d.yaw);
+            // Decoration models are yawed around Y; the arm points down local -Z.
+            Vec3 head = d.pos + Vec3(1.55f * d.scale * sr, (6.5f - 0.02f) * d.scale, 1.55f * d.scale * cr);
+            PointLight l;
+            l.pos = head;
+            l.color = night ? Vec3(1.0f, 0.72f, 0.38f) : Vec3(1.0f, 0.86f, 0.62f);
+            l.radius = night ? 19.0f : 13.0f;
+            l.intensity = night ? 2.1f : 1.05f;
+            l.flicker = (lampIdx % 5 == 3) ? 0.12f : 0.0f;   // every fifth lamp buzzes a little
+            l.phase = float(lampIdx) * 1.7f;
+            l.dynamic = false;
+            lights_.add(l);
+            lampIdx++;
+            continue;
+        }
+        if (d.model.find("watchtower") != std::string::npos) {
+            PointLight l;
+            l.pos = d.pos + Vec3(0, 5.9f * d.scale, 0);
+            l.color = Vec3(1.0f, 0.80f, 0.52f);
+            l.radius = 15.0f;
+            l.intensity = night ? 1.4f : 0.8f;
+            l.flicker = 0.06f;
+            l.phase = randf(0.0f, 6.0f);
+            l.dynamic = false;
+            lights_.add(l);
+            continue;
+        }
+        if (d.model.find("tower") != std::string::npos && night) {
+            // Beacon on tall mast structures: slow red blink handled in syncLights.
+            PointLight l;
+            l.pos = d.pos + Vec3(0, 11.0f * d.scale, 0);
+            l.color = Vec3(1.0f, 0.16f, 0.10f);
+            l.radius = 12.0f;
+            l.intensity = 0.0f;             // driven by the blink below
+            l.dynamic = false;
+            l.phase = 1.0f;                 // sentinel: beacon (see syncLights)
+            lights_.add(l);
+        }
+    }
+    LOGI_C("render", "map lights: " + std::to_string(lights_.count()) + (!decos.empty() ? "" : " (no decos)"));
+}
+
+void Game::syncLights(float dt, float now) {
+    // A pool of dynamic lights that must not grow without bound: keep the permanent map
+    // lights plus the most recent transient flashes (muzzle, blasts).
+    static thread_local float s_last = 0.0f;
+    float d = now - s_last;
+    if (d < 0.0f) d = 0.0f;
+    s_last = now;
+    lights_.update(std::min(dt, 0.1f), now);
+    int transient = 0;
+    for (const auto& l : lights_.lights()) if (l.dynamic) transient++;
+    if (transient > 14) {
+        int drop = transient - 14;
+        auto& ls = lights_.lightsMut();
+        for (auto it = ls.begin(); it != ls.end() && drop > 0;) {
+            if (it->dynamic) { it = ls.erase(it); drop--; }
+            else ++it;
+        }
+    }
+    // Tower beacons (phase == 1 sentinel): slow red pulse, bright for a third of a second.
+    float blink = std::fmod(now, 2.2f) < 0.35f ? 2.2f : 0.0f;
+    for (auto& l : lights_.lightsMut())
+        if (!l.dynamic && l.phase == 1.0f && !l.shadow) l.intensity = blink;
+
+    // Muzzle / flashlight: a light held at the camera, slightly ahead of the view. The
+    // flashlight cone is wider than a muzzle flash and follows the player's aim.
+    Vec3 camPos = player_.camera().pos;
+    if (flashlightOn_) {
+        Camera c = player_.camera();
+        Vec3 fwd = c.forward();
+        Vec3 lp = c.pos + fwd * 0.55f + Vec3(0, -0.12f, 0);
+        lights_.addDynamic(lp, Vec3(1.0f, 0.93f, 0.80f), 22.0f, 1.55f, 0.001f, false, false);
+        lights_.lightsMut().back().life = 0.02f;
+        lights_.lightsMut().back().maxLife = 0.02f;
+        lights_.lightsMut().back().intensity = 1.55f;
+    }
+    lights_.select(camPos, Renderer::kMaxPointLights, litSel_);
+    lightPos_.clear();
+    lightCol_.clear();
+    for (int idx : litSel_) {
+        const PointLight& l = lights_.lights()[size_t(idx)];
+        Vec3 col = LightSystem::effective(l, now);
+        lightPos_.push_back(Vec4(l.pos, l.radius));
+        lightCol_.push_back(col);
+    }
+    if (g_renderer) g_renderer->setPointLights(lightPos_, lightCol_);
+}
+
+// Real projected shadows: every solid box / prop in view throws its full silhouette along
+// the key light onto whatever is below it. The silhouette is the convex hull of the box's 8
+// corners projected onto the horizontal plane of its base; the shadow volume is that hull
+// translated along the light direction by the height the box reaches. This replaces the old
+// two-nested-quads blob (which did not depend on the light direction at all, so shadows did
+// not move as the sun did, and flat quads never matched a rotated object's outline).
+void Game::renderSunShadows(Renderer& r) {
+    if (!sunShadow_) return;
+    const Vec3 L = r.lightDir();                     // direction TOWARDS the light
+    Vec3 toSun = L;
+    if (toSun.y < 0.16f) {
+        toSun.y = 0.16f;                             // grazing sun: clamp so shadows stay finite
+        toSun = glm::normalize(toSun);
+    }
+    const Camera& cam = r.camera();
+    const float range = 120.0f;
+    auto hull = [](const Vec2* pts, int n, Vec2* out) -> int {
+        // Convex hull of up to 8 projected corners (Andrew's monotone chain).
+        Vec2 a[8];
+        for (int i = 0; i < n; ++i) a[i] = pts[i];
+        std::sort(a, a + n, [](const Vec2& p, const Vec2& q) { return p.x < q.x || (p.x == q.x && p.y < q.y); });
+        Vec2 h[16];
+        int k = 0;
+        for (int i = 0; i < n; ++i) {
+            while (k >= 2 && (h[k-1].x - h[k-2].x) * (a[i].y - h[k-2].y) - (h[k-1].y - h[k-2].y) * (a[i].x - h[k-2].x) <= 0.0f) k--;
+            h[k++] = a[i];
+        }
+        for (int i = n - 2, t = k + 1; i >= 0; --i) {
+            while (k >= t && (h[k-1].x - h[k-2].x) * (a[i].y - h[k-2].y) - (h[k-1].y - h[k-2].y) * (a[i].x - h[k-2].x) <= 0.0f) k--;
+            h[k++] = a[i];
+        }
+        int m = std::max(0, k - 1);
+        for (int i = 0; i < m; ++i) out[i] = h[i];
+        return m;
+    };
+    r.beginShadowBatch();
+    for (const auto& b : world_.level().boxes) {
+        if (!b.visible || !b.solid) continue;
+        if (std::max(b.size.x, b.size.z) > 48.0f) continue;
+        float ground = b.pos.y - b.size.y * 0.5f;
+        if (ground > 14.0f || ground < -6.0f) continue;
+        Vec3 toCam = b.pos - cam.pos;
+        if (glm::dot(toCam, toCam) > range * range) continue;
+        float hx = b.size.x * 0.5f, hz = b.size.z * 0.5f;
+        float cr = std::cos(b.yaw), sr = std::sin(b.yaw);
+        Vec2 corners[8];
+        int cn = 0;
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int sz = -1; sz <= 1; sz += 2)
+                corners[cn++] = Vec2(b.pos.x + sx * hx * cr + sz * hz * sr,
+                                     b.pos.z - sx * hx * sr + sz * hz * cr);
+        Vec2 base[8];
+        int bn = hull(corners, 4, base);
+        if (bn < 3) continue;
+        // How far the silhouette slides per metre of height along the light ray:
+        float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
+        float height = std::min(b.size.y, 40.0f);
+        float y = ground + 0.035f;
+        // Top hull = base hull translated by the shadow offset (the sun's shadow volume).
+        // The shadow is the union: base polygon + swept quads between matching hull points.
+        Vec2 top[8];
+        for (int i = 0; i < bn; ++i) top[i] = Vec2(base[i].x + kx * height, base[i].y + kz * height);
+        float strength = std::min(0.62f, 0.30f + height * 0.012f);
+        Vec3 poly[8];
+        for (int i = 0; i < bn; ++i) poly[i] = Vec3(base[i].x, y, base[i].y);
+        r.drawShadowPoly3D(poly, bn, strength);
+        // Swept sides: quad (base[i], base[i+1], top[i+1], top[i]) for each hull edge.
+        for (int i = 0; i < bn; ++i) {
+            int j = (i + 1) % bn;
+            Vec3 q[4] = { Vec3(base[i].x, y, base[i].y), Vec3(base[j].x, y, base[j].y),
+                          Vec3(top[j].x, y, top[j].y), Vec3(top[i].x, y, top[i].y) };
+            r.drawShadowPoly3D(q, 4, strength);
+        }
+        for (int i = 0; i < bn; ++i) poly[i] = Vec3(top[i].x, y, top[i].y);
+        r.drawShadowPoly3D(poly, bn, strength);
+    }
+    // Props and dynamic crates: same silhouette from their world AABB, swept by their height.
+    if (g_physics) {
+        for (const auto& rb : g_physics->bodies()) {
+            if (!rb.dynamic && rb.kind != BodyKind::Dynamic) continue;
+            if (glm::dot(rb.pos - cam.pos, rb.pos - cam.pos) > range * range) continue;
+            Vec3 he = rb.worldHalfExtents();
+            float ground = rb.pos.y - he.y;
+            if (ground > 14.0f) continue;
+            Vec2 corners[4] = { Vec2(rb.pos.x - he.x, rb.pos.z - he.z), Vec2(rb.pos.x + he.x, rb.pos.z - he.z),
+                                Vec2(rb.pos.x + he.x, rb.pos.z + he.z), Vec2(rb.pos.x - he.x, rb.pos.z + he.z) };
+            float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
+            float h = std::min(he.y * 2.0f, 20.0f);
+            float y = ground + 0.035f;
+            Vec3 poly[4];
+            for (int i = 0; i < 4; ++i) poly[i] = Vec3(corners[i].x, y, corners[i].y);
+            r.drawShadowPoly3D(poly, 4, 0.40f);
+            Vec3 poly2[4];
+            for (int i = 0; i < 4; ++i) poly2[i] = Vec3(corners[i].x + kx * h, y, corners[i].y + kz * h);
+            r.drawShadowPoly3D(poly2, 4, 0.40f);
+            for (int i = 0; i < 4; ++i) {
+                int j = (i + 1) % 4;
+                Vec3 q[4] = { poly[i], poly[j], poly2[j], poly2[i] };
+                r.drawShadowPoly3D(q, 4, 0.40f);
+            }
+        }
+    }
+    r.flushShadowBatch();
+}
+
+Renderer& Game::renderer() { return *g_renderer; }
+
 void Game::render() {
     if (dedicated_ || !g_renderer) return;
     Renderer& r = *g_renderer;
@@ -871,11 +1088,17 @@ void Game::render() {
         r.setCamera(cam);
         r.setFog(Color::hex(world_.level().fogHex), world_.level().fogStart, world_.level().fogEnd);
         r.setLightScale(world_.level().night ? 0.22f : 1.0f);
+        // The key light direction: high sun by day, a steep cold moon by night. It drives
+        // both the diffuse term and the projected shadow geometry, so shadows move with it.
+        if (world_.level().night) r.setLightDir(Vec3(0.22f, 0.78f, 0.58f));
+        else r.setLightDir(Vec3(0.44f, 0.74f, 0.51f));
+        syncLights(0.0f, now_);
         r.setSky(world_.loaded() ? g_textureManager->get(world_.level().skyTex) : 0);
         r.beginFrame(sky);
         // Pass 0: world geometry, props, decals, particles and bullet impacts.
         r.beginPass(0);
         world_.render(r, *g_textureManager, *g_modelManager);
+        renderSunShadows(r);
         // ground weapons: physical bodies. Position and orientation come from the rigid
         // body (they fall, tumble and settle on the floor); a weapon placed in the map with
         // no body yet keeps the old resting pose.

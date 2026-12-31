@@ -4,6 +4,7 @@
 #include "script.hpp"
 #include "world.hpp"
 #include "player.hpp"
+#include "lights.hpp"
 #include "weapons.hpp"
 #include "particles.hpp"
 #include "hud.hpp"
@@ -61,6 +62,11 @@ public:
     bool inGame() const { return inGame_; }
     bool dedicated() const { return dedicated_; }
 
+    LightSystem& lights() { return lights_; }
+    void setFlashlight(bool on, bool shadow = false) { flashlightOn_ = on; flashlightShadow_ = shadow; }
+    bool flashlightOn() const { return flashlightOn_; }
+    Renderer& renderer();
+    ParticleSystem& particles() { return particles_; }
     Console& console() { return console_; }
     World& world() { return world_; }
     Player& player() { return player_; }
@@ -98,6 +104,17 @@ private:
     Player player_;
     WeaponLibrary weaponLib_;
     ParticleSystem particles_;
+    LightSystem lights_;                 // map lamps + dynamic flashes (muzzle, blasts)
+    float lightTime_ = 0.0f;
+    float blinker_ = 0.0f;               // signal/tower beacon blink timer
+    bool flashlightOn_ = false, flashlightShadow_ = false;
+    bool sunShadow_ = true;             // r_shadows: projected sun shadows
+    std::vector<int> litSel_;             // scratch for LightSystem::select
+    std::vector<Vec4> lightPos_;            // scratch: uploaded point-light positions
+    std::vector<Vec3> lightCol_;
+    void spawnMapLights();              // scan map decos for lamp heads (once per load)
+    void syncLights(float dt, float now); // update + upload nearest lights
+    void renderSunShadows(Renderer& r);   // real projected shadows from the key light
     HUD hud_;
     Menus menus_;
     AudioEngine audio_;

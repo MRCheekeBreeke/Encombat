@@ -126,6 +126,15 @@ public:
     void setBlur(bool on);
     void setFog(const Color& color, float start, float end);
     void setLightScale(float s) { lightScale_ = s; }
+    // Direction TOWARDS the key light (the sun / moon). Drives the diffuse term in both
+    // renderers and the geometric shadow projection (shadows stretch away from the sun).
+    void setLightDir(const Vec3& d);
+    Vec3 lightDir() const { return lightDir_; }
+    // Point lights for the current frame: the nearest few are kept (fixed slots, no heap
+    // work in the draw path) and summed on top of the key/fill/ambient model in both the
+    // GL fragment shader and the software per-vertex lighting.
+    void setPointLights(const std::vector<Vec4>& posRadius, const std::vector<Vec3>& color);
+    static constexpr int kMaxPointLights = 8;
 
     RenderStats stats() const { return stats_; }
     int width() const { return w_; }
@@ -175,7 +184,16 @@ private:
     std::map<const void*, CachedMesh> meshCache_;
     const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
     struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
-                 lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1; } u3d_;
+                 lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1;
+                 int lightCount=-1; int lightPos[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1};
+                 int lightCol[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1}; } u3d_;
+    // Point lights uploaded for the current frame (xyz position, w radius; colour already
+    // multiplied by intensity).
+    int pointLightCount_ = 0;
+    Vec4 pointLightPos_[kMaxPointLights];
+    Vec3 pointLightCol_[kMaxPointLights];
+    Vec3 lightDir_{0.4f, 0.8f, 0.3f};
+    void uploadPointLightsGL();
     struct U2D { int res=-1, color=-1, color2=-1, gradient=-1, textured=-1, tex=-1, useVC=-1; } u2d_;
     struct USky { int invVP=-1, tint=-1, horizon=-1, camPos=-1, sky=-1, nightGain=-1; } usky_;
     bool uniformsResolved_ = false;

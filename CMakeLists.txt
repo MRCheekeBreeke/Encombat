@@ -52,7 +52,8 @@ set(CORE_SOURCES
   src/core/model.cpp
   src/core/particles.cpp
   src/core/audio.cpp
-  src/core/physics.cpp
+  src/core/lights.cpp
+	src/core/physics.cpp
   src/core/ballistics.cpp
   src/core/world.cpp
   src/core/player.cpp

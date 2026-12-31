@@ -106,6 +106,9 @@ struct Player {
     // Key 1/2: the game hooks this so the weapon in hand is dropped on the ground as a
     // physics body before the switch, instead of vanishing from the slot.
     std::function<void()> onSwitchRequest;
+    // Fired at the muzzle whenever a shot goes off: Game turns it into a short-lived point
+    // light so shooting in a dark tunnel actually lights the walls.
+    std::function<void(const Vec3&)> onMuzzleFlash;
     int stepVariant = 0;
     float stepAccum = 0.0f;
     float breathTimer = 0.0f;

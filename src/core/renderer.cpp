@@ -98,6 +98,9 @@ uniform sampler2D uTex; uniform bool uTextured;
 uniform vec3 uLightDir; uniform vec3 uLightColor; uniform vec3 uCamPos;
 uniform vec3 uFogColor; uniform vec2 uFogRange;
 uniform float uCard;
+uniform int uLightCount;
+uniform vec4 uLightPos[8];   // xyz = position, w = radius
+uniform vec3 uLightCol[8];   // colour * intensity
 // Night vision: an image intensifier is a MONOCHROME (P43 phosphor) device fed by a
 // near-IR-weighted sensor, not a green tint over a colour image. The light term is
 // replaced by a gain-scaled, weighted luminance; a phosphor LUT is applied last.
@@ -129,6 +132,20 @@ void main(){
   // Key light + cool fill light + hemisphere ambient: vertical faces read instead of
   // dropping to near black. A gentle 0.86 gamma lift opens the mid tones.
   vec3 col = c.rgb * vTint.rgb * (0.30 + 0.42*diff + 0.21*fill + 0.28*hemi) * uLightColor;
+  // Point lights: N.L with a smooth distance falloff (zero at the light's radius), added
+  // after the base term so a lamp pool can locally overpower the night ambient.
+  for (int i = 0; i < 8; ++i) {
+    if (i >= uLightCount) break;
+    vec3 toL = uLightPos[i].xyz - vWorldPos;
+    float dist = length(toL);
+    float rad = max(uLightPos[i].w, 0.05);
+    if (dist < rad) {
+      float att = 1.0 - dist / rad;
+      att *= att;
+      float nl = max(dot(n, toL / max(dist, 0.001)), 0.0);
+      col += c.rgb * vTint.rgb * uLightCol[i] * (nl * att);
+    }
+  }
   col = pow(max(col, vec3(0.0)), vec3(0.86));
   // fresnel rim based on the actual fragment-to-camera direction
   vec3 viewDir = normalize(uCamPos - vWorldPos);
@@ -360,6 +377,13 @@ void Renderer::resolveUniforms() {
         u3d_.fogRange = glGetUniformLocation(prog3D_, "uFogRange");
         u3d_.card = glGetUniformLocation(prog3D_, "uCard");
         u3d_.nightGain = glGetUniformLocation(prog3D_, "uNightGain");
+        u3d_.lightCount = glGetUniformLocation(prog3D_, "uLightCount");
+        for (int i = 0; i < kMaxPointLights; ++i) {
+            std::string pn = "uLightPos[" + std::to_string(i) + "]";
+            std::string cn = "uLightCol[" + std::to_string(i) + "]";
+            u3d_.lightPos[i] = glGetUniformLocation(prog3D_, pn.c_str());
+            u3d_.lightCol[i] = glGetUniformLocation(prog3D_, cn.c_str());
+        }
     }
     if (prog2D_) {
         u2d_.res = glGetUniformLocation(prog2D_, "uRes");
@@ -733,6 +757,30 @@ void Renderer::endFrame() {
 
 void Renderer::setCamera(const Camera& cam) { cam_ = cam; viewValid_ = false; }
 
+void Renderer::setLightDir(const Vec3& d) {
+    float l = glm::length(d);
+    lightDir_ = l > 1e-5f ? d / l : Vec3(0.4f, 0.8f, 0.3f);
+}
+
+void Renderer::setPointLights(const std::vector<Vec4>& posRadius, const std::vector<Vec3>& color) {
+    int n = int(std::min<size_t>(kMaxPointLights, std::min(posRadius.size(), color.size())));
+    pointLightCount_ = n;
+    for (int i = 0; i < n; ++i) {
+        pointLightPos_[i] = posRadius[size_t(i)];
+        pointLightCol_[i] = color[size_t(i)];
+    }
+}
+
+void Renderer::uploadPointLightsGL() {
+    if (!prog3D_ || u3d_.lightCount < 0) return;
+    glUniform1i(u3d_.lightCount, pointLightCount_);
+    for (int i = 0; i < pointLightCount_; ++i) {
+        glUniform4f(u3d_.lightPos[i], pointLightPos_[i].x, pointLightPos_[i].y, pointLightPos_[i].z,
+                    pointLightPos_[i].w);
+        glUniform3f(u3d_.lightCol[i], pointLightCol_[i].x, pointLightCol_[i].y, pointLightCol_[i].z);
+    }
+}
+
 void Renderer::drawMeshVC(const float* verts, int vertCount, const float* uvs, const float* normals,
                           const float* cols, const Mat4& model, const Color& tint, unsigned texId, bool textured) {
     vcNext_ = cols;
@@ -754,7 +802,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         Mat4 proj = cam_.proj(float(w_) / float(h_));
         Mat4 mv = view * model;
         Mat3 nrmMat = Mat3(mv);
-        Vec3 lightDir = glm::normalize(Vec3(0.4f, 0.8f, 0.3f));
+        Vec3 lightDir = lightDir_;
         Vec3 fillDir = glm::normalize(Vec3(-0.55f, 0.25f, -0.65f));
         // Per-vertex data in *eye space* (needed for near-plane clipping),
         // plus projected screen coords for the actual rasterisation.
@@ -781,7 +829,26 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                     }
                     diff = 0.30f + 0.42f * sun + 0.21f * fill + 0.28f * hemi;
                 }
-                ev[j].light = diff * lightScale_;
+                // Point lights: shade the vertex with the sum of the nearest lamps, using the
+                // model-space normal on the way to world space (the old model had no point
+                // lights at all, so a lamp head was only a bright box with no pool under it).
+                float pl = 0.0f;
+                if (pointLightCount_ > 0 && normals) {
+                    Vec3 wp = Vec3(model * Vec4(verts[(i+j)*3], verts[(i+j)*3+1], verts[(i+j)*3+2], 1.0f));
+                    Vec3 wn = glm::normalize(Mat3(model) * Vec3(normals[(i+j)*3], normals[(i+j)*3+1], normals[(i+j)*3+2]));
+                    for (int li = 0; li < pointLightCount_; ++li) {
+                        Vec3 d = Vec3(pointLightPos_[li]) - wp;
+                        float dist = glm::length(d);
+                        float rad = std::max(0.05f, pointLightPos_[li].w);
+                        if (dist >= rad) continue;
+                        float att = 1.0f - dist / rad;
+                        att *= att;
+                        float nl = std::max(0.0f, glm::dot(wn, d / std::max(dist, 0.001f)));
+                        float lum = pointLightCol_[li].x * 0.30f + pointLightCol_[li].y * 0.59f + pointLightCol_[li].z * 0.11f;
+                        pl += nl * att * lum;
+                    }
+                }
+                ev[j].light = (diff * lightScale_ + pl);
             }
             // Clip the triangle against the near plane z = -NEAR in eye space
             // (OpenGL eye space looks down -Z). Keeps geometry that straddles the camera.
@@ -858,8 +925,9 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     unsigned gid = textured ? glTexture(texId) : 0;
     glUniform1i(u3d_.textured, gid ? 1 : 0);
     glUniform1i(u3d_.tex, 0);
-    glUniform3f(u3d_.lightDir, 0.4f, 0.8f, 0.3f);
+    glUniform3f(u3d_.lightDir, lightDir_.x, lightDir_.y, lightDir_.z);
     glUniform3f(u3d_.lightColor, lightScale_, lightScale_, lightScale_);
+    uploadPointLightsGL();
     glUniform3f(u3d_.camPos, cam_.pos.x, cam_.pos.y, cam_.pos.z);
     if (gid) {
         glActiveTexture(GL_TEXTURE0);
@@ -982,8 +1050,9 @@ void Renderer::drawMeshCached(const float* verts, int vertCount, const float* uv
     unsigned gid = textured ? glTexture(texId) : 0;
     glUniform1i(u3d_.textured, gid ? 1 : 0);
     glUniform1i(u3d_.tex, 0);
-    glUniform3f(u3d_.lightDir, 0.4f, 0.8f, 0.3f);
+    glUniform3f(u3d_.lightDir, lightDir_.x, lightDir_.y, lightDir_.z);
     glUniform3f(u3d_.lightColor, lightScale_, lightScale_, lightScale_);
+    uploadPointLightsGL();
     glUniform3f(u3d_.camPos, cam_.pos.x, cam_.pos.y, cam_.pos.z);
     if (gid) {
         glActiveTexture(GL_TEXTURE0);

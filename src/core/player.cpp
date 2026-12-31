@@ -279,6 +279,7 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
         ball.fire(muzzle, dir, a, id);
     }
     if (fx) fx->spawnMuzzleFlash(muzzle, fwd);
+    if (onMuzzleFlash) onMuzzleFlash(muzzle);
     if (eff.suppressed) audio.play("snd/suppressed.ews", 0.75f, randf(0.95f, 1.05f));
     else audio.play(d->sound, 0.85f, randf(0.95f, 1.05f));
     recoilPitch += eff.recoil * (adsBlend > 0.5f ? 0.65f : 1.0f);
