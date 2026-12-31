@@ -85,9 +85,31 @@ void ModelManager::draw(const Model* m, const Mat4& model, const Color& tint) co
         bool textured = !sm.texture.empty();
         if (textured && tex_) tex = tex_->get(sm.texture);
         Color c = tint;
-        if (!sm.verts.empty() && (sm.verts[0].color.r + sm.verts[0].color.g + sm.verts[0].color.b > 0.001f))
+        // Per-vertex colours: a submesh can carry several tones (polymer / steel / wood).
+        // When present they multiply the model tint; the legacy single-colour path is kept
+        // for models whose vertices all share one colour.
+        std::vector<float> cols(n * 3);
+        bool vc = false;
+        for (int i = 0; i < n; ++i) {
+            cols[i*3] = sm.verts[i].color.x; cols[i*3+1] = sm.verts[i].color.y; cols[i*3+2] = sm.verts[i].color.z;
+            if (sm.verts[i].color.x != sm.verts[0].color.x || sm.verts[i].color.y != sm.verts[0].color.y ||
+                sm.verts[i].color.z != sm.verts[0].color.z) vc = true;
+        }
+        if (!vc && !sm.verts.empty() && (sm.verts[0].color.r + sm.verts[0].color.g + sm.verts[0].color.b > 0.001f))
             c = Color(tint.r * sm.verts[0].color.r, tint.g * sm.verts[0].color.g, tint.b * sm.verts[0].color.b, tint.a);
-        g_renderer->drawMesh(verts.data(), n, textured ? uvs.data() : nullptr, norms.data(), model, c, tex, textured);
+        bool card = false;
+        if (textured && tex) {
+            const Texture* ti = tex_->info(tex);
+            card = ti && ti->hasAlpha;
+        }
+        if (vc) {
+            g_renderer->drawMeshVC(verts.data(), n, textured ? uvs.data() : nullptr, norms.data(), cols.data(),
+                                   model, c, tex, textured);
+        } else if (card) {
+            g_renderer->drawMeshCard(verts.data(), n, uvs.data(), norms.data(), model, c, tex, textured);
+        } else {
+            g_renderer->drawMesh(verts.data(), n, textured ? uvs.data() : nullptr, norms.data(), model, c, tex, textured);
+        }
     }
 }
 

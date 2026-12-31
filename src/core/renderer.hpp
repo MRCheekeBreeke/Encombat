@@ -39,10 +39,30 @@ public:
     void setCamera(const Camera& cam);
     void drawMesh(const float* verts, int vertCount, const float* uvs, const float* normals,
                   const Mat4& model, const Color& tint, unsigned texId, bool textured);
+    // A double-sided alpha card (foliage, banners). Same as drawMesh but the fragment shader
+    // discards low-alpha texels so cards depth-test correctly instead of painting quads.
+    void drawMeshCard(const float* verts, int vertCount, const float* uvs, const float* normals,
+                      const Mat4& model, const Color& tint, unsigned texId, bool textured);
+    // Per-vertex colour variant (optional `cols`, 3 floats per vertex): lets one .emd
+    // submesh carry polymer/steel/wood tone variation instead of a single flat tint.
+    void drawMeshVC(const float* verts, int vertCount, const float* uvs, const float* normals,
+                    const float* cols, const Mat4& model, const Color& tint, unsigned texId, bool textured);
     void drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId = 0, bool textured = false);
     // Box rotated around the Y axis with UVs in world units (so any rotation still tiles).
     // Used for trees/logs/rocks scattered on terrain, where axis-aligned boxes look stamped.
     void drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId = 0, bool textured = false);
+    // Box whose three face pairs carry separate materials (wall / top / side). Faces with a
+    // zero texture id fall back to the base texture; the tint applies to every face.
+    struct BoxTex { unsigned side = 0, top = 0, bottom = 0; };
+    void drawBoxTex(const Vec3& center, const Vec3& size, float yaw, const Color& color,
+                    unsigned texId, bool textured, const BoxTex& bt, float uvScale = 0.5f);
+    // Ground-projected cast shadow: a convex polygon (already in world space, slightly
+    // above the ground) that only darkens the pixels it covers (multiplicative blend, no
+    // depth write). Two nested hulls give a soft penumbra edge.
+    void drawShadowPoly3D(const Vec3* pts, int count, float strength);
+    // Soft ground shadow cast by a box under the key light: a screen-space quad strip that
+    // darkens pixels inside the projected silhouette (cheap contact shadow, no shadow maps).
+    void drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength);
     // Box in an arbitrary parent space (model matrix), e.g. an attachment rigidly attached to
     // the weapon view model: it follows every rotation of the weapon and the camera.
     void drawBoxModel(const Vec3& localCenter, const Vec3& size, const Mat4& model, const Color& color,
@@ -80,7 +100,7 @@ private:
     Camera cam_;
     RenderStats stats_;
     unsigned prog3D_ = 0, prog2D_ = 0, progSky_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
-    unsigned uvbuf_ = 0, nbuf_ = 0;
+    unsigned uvbuf_ = 0, nbuf_ = 0, vcbuf_ = 0;
     bool nightVision_ = false;
     float damageFlash_ = 0, vignette_ = 0;
     bool blur_ = false;
@@ -110,7 +130,7 @@ private:
                   float u0, float v0, float u1, float v1, const Color& tint);
     void cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Color& col);
     // Perspective-correct, depth-tested, textured shaded triangle for the software path.
-    struct SoftVert { Vec3 screen; float iw = 1; Vec2 uv; float light = 1; };
+    struct SoftVert { Vec3 screen; float iw = 1; Vec2 uv; float light = 1; Vec3 nrm{0,0,0}; Vec3 col{1,1,1}; };
     struct SoftTri {
         SoftVert v[3];
         const uint8_t* pix = nullptr;
@@ -118,9 +138,16 @@ private:
         bool mask = false;
         bool hasAlpha = false;
         bool opaque = false;
+        bool shadow = false;      // multiply-only slab (no depth write, never occludes)
+        bool twoSided = false;    // card: alpha-blended, thin geometry, softened shade
         int pass = 0;
         Color tint;
     };
+    bool shadowPass_ = false;
+    bool twoSidedNext_ = false;   // set by drawMeshCard() for the following drawMesh call
+    const float* vcNext_ = nullptr;   // per-vertex colours for the following drawMesh call
+    // Software path: pick the surface for a triangle and fill in its sampling state.
+    void bindSurface(SoftTri& t, unsigned texId) const;
     // 3D triangles are queued during a frame and rasterised band-parallel in endFrame().
     void queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
                          unsigned texId, const Color& tint);

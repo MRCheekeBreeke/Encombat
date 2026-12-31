@@ -10,6 +10,8 @@ Fonts (data/fonts/*.ttf) and AI-generated art (data/art/*.png) are external inpu
 import os, sys, math, zlib, struct, json, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pngutil import read_png, resize_rgba, write_png
+import meshgen as mg
+import gen_tex
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, 'data')
@@ -809,63 +811,336 @@ def box_tris(center, size, color=(1,1,1), uvscale=1.0):
     return tris
 
 def weapon_model(cls):
-    """Build distinct weapon silhouettes per weapon class (offline, saved as .emd)."""
-    col = (0.46,0.49,0.53)
-    dark = (0.24,0.25,0.27)
-    grip = (0.34,0.29,0.24)
-    tris = []
-    def add(c, s, color=col): tris.extend(box_tris(c, s, color, 2.0))
+    """Weapon view model: receiver, handguard, barrel, sights rail, stock, grip and
+    magazine built from chamfered boxes and cylinders, split across two submeshes
+    (polymer body + steel parts) so the gun reads as a proper firearm, not a wedge."""
+    # Vertex colours multiply the view-model tint (Player::renderViewModel draws the gun
+    # at 1.42..1.48), so steel sits bright, polymer mid and hardware near-black.
+    steel = (0.74, 0.78, 0.82)
+    dark = (0.26, 0.27, 0.30)
+    poly = (0.42, 0.43, 0.45)
+    wood = (0.80, 0.56, 0.34)
+    body = []      # 'tex/metal.etx' (steel + polymer tones via per-vertex colour)
+    parts = []     # 'tex/metal_dark.etx' (small hardware)
+    def add(c, s_, color=steel, bevel=0.012, taper=0.0, lst=None):
+        (lst if lst is not None else body).extend(mg.bevel_box(c, s_, bevel, color, 2.2, taper))
+    def rod(p0, p1, r0, r1=None, color=dark, segs=10, lst=None):
+        (lst if lst is not None else parts).extend(mg.cyl(p0, p1, r0, r1 if r1 is not None else r0, segs, color, 2.2))
+
     if cls == 'pistol':
-        add((0,0,0), (0.05,0.09,0.26)); add((0,-0.09,0.08), (0.04,0.14,0.07), grip)
-        add((0,0.02,-0.16), (0.03,0.03,0.08), dark)
+        add((0, 0.01, 0), (0.048, 0.062, 0.24), steel, 0.008)             # slide
+        add((0, -0.002, 0.0), (0.044, 0.030, 0.23), dark, 0.006)          # frame
+        add((0, -0.06, 0.075), (0.040, 0.115, 0.055), poly, 0.008, taper=0.10)  # grip
+        rod((0, 0.006, -0.12), (0, 0.006, -0.185), 0.011, 0.010, dark)    # barrel tip
+        add((0, 0.046, 0.10), (0.020, 0.014, 0.05), dark, 0.004)          # rear sight
+        add((0, 0.046, -0.105), (0.012, 0.016, 0.014), dark, 0.003)       # front post
+        add((0, -0.045, -0.075), (0.03, 0.05, 0.06), dark, 0.006)         # trigger guard block
     elif cls == 'machine_pistol':
-        add((0,0,0), (0.055,0.11,0.36)); add((0,-0.10,0.10), (0.045,0.16,0.07), grip)
-        add((0,-0.09,-0.10), (0.035,0.15,0.05), dark); add((0,0.03,-0.22), (0.025,0.025,0.10), dark)
+        add((0, 0.01, 0), (0.050, 0.064, 0.30), steel, 0.008)
+        add((0, -0.004, 0.0), (0.046, 0.034, 0.29), dark, 0.006)
+        add((0, -0.065, 0.10), (0.040, 0.125, 0.055), poly, 0.008, taper=0.10)
+        add((0, -0.085, 0.005), (0.030, 0.13, 0.05), dark, 0.006)         # extended mag
+        rod((0, 0.006, -0.15), (0, 0.006, -0.24), 0.011, 0.010, dark)
+        add((0, 0.048, 0.12), (0.020, 0.014, 0.05), dark, 0.004)
+        add((0, 0.048, -0.14), (0.012, 0.016, 0.014), dark, 0.003)
     elif cls == 'pdw':
-        add((0,0,0), (0.06,0.12,0.48)); add((0,-0.11,0.14), (0.04,0.16,0.06), grip)
-        add((0,-0.10,-0.10), (0.04,0.18,0.08), dark); add((0,0.06,-0.02), (0.035,0.045,0.18), dark)
-        add((0,0.02,-0.30), (0.03,0.03,0.14), dark)
+        add((0, 0.012, -0.02), (0.052, 0.072, 0.34), steel, 0.008)
+        add((0, -0.004, 0.02), (0.048, 0.030, 0.30), dark, 0.006)
+        add((0, -0.07, 0.10), (0.040, 0.12, 0.055), poly, 0.008, taper=0.10)
+        add((0, -0.075, -0.045), (0.036, 0.15, 0.06), dark, 0.006)        # mag
+        add((0, 0.060, 0.02), (0.030, 0.030, 0.20), dark, 0.006)          # top rail
+        rod((0, 0.012, -0.19), (0, 0.012, -0.33), 0.013, 0.011, dark)     # barrel
+        add((0, 0.012, -0.20), (0.046, 0.050, 0.16), poly, 0.008)         # foregrip housing
+        add((0, 0.058, 0.14), (0.024, 0.016, 0.06), dark, 0.004)          # rear sight
+        add((0, 0.058, -0.26), (0.014, 0.018, 0.014), dark, 0.003)        # front post
+        add((0, -0.02, 0.22), (0.040, 0.085, 0.10), poly, 0.008, taper=0.12)  # stock
     elif cls == 'assault_rifle':
-        add((0,0,0), (0.065,0.11,0.66)); add((0,-0.11,0.20), (0.045,0.16,0.07), grip)
-        add((0,-0.10,-0.16), (0.05,0.22,0.09), dark); add((0,0.08,-0.02), (0.04,0.055,0.24), dark)
-        add((0,0.01,-0.42), (0.035,0.035,0.22), dark); add((0,0.02,0.30), (0.05,0.09,0.18), grip)
+        add((0, 0.010, 0.0), (0.052, 0.076, 0.44), steel, 0.010)          # receiver
+        add((0, -0.006, -0.02), (0.048, 0.034, 0.42), dark, 0.007)        # lower
+        add((0, 0.046, 0.0), (0.030, 0.022, 0.36), dark, 0.005)           # top rail
+        add((0, 0.012, -0.36), (0.044, 0.058, 0.26), poly, 0.010, taper=0.06)  # handguard
+        for k in range(5):                                                # rail slots
+            add((0, 0.042, -0.28 - k * 0.04), (0.032, 0.010, 0.02), dark, 0.003)
+        rod((0, 0.012, -0.49), (0, 0.012, -0.66), 0.012, 0.010, dark)     # barrel
+        rod((0, 0.012, -0.60), (0, 0.012, -0.70), 0.019, 0.019, dark, 10) # muzzle brake
+        add((0, -0.078, 0.10), (0.042, 0.14, 0.06), poly, 0.008, taper=0.22)   # pistol grip
+        add((0, -0.085, -0.03), (0.040, 0.17, 0.07), dark, 0.008)         # magazine
+        add((0, -0.002, 0.30), (0.042, 0.10, 0.22), poly, 0.010, taper=0.10)   # stock body
+        add((0, 0.042, 0.40), (0.030, 0.030, 0.06), dark, 0.005)          # cheek riser
+        add((0, 0.010, 0.435), (0.046, 0.12, 0.025), dark, 0.005)         # butt plate
+        add((0, 0.060, -0.60), (0.012, 0.022, 0.014), dark, 0.003)        # front post
+        add((0, 0.060, 0.16), (0.028, 0.018, 0.05), dark, 0.004)          # rear sight block
     elif cls == 'shotgun':
-        add((0,0.02,0), (0.07,0.10,0.72)); add((0,-0.07,0.24), (0.06,0.08,0.26), grip)
-        add((0,0.10,-0.10), (0.05,0.04,0.42), dark); add((0,0.01,-0.44), (0.04,0.04,0.20), dark)
+        add((0, 0.014, 0.0), (0.050, 0.070, 0.34), steel, 0.010)
+        add((0, 0.040, -0.08), (0.030, 0.024, 0.20), dark, 0.006)
+        rod((0, 0.026, -0.18), (0, 0.026, -0.66), 0.015, 0.015, dark, 10)   # barrel (upper)
+        rod((0, -0.004, -0.18), (0, -0.004, -0.54), 0.014, 0.014, dark, 10) # tube magazine
+        add((0, 0.004, -0.34), (0.046, 0.052, 0.22), wood, 0.010, taper=0.04)  # pump fore-end
+        add((0, -0.070, 0.10), (0.040, 0.11, 0.06), wood, 0.008, taper=0.2)
+        add((0, -0.002, 0.28), (0.044, 0.10, 0.24), wood, 0.012, taper=0.14)   # stock
+        add((0, 0.012, 0.405), (0.048, 0.12, 0.022), dark, 0.005)
+        add((0, 0.050, -0.61), (0.014, 0.014, 0.014), dark, 0.003)        # bead
     elif cls == 'sniper':
-        add((0,0,0), (0.06,0.10,0.92)); add((0,-0.10,0.22), (0.04,0.15,0.06), grip)
-        add((0,0.11,-0.04), (0.055,0.065,0.36), dark); add((0,0.01,-0.60), (0.03,0.03,0.32), dark)
-        add((0,-0.04,0.34), (0.04,0.12,0.24), grip)
+        add((0, 0.010, 0.0), (0.052, 0.074, 0.50), steel, 0.010)
+        add((0, 0.048, -0.02), (0.030, 0.024, 0.42), dark, 0.006)
+        add((0, 0.012, -0.40), (0.040, 0.050, 0.26), poly, 0.010, taper=0.05)
+        rod((0, 0.014, -0.54), (0, 0.014, -0.86), 0.013, 0.010, dark, 10)   # long barrel
+        rod((0, 0.014, -0.82), (0, 0.014, -0.90), 0.020, 0.020, dark, 10)   # brake
+        add((0, -0.078, 0.12), (0.040, 0.13, 0.06), poly, 0.008, taper=0.2)
+        add((0, -0.080, -0.02), (0.036, 0.14, 0.07), dark, 0.008)          # mag
+        add((0, -0.004, 0.32), (0.044, 0.10, 0.26), poly, 0.012, taper=0.14)   # stock
+        add((0, 0.046, 0.42), (0.030, 0.036, 0.09), dark, 0.006)           # cheek pad
+        add((0, 0.010, 0.455), (0.048, 0.13, 0.022), dark, 0.005)
+        # scope body (so the gun reads as a scoped rifle even without an optic attached)
+        rod((0, 0.104, -0.10), (0, 0.104, 0.26), 0.026, 0.026, dark, 12)
+        rod((0, 0.104, -0.20), (0, 0.104, -0.10), 0.032, 0.026, dark, 12)
+        rod((0, 0.104, 0.26), (0, 0.104, 0.34), 0.030, 0.030, dark, 12)
+        add((0, 0.078, -0.04), (0.022, 0.030, 0.05), dark, 0.004)          # ring mounts
+        add((0, 0.078, 0.16), (0.022, 0.030, 0.05), dark, 0.004)
     elif cls == 'lmg':
-        add((0,0,0), (0.09,0.14,0.82)); add((0,-0.13,0.22), (0.05,0.16,0.07), grip)
-        add((0,-0.13,-0.12), (0.12,0.20,0.18), dark); add((0,0.09,-0.04), (0.05,0.05,0.26), dark)
-        add((0,0.01,-0.52), (0.045,0.045,0.24), dark); add((0,-0.04,0.36), (0.06,0.12,0.24), grip)
+        add((0, 0.014, 0.0), (0.070, 0.090, 0.54), steel, 0.012)
+        add((0, 0.050, 0.0), (0.034, 0.024, 0.46), dark, 0.006)            # feed cover rail
+        add((0, 0.012, -0.44), (0.054, 0.064, 0.28), poly, 0.010)          # heavy handguard
+        rod((0, 0.014, -0.58), (0, 0.014, -0.84), 0.016, 0.013, dark, 12)   # barrel
+        rod((0, 0.014, -0.78), (0, 0.014, -0.90), 0.022, 0.022, dark, 12)   # flash hider
+        add((0, -0.085, 0.10), (0.042, 0.13, 0.06), poly, 0.008, taper=0.2)
+        add((-0.052, -0.030, -0.05), (0.06, 0.20, 0.12), dark, 0.010)      # ammo box (left)
+        add((0, -0.090, -0.08), (0.05, 0.10, 0.10), dark, 0.008)
+        add((0, -0.002, 0.34), (0.050, 0.11, 0.26), poly, 0.012, taper=0.14)   # stock
+        add((0, 0.048, 0.44), (0.032, 0.034, 0.08), dark, 0.006)
+        add((0, 0.010, 0.475), (0.052, 0.14, 0.022), dark, 0.005)
+        # bipod folded under the handguard
+        for sd in (-1, 1):
+            rod((sd * 0.030, -0.030, -0.52), (sd * 0.040, -0.030, -0.34), 0.007, 0.007, dark, 6)
+        add((0, 0.070, -0.66), (0.012, 0.024, 0.014), dark, 0.003)
+        add((0, 0.070, 0.18), (0.030, 0.020, 0.06), dark, 0.004)
     elif cls == 'launcher':
-        add((0,0,0), (0.12,0.12,0.95), (0.34,0.40,0.30)); add((0,-0.12,0.14), (0.05,0.16,0.07), grip)
-        add((0,0,-0.50), (0.14,0.14,0.12), dark); add((0,0,0.48), (0.14,0.14,0.12), dark)
-    return make_emd([(tris, 'tex/metal.etx')])
+        add((0, 0.014, 0.0), (0.120, 0.120, 0.70), (0.28, 0.33, 0.24), 0.026)       # launch tube
+        add((0, 0.014, -0.44), (0.140, 0.140, 0.14), dark, 0.024)                   # muzzle ring
+        add((0, 0.014, 0.40), (0.140, 0.140, 0.12), dark, 0.024)                    # exhaust ring
+        add((0, 0.084, 0.0), (0.030, 0.024, 0.34), dark, 0.006)                     # top rail
+        add((0, -0.070, 0.14), (0.044, 0.13, 0.06), poly, 0.008, taper=0.2)         # pistol grip
+        add((0, -0.066, -0.16), (0.044, 0.12, 0.06), poly, 0.008, taper=0.2)        # fore grip
+        add((0, 0.096, -0.18), (0.020, 0.026, 0.06), dark, 0.004)                   # front sight
+        add((0, 0.096, 0.16), (0.024, 0.024, 0.05), dark, 0.004)                    # rear sight
+        add((0, -0.004, 0.36), (0.060, 0.10, 0.12), dark, 0.010)                    # butt pad
+    return make_emd([(body, 'tex/metal.etx'), (parts, 'tex/metal.etx')])
 
 def crate_model():
-    return make_emd([(box_tris((0,0,0),(1,1,1),(0.9,0.9,0.9),1.0), 'tex/crate.etx')])
+    """Wooden supply crate: planked body, steel corner straps, a lid seam and stencil."""
+    tris = mg.bevel_box((0, 0, 0), (1.0, 1.0, 1.0), 0.035, (0.92, 0.88, 0.80), 1.0)
+    tris += mg.bevel_box((0, 0.46, 0), (1.02, 0.10, 1.02), 0.02, (0.80, 0.78, 0.70), 1.0)   # lid rim
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            tris += mg.bevel_box((sx * 0.42, 0, sz * 0.42), (0.10, 1.0, 0.10), 0.015, (0.42, 0.44, 0.46), 1.0)
+    return make_emd([(tris, 'tex/crate.etx')])
 
 def barrel_model():
-    return make_emd([(box_tris((0,0,0),(0.62,1.0,0.62),(0.9,0.9,0.9),1.0), 'tex/metal.etx')])
+    """Steel drum: cylinder body with two rolling hoops, lid rim and bung."""
+    tris = []
+    tris += mg.cyl((0, -0.5, 0), (0, 0.5, 0), 0.305, 0.305, 16, (0.86, 0.86, 0.86), 1.0, caps=False)
+    for y in (-0.200, 0.200):
+        tris += mg.cyl((0, y - 0.030, 0), (0, y + 0.030, 0), 0.322, 0.322, 16, (0.92, 0.92, 0.92), 1.0, caps=False)
+    tris += mg.cyl((0, 0.5, 0), (0, 0.535, 0), 0.31, 0.31, 16, (0.80, 0.80, 0.80), 1.0, caps=True)
+    tris += mg.cyl((0, 0.535, 0), (0, 0.56, 0), 0.07, 0.07, 8, (0.55, 0.55, 0.55), 1.0, caps=True)
+    tris += mg.cyl((0, -0.5, 0), (0, -0.455, 0), 0.31, 0.31, 16, (0.70, 0.70, 0.70), 1.0, caps=True)
+    return make_emd([(tris, 'tex/metal.etx')])
 
 def soldier_model():
+    """Soldier silhouette: helmet, torso with plate carrier, limbs, boots, rifle block."""
     tris = []
-    tris += box_tris((0,1.50,0), (0.34,0.36,0.26), (0.8,0.8,0.8))  # head/helmet
-    tris += box_tris((0,1.00,0), (0.52,0.68,0.30), (0.35,0.38,0.32))  # torso
-    tris += box_tris((-0.16,0.42,0), (0.20,0.80,0.22), (0.25,0.27,0.24))
-    tris += box_tris((0.16,0.42,0), (0.20,0.80,0.22), (0.25,0.27,0.24))
-    tris += box_tris((-0.36,1.02,0), (0.16,0.62,0.18), (0.30,0.32,0.28))
-    tris += box_tris((0.36,1.02,0), (0.16,0.62,0.18), (0.30,0.32,0.28))
+    tris += mg.sphere((0, 1.66, 0), (0.15, 0.16, 0.15), 5, 10, (0.42, 0.44, 0.34))        # helmet
+    tris += mg.sphere((0, 1.55, 0.01), (0.085, 0.10, 0.09), 4, 8, (0.55, 0.47, 0.40))   # face
+    tris += mg.bevel_box((0, 1.22, 0), (0.44, 0.56, 0.26), 0.05, (0.36, 0.40, 0.30))   # torso
+    tris += mg.bevel_box((0, 1.26, -0.145), (0.32, 0.36, 0.08), 0.03, (0.22, 0.25, 0.19))  # plate carrier
+    tris += mg.bevel_box((-0.30, 1.22, 0), (0.13, 0.50, 0.16), 0.04, (0.34, 0.38, 0.28))  # arms
+    tris += mg.bevel_box((0.30, 1.22, 0), (0.13, 0.50, 0.16), 0.04, (0.34, 0.38, 0.28))
+    tris += mg.cyl((-0.12, 0.94, 0), (-0.11, 0.10, 0), 0.085, 0.075, 8, (0.30, 0.33, 0.25))   # legs
+    tris += mg.cyl((0.12, 0.94, 0), (0.11, 0.10, 0), 0.085, 0.075, 8, (0.30, 0.33, 0.25))
+    tris += mg.bevel_box((-0.11, 0.045, 0.03), (0.12, 0.09, 0.24), 0.02, (0.12, 0.12, 0.12))   # boots
+    tris += mg.bevel_box((0.11, 0.045, 0.03), (0.12, 0.09, 0.24), 0.02, (0.12, 0.12, 0.12))
+    tris += mg.bevel_box((0.20, 1.20, -0.26), (0.06, 0.10, 0.62), 0.015, (0.20, 0.21, 0.23))   # rifle
     return make_emd([(tris, 'tex/metal.etx')])
+
+# ------------------------------------------------------------------ foliage & world prop models
+def tree_conifer_model(seed=1, height=6.4):
+    """Spruce: tapered trunk + four rimmed needle cone tiers + crossed alpha spray cards."""
+    rn = random.Random(seed)
+    tris = []          # 'tex/tree_bark.etx'
+    needles = []       # 'tex/foliage_needles.etx' (opaque)
+    leaf = []          # 'tex/foliage_conifer.etx' (alpha card)
+    th = height * 0.42
+    tris += mg.cyl((0, 0, 0), (0, th, 0), 0.15, 0.07, 8, (1, 1, 1), 1.0)
+    # root flare
+    tris += mg.cyl((0, 0.0, 0), (0, 0.30, 0), 0.22, 0.15, 8, (1, 1, 1), 1.0, caps=False)
+    tiers = 4
+    for k in range(tiers):
+        t = k / (tiers - 1.0)
+        base_y = th * 0.72 + t * (height - th * 0.72 - 1.1)
+        rad = (1.55 - 0.95 * t) * (0.9 + 0.2 * rn.random())
+        h = (height - th * 0.72) / tiers * 1.9
+        needles += mg.cone((0, base_y, 0), rad, h, 9, (0.90 + 0.12 * t, 1.0, 0.90), 1.0, jag=0.18, seed=seed * 13 + k)
+        # a darker under-skirt so the tier reads from below
+        needles += mg.cone((0, base_y - 0.18, 0), rad * 0.92, 0.36, 9, (0.62, 0.70, 0.62), 1.0, jag=0.2, seed=seed * 17 + k)
+    # crossed foliage cards around the canopy silhouette for a ragged edge
+    for k in range(5):
+        ang = k / 5.0 * math.pi
+        cy = th * 0.60 + (height - th * 0.6) * 0.42
+        leaf += mg.card((0, cy, 0), 2.0, height * 0.58, (1, 1, 1), yaw=ang, pitch=0.16)
+    return make_emd([(tris, 'tex/tree_bark.etx'), (needles, 'tex/foliage_needles.etx'),
+                     (leaf, 'tex/foliage_conifer.etx')])
+
+def tree_broadleaf_model(seed=2, height=6.2):
+    """Oak/beech: forked trunk + clustered sphere crown + foliage cards."""
+    rn = random.Random(seed)
+    tris = []          # bark
+    leaf = []          # alpha card cluster
+    leafsolid = []     # textured crown blobs (no alpha) behind the cards
+    th = height * 0.44
+    tris += mg.cyl((0, 0, 0), (0, th, 0), 0.19, 0.11, 8, (1, 1, 1), 1.0)
+    tris += mg.cyl((0, 0.0, 0), (0, 0.35, 0), 0.28, 0.19, 8, (1, 1, 1), 1.0, caps=False)
+    for (dx, dz, ang) in ((0.5, 0.2, 0.9), (-0.55, -0.15, -0.8), (0.1, 0.6, 1.3)):
+        tip = (dx * 0.9, th + 0.9, dz * 0.9)
+        tris += mg.cyl((0, th * 0.86, 0), tip, 0.09, 0.055, 6, (1, 1, 1), 1.0, caps=False)
+    # crown: five overlapping ellipsoids (dark base colour via submesh colour)
+    centers = [(0, th + 1.55, 0, 1.55), (0.85, th + 1.15, 0.35, 1.12), (-0.80, th + 1.20, -0.30, 1.08),
+               (0.20, th + 1.10, -0.85, 1.0), (-0.25, th + 1.95, 0.45, 0.95)]
+    for (cx, cy, cz, r) in centers:
+        leafsolid += mg.sphere((cx, cy, cz), (r, r * 0.82, r), 5, 9, (1, 1, 1), 0.6, jitter=0.12, seed=seed + int(r * 10))
+    # alpha cards sticking out of the crown
+    for k in range(7):
+        a = k / 7.0 * math.tau
+        rad = 0.95 + 0.25 * rn.random()
+        leaf += mg.card((math.cos(a) * rad * 0.8, th + 1.45 + rn.uniform(-0.3, 0.5), math.sin(a) * rad * 0.8),
+                        2.2, 2.2, (1, 1, 1), yaw=a + 0.4, pitch=rn.uniform(-0.25, 0.25))
+    return make_emd([(tris, 'tex/tree_bark.etx'),
+                     (leafsolid, 'tex/foliage_leaf.etx'),
+                     (leaf, 'tex/foliage_broadleaf.etx')])
+
+def bush_model():
+    """Low scrub: displaced leaf blobs (opaque) plus alpha leaf cards for a ragged edge."""
+    blobs = []
+    cards = []
+    for (cx, cy, cz, r) in ((0, 0.42, 0, 0.62), (0.42, 0.30, 0.18, 0.44), (-0.36, 0.32, -0.22, 0.40)):
+        blobs += mg.sphere((cx, cy, cz), (r, r * 0.72, r), 4, 8, (0.92, 0.96, 0.86), 0.9, jitter=0.16, seed=int(r * 100) + 5)
+    for k in range(4):
+        a = k / 4.0 * math.pi
+        cards += mg.card((0, 0.46, 0), 1.5, 1.1, (1, 1, 1), yaw=a, pitch=0.1)
+    return make_emd([(blobs, 'tex/foliage_leaf.etx'), (cards, 'tex/foliage_broadleaf.etx')])
+
+def log_model(seed=3, length=4.0, radius=0.28):
+    """Fallen trunk: tapered cylinder lying along X with broken-off ends."""
+    tris = mg.cyl((-length * 0.5, 0, 0), (length * 0.5, 0.04, 0), radius, radius * 0.78, 9, (1, 1, 1), 1.0, caps=True,
+                  cap_color=(0.72, 0.62, 0.48))
+    # a couple of snapped branch stubs
+    tris += mg.cyl((length * 0.12, 0.03, 0.02), (length * 0.12 + 0.55, 0.34, 0.30), radius * 0.42, radius * 0.28, 6, (1, 1, 1), 1.0)
+    tris += mg.cyl((-length * 0.18, 0.03, -0.03), (-length * 0.18 + 0.35, 0.24, -0.42), radius * 0.36, radius * 0.24, 6, (1, 1, 1), 1.0)
+    return make_emd([(tris, 'tex/tree_bark.etx')])
+
+def boulder_model(seed=7, radius=1.2):
+    tris = mg.rock((0, radius * 0.45, 0), radius, (1, 1, 1), seed, 1.0, squash=0.78, lumps=0.24)
+    return make_emd([(tris, 'tex/cliff_rock.etx')])
+
+def mountain_model(seed=1, radius=60.0, height=46.0, snow=0.0):
+    """Distant mountain: jagged radial ridge, rock texture, optional snow cap."""
+    tris = mg.ridge((0, 0, 0), radius, radius * 0.82, height, rings=6, segs=14, seed=seed,
+                    color=(1, 1, 1), uvscale=0.05, peak_off=(0.05, -0.04), snow_line=snow,
+                    snow_color=(0.92, 0.94, 0.97) if snow > 0 else None, jag=0.42)
+    # a second, smaller shoulder ridge gives the silhouette a saddle
+    tris += mg.ridge((radius * 0.42, 0, radius * 0.18), radius * 0.55, radius * 0.50, height * 0.66,
+                     rings=5, segs=12, seed=seed + 17, color=(0.92, 0.92, 0.92), uvscale=0.05,
+                     peak_off=(-0.08, 0.06), snow_line=snow, snow_color=(0.92, 0.94, 0.97) if snow > 0 else None,
+                     jag=0.40)
+    return make_emd([(tris, 'tex/rock.etx')])
+
+def car_model(kind='sedan'):
+    """Parked car built from chamfered volumes: body, hood, cabin, wheels, bumpers, lights."""
+    body = []
+    glass = []
+    wheels = []
+    lights = []
+    if kind == 'van':
+        body += mg.bevel_box((0, 0.86, 0), (1.98, 1.28, 4.90), 0.16, (1, 1, 1), 0.6, taper=0.04)
+        body += mg.bevel_box((0, 1.52, -0.25), (1.90, 0.62, 3.90), 0.14, (1, 1, 1), 0.6, taper=0.05)
+        glass += mg.bevel_box((0, 1.46, 1.86), (1.74, 0.60, 0.10), 0.02, (0.55, 0.62, 0.68), 1.0)
+        for sx in (-1, 1):
+            glass += mg.bevel_box((sx * 0.955, 1.50, 0.25), (0.05, 0.48, 2.90), 0.02, (0.55, 0.62, 0.68), 1.0)
+        top_y, top_z = 1.82, 1.95
+    elif kind == 'truck':
+        body += mg.bevel_box((0, 0.95, 0.30), (2.05, 1.20, 4.90), 0.16, (1, 1, 1), 0.6, taper=0.03)
+        body += mg.bevel_box((0, 1.86, 1.20), (1.95, 1.10, 1.70), 0.14, (1, 1, 1), 0.6, taper=0.06)   # cab
+        body += mg.bevel_box((0, 1.35, -1.35), (2.05, 0.70, 2.60), 0.10, (0.86, 0.86, 0.86), 0.6)     # bed
+        glass += mg.bevel_box((0, 1.92, 2.00), (1.78, 0.56, 0.08), 0.02, (0.55, 0.62, 0.68), 1.0)
+        for sx in (-1, 1):
+            glass += mg.bevel_box((sx * 0.955, 1.92, 1.25), (0.05, 0.46, 1.20), 0.02, (0.55, 0.62, 0.68), 1.0)
+        top_y, top_z = 2.40, 2.10
+    else:  # sedan
+        body += mg.bevel_box((0, 0.70, 0), (1.86, 0.78, 4.55), 0.14, (1, 1, 1), 0.6, taper=0.03)
+        body += mg.bevel_box((0, 1.16, 0.28), (1.70, 0.62, 2.30), 0.14, (1, 1, 1), 0.6, taper=0.22)   # cabin
+        body += mg.bevel_box((0, 0.86, -1.85), (1.80, 0.36, 0.90), 0.10, (1, 1, 1), 0.6, taper=0.08)  # hood
+        body += mg.bevel_box((0, 0.86, 1.92), (1.80, 0.40, 0.70), 0.10, (1, 1, 1), 0.6, taper=0.08)   # trunk
+        glass += mg.bevel_box((0, 1.18, 1.38), (1.56, 0.50, 0.08), 0.02, (0.55, 0.62, 0.68), 1.0)     # windscreen
+        glass += mg.bevel_box((0, 1.18, -0.84), (1.52, 0.46, 0.08), 0.02, (0.55, 0.62, 0.68), 1.0)    # rear glass
+        for sx in (-1, 1):
+            glass += mg.bevel_box((sx * 0.845, 1.16, 0.28), (0.05, 0.44, 1.90), 0.02, (0.55, 0.62, 0.68), 1.0)
+        top_y, top_z = 1.48, 1.45
+    # wheels
+    for sx in (-1, 1):
+        for wz in (-1.45, 1.45):
+            w = (sx * 0.86, 0.34, wz)
+            wheels += mg.cyl((sx * 0.72, 0.34, wz), (sx * 1.02, 0.34, wz), 0.34, 0.34, 12, (1, 1, 1), 1.0)
+            wheels += mg.cyl((sx * 1.02, 0.34, wz), (sx * 1.05, 0.34, wz), 0.20, 0.20, 10, (0.72, 0.72, 0.72), 1.0)
+    # bumpers + lights
+    body += mg.bevel_box((0, 0.52, -2.30), (1.90, 0.28, 0.18), 0.06, (0.32, 0.33, 0.35), 0.8)
+    body += mg.bevel_box((0, 0.52, 2.30), (1.90, 0.28, 0.18), 0.06, (0.32, 0.33, 0.35), 0.8)
+    for sx in (-1, 1):
+        lights += mg.bevel_box((sx * 0.66, 0.82, -2.26), (0.40, 0.20, 0.08), 0.03, (1.0, 0.94, 0.76), 1.0)
+        lights += mg.bevel_box((sx * 0.66, 0.86, 2.26), (0.44, 0.16, 0.08), 0.03, (0.78, 0.16, 0.12), 1.0)
+    # roof rack/antenna for vans and trucks
+    if kind in ('van', 'truck'):
+        body += mg.bevel_box((0, top_y + 0.10, top_z - 0.5), (1.30, 0.10, 1.20), 0.03, (0.40, 0.42, 0.44), 1.0)
+    return make_emd([(body, 'tex/car_paint.etx'), (glass, 'tex/glass_dark.etx'),
+                     (wheels, 'tex/rubber_dark.etx'), (lights, 'tex/metal.etx')])
+
+def lamp_model(height=6.5):
+    """Street light: tapered pole, base plinth, curved arm and a lamp head."""
+    tris = []
+    tris += mg.bevel_box((0, 0.25, 0), (0.42, 0.50, 0.42), 0.06, (0.62, 0.64, 0.66), 1.2)
+    tris += mg.cyl((0, 0.50, 0), (0, height, 0), 0.10, 0.065, 10, (0.70, 0.72, 0.74), 1.0, caps=False)
+    # arm bending over the road (-Z side)
+    tris += mg.cyl((0, height - 0.15, 0), (0, height + 0.28, -0.55), 0.060, 0.050, 8, (0.70, 0.72, 0.74), 1.0)
+    tris += mg.cyl((0, height + 0.28, -0.55), (0, height + 0.30, -1.45), 0.050, 0.045, 8, (0.70, 0.72, 0.74), 1.0)
+    tris += mg.bevel_box((0, height + 0.22, -1.55), (0.34, 0.16, 0.62), 0.05, (0.36, 0.38, 0.40), 1.2)
+    tris += mg.bevel_box((0, height + 0.13, -1.55), (0.26, 0.04, 0.50), 0.02, (0.92, 0.88, 0.68), 1.2)
+    return make_emd([(tris, 'tex/metal.etx')])
+
+def watchtower_model():
+    """Timber watchtower: four braced legs, a platform, railing posts and a sloped roof."""
+    tris = []
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            tris += mg.bevel_box((sx * 1.25, 2.4, sz * 1.25), (0.24, 4.8, 0.24), 0.03, (1, 1, 1), 1.0)
+            # diagonal braces
+            tris += mg.cyl((sx * 1.25, 0.2, sz * 1.25), (sx * 0.5, 2.4, sz * 1.25), 0.06, 0.06, 6, (0.9, 0.9, 0.9), 1.0)
+            tris += mg.cyl((sx * 1.25, 2.4, sz * 1.25), (sx * 0.5, 4.4, sz * 1.25), 0.06, 0.06, 6, (0.9, 0.9, 0.9), 1.0)
+    tris += mg.bevel_box((0, 4.85, 0), (3.0, 0.20, 3.0), 0.04, (1, 1, 1), 1.0)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            tris += mg.bevel_box((sx * 1.42, 5.45, sz * 1.42), (0.12, 1.1, 0.12), 0.02, (1, 1, 1), 1.0)
+    for (px, pz, wx, wz) in ((0, -1.42, 2.96, 0.10), (0, 1.42, 2.96, 0.10), (-1.42, 0, 0.10, 2.96), (1.42, 0, 0.10, 2.96)):
+        tris += mg.bevel_box((px, 5.55, pz), (wx, 0.10, wz), 0.02, (1, 1, 1), 1.0)
+        tris += mg.bevel_box((px, 5.25, pz), (wx, 0.08, wz), 0.02, (1, 1, 1), 1.0)
+    # roof: shallow pyramid from a tapered box
+    tris += mg.bevel_box((0, 6.35, 0), (3.6, 0.70, 3.6), 0.10, (0.85, 0.85, 0.85), 0.9, taper=0.55)
+    tris += mg.cyl((0, 4.8, 0), (0, 4.9, 0), 0.14, 0.14, 6, (1, 1, 1), 1.0)   # ladder stub
+    return make_emd([(tris, 'tex/wood_planks.etx')])
 
 # ------------------------------------------------------------------ .elvl
 # Version 2 adds: sky panorama texture name, fog start/end, and a per-box flag bit
 # "invisible" (bit 1) for solid boundary walls that must never be rendered.
 def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets,
-              sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None, terrain=None):
+              sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None, terrain=None,
+              decos=None):
     strings = []
     def sid(s):
         if s not in strings: strings.append(s)
@@ -893,7 +1168,10 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     body += struct.pack('<I', len(boxes))
     for box in boxes:
         yaw = 0.0
-        if len(box) == 8:
+        top = ''
+        if len(box) >= 9:
+            pos, size, color, tex, mat, solid, visible, yaw, top = box[:9]
+        elif len(box) == 8:
             pos, size, color, tex, mat, solid, visible, yaw = box
         elif len(box) == 7:
             pos, size, color, tex, mat, solid, visible = box
@@ -905,6 +1183,14 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         bflags = (1 if solid else 0) | (0 if visible else 2)
         body += struct.pack('<I', bflags)
         body += struct.pack('<f', float(yaw))
+        body += struct.pack('<I', sid(top))
+    # v5: static decorative models (trees, vehicles, towers, lamps). Purely visual: no
+    # collision, no physics body; pos + uniform scale + yaw + model path.
+    decos = decos or []
+    body += struct.pack('<I', len(decos))
+    for pos, scale, model, yaw in decos:
+        body += struct.pack('<5f', pos[0], pos[1], pos[2], float(scale), float(yaw))
+        body += struct.pack('<I', sid(model))
     body += struct.pack('<I', len(props))
     for pos, size, model, tex, mass, mat, shape in props:
         body += struct.pack('<6f', *pos, *size)
@@ -922,7 +1208,7 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         body += struct.pack('<6fI', *pos, size[0], size[1], 0.0, typ)
     # string table is emitted after all ids have been assigned
     b = bytearray(b'ENCELVL1')
-    b += struct.pack('<II', 4, len(strings))   # v4: terrain block + per-box yaw
+    b += struct.pack('<II', 5, len(strings))   # v5: per-box top texture + static deco models
     for s in strings:
         sb = s.encode(); b += struct.pack('<I', len(sb)) + sb
     b += body
@@ -1167,13 +1453,27 @@ register_command("lua_version", function() return "Lua 5.4.7 / Encombat bridge v
 def ground(w, d, tex='tex/concrete.etx', thickness=1.0, y=-0.5):
     return ([(0,y,0),(w,thickness,d),(0.55,0.56,0.56),tex,0,1])
 
-def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), mat=0, solid=1, visible=True, yaw=0.0):
-    return ([(x,y,z),(sx,sy,sz),color,tex,mat,solid,visible,yaw])
+def wall(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), mat=0, solid=1, visible=True, yaw=0.0, top=''):
+    return ([(x,y,z),(sx,sy,sz),color,tex,mat,solid,visible,yaw,top])
 
 
-def deco(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), yaw=0.0):
+def deco(x, y, z, sx, sy, sz, tex='tex/concrete.etx', color=(0.65,0.66,0.67), yaw=0.0, top=''):
     """Visible, non-solid decorative box (backdrop buildings, distant mountains, terrain)."""
-    return ([(x,y,z),(sx,sy,sz),color,tex,0,0,True,yaw])
+    return ([(x,y,z),(sx,sy,sz),color,tex,0,0,True,yaw,top])
+
+
+# Level builders append static visual-only models here (trees, cars, lamps, towers);
+# main() hands the list to make_elvl() and clears it between maps.
+DECOS = []
+
+
+def deco_model(x, y, z, scale=1.0, model='models/tree_conifer.emd', yaw=0.0):
+    """Static decorative model entry for make_elvl(decos=[...])."""
+    return ([(x, y, z), scale, model, yaw])
+
+
+def add_deco(x, y, z, scale=1.0, model='models/tree_conifer.emd', yaw=0.0):
+    DECOS.append(([(x, y, z), scale, model, yaw]))
 
 
 # ------------------------------------------------------------------ world extents (v2 levels)
@@ -1338,14 +1638,14 @@ def terrain_winter():
 
 
 def level_proving_ground():
-    boxes = [ground(80, 80, 'tex/asphalt.etx')]
+    boxes = [ground(80, 80, 'tex/asphalt_road.etx')]
     # perimeter walls
     boxes += [wall(0,2,-40,80,4,1), wall(0,2,40,80,4,1), wall(-40,2,0,1,4,80), wall(40,2,0,1,4,80)]
     # shooting range lanes from z=-10 to z=-38, separators and booths
     for x in (-24,-12,0,12,24):
         boxes.append(wall(x, 1.2, -25, 0.5, 2.4, 28, 'tex/concrete.etx', (0.6,0.6,0.6)))
     for x in (-18,-6,6,18):
-        boxes.append(wall(x, 1.0, -8, 5, 2.0, 3, 'tex/metal.etx', (0.45,0.48,0.5)))
+        boxes.append(wall(x, 1.0, -8, 5, 2.0, 3, 'tex/crate.etx', (0.62,0.60,0.56), top='tex/wood_planks.etx'))
     # weapon stands area (z=10..30)
     for x in (-28,-18,-8,2,12,22):
         boxes.append(wall(x, 0.6, 20, 3.0, 1.2, 1.2, 'tex/metal.etx', (0.35,0.38,0.4)))
@@ -1366,26 +1666,58 @@ def level_proving_ground():
                ([-6,2.0,-36],[1.0,1.0],0), ([0,2.0,-36],[1.0,1.0],0), ([6,2.0,-36],[1.0,1.0],0),
                ([12,2.0,-36],[1.0,1.0],0), ([18,2.0,-36],[1.0,1.0],0), ([24,2.0,-36],[1.0,1.0],0),
                ([-18,4.0,-30],[0.7,0.7],1), ([0,4.0,-30],[0.7,0.7],1), ([18,4.0,-30],[0.7,0.7],1)]
-    # Surrounding training camp (decorative, non-solid looks: far barracks, hangars, water tower)
+    # Surrounding training camp (decorative, non-solid: barracks with windowed facades,
+    # hangars with corrugated roofs, watchtowers as real models)
     camp = []
     for i, (x, z, w, d, h) in enumerate([(-78, -70, 26, 16, 9), (-44, -86, 30, 14, 12), (8, -94, 40, 18, 8),
                                           (62, -78, 24, 22, 14), (96, -40, 20, 34, 10), (-96, -30, 22, 30, 11),
                                           (-92, 44, 30, 18, 7), (90, 40, 26, 20, 9), (40, 92, 36, 16, 10)]):
-        camp.append(deco(x, h * 0.5, z, w, h, d, 'tex/concrete.etx', (0.42, 0.45, 0.48)))
-        camp.append(deco(x, h + 0.5, z, w * 1.04, 1.0, d * 1.04, 'tex/metal.etx', (0.32, 0.35, 0.38)))
-    # watch towers
+        facade = 'tex/facade_panel.etx' if i % 3 else 'tex/facade_brick.etx'
+        camp.append(deco(x, h * 0.5, z, w, h, d, facade, (0.72, 0.70, 0.66), top='tex/roof_metal.etx'))
+        camp.append(deco(x, h + 0.35, z, w * 1.05, 0.7, d * 1.05, 'tex/roof_metal.etx', (0.52, 0.54, 0.56)))
+    # watch towers (model + concrete base)
     for (x, z) in [(-64, -52), (64, -52), (-64, 52), (64, 52)]:
-        camp.append(deco(x, 7, z, 3, 14, 3, 'tex/metal.etx', (0.36, 0.38, 0.4)))
-        camp.append(deco(x, 14.4, z, 6, 0.8, 6, 'tex/metal.etx', (0.4, 0.42, 0.44)))
-    # distant tree line + hills (very far back; fades into fog)
+        camp.append(deco(x, 0.5, z, 4.4, 1.0, 4.4, 'tex/concrete.etx', (0.55, 0.56, 0.54)))
+        add_deco(x, 0.0, z, 1.0, 'models/watchtower.emd', (x * 0.37 + z) % 3.14)
+    # distant hills: layered rock strata (never flat green blocks) with a pine tree line
+    # in front of them so the horizon reads as a forested ridge
     rnd = random.Random(77)
-    for i in range(46):
-        ang = i / 46.0 * math.pi * 2
-        dist = 150 + rnd.uniform(0, 60)
+    hills = []
+    for i in range(12):
+        ang = i / 12.0 * math.pi * 2 + rnd.uniform(-0.1, 0.1)
+        dist = 190 + rnd.uniform(0, 50)
         x = math.sin(ang) * dist; z = math.cos(ang) * dist
-        if abs(x) < 45 and abs(z) < 45: continue
-        h = rnd.uniform(14, 34)
-        camp.append(deco(x, h * 0.5, z, rnd.uniform(24, 50), h, rnd.uniform(24, 50), 'tex/rock.etx', (0.30, 0.36, 0.30)))
+        if abs(x) < 80 and abs(z) < 80: continue
+        h = rnd.uniform(20, 46)
+        hills.append((x, z, h))
+        for k in range(3):   # three shrinking strata -> sloped ridge silhouette
+            f = 1.0 - k * 0.28
+            camp.append(deco(x + rnd.uniform(-8, 8), h * (0.5 - k * 0.28) * 0.9, z + rnd.uniform(-8, 8),
+                             rnd.uniform(70, 120) * f, h * 0.62, rnd.uniform(60, 100) * f,
+                             'tex/rock.etx', (0.40 + k * 0.04, 0.44 + k * 0.04, 0.42 + k * 0.04),
+                             yaw=rnd.uniform(-0.4, 0.4), top='tex/forest_ground.etx'))
+    for i in range(260):
+        ang = rnd.uniform(0, math.pi * 2)
+        dist = rnd.uniform(60, 165)
+        x = math.sin(ang) * dist; z = math.cos(ang) * dist
+        if abs(x) < 47 and abs(z) < 47: continue
+        if any(math.hypot(x - hx, z - hz) < 24 for hx, hz, _ in hills): continue
+        mdl = ('models/tree_conifer.emd', 'models/tree_conifer_b.emd')[i % 2]
+        add_deco(x, 0.0, z, rnd.uniform(1.2, 2.3), mdl, rnd.uniform(0, 6.28))
+    # scattered pines and scrub on the apron behind the range, plus street lights along the
+    # perimeter track
+    trnd = random.Random(404)
+    for i in range(70):
+        ang = trnd.uniform(0, math.pi * 2)
+        dist = trnd.uniform(52, 120)
+        x = math.sin(ang) * dist; z = math.cos(ang) * dist
+        if abs(x) < 46 and abs(z) < 46: continue
+        mdl = 'models/tree_conifer.emd' if i % 3 else 'models/tree_broadleaf.emd'
+        add_deco(x, 0.0, z, trnd.uniform(0.9, 1.7), mdl, trnd.uniform(0, 6.28))
+    for i in range(12):
+        ang = i / 12.0 * math.pi * 2 + 0.26
+        add_deco(math.sin(ang) * 44.0, 0.0, math.cos(44.0 * ang / ang) if False else math.cos(ang) * 44.0,
+                 1.0, 'models/street_lamp.emd', ang + math.pi)
     bounds = ((-40.0, -50.0, -40.0), (40.0, 240.0, 40.0))
     boxes, props, weapons, spawns, targets = wrap_level(boxes, props, weapons, spawns, targets, bounds, extra_boxes=camp)
     return boxes, props, weapons, spawns, targets
@@ -1398,7 +1730,9 @@ def level_night_proving_ground():
     return boxes, props, [], spawns, targets
 
 def level_city_block():
-    boxes = [ground(120, 120, 'tex/asphalt_cracked.etx', 1.0)]
+    """Urban block: brick and precast-panel buildings with real window facades, tiled and
+    corrugated roofs, parked cars, street lamps and a small plaza with trees."""
+    boxes = [ground(120, 120, 'tex/asphalt_road.etx', 1.0)]
     # The old 4 m brick box around the block is replaced by invisible boundary walls; the
     # visible edge is a low kerb, and the city continues beyond it (see skyline below).
     boxes += [wall(0,0.3,-59.5,120,0.6,0.6,'tex/concrete.etx',(0.60,0.60,0.58)),
@@ -1407,29 +1741,32 @@ def level_city_block():
               wall(59.5,0.3,0,0.6,0.6,120,'tex/concrete.etx',(0.60,0.60,0.58))]
     # sidewalks
     for x in (-22,22):
-        boxes.append(wall(x,0.1,0,10,0.2,110,'tex/concrete.etx',(0.62,0.62,0.6)))
+        boxes.append(wall(x,0.1,0,10,0.2,110,'tex/concrete_panel.etx',(0.66,0.66,0.62)))
     # enterable multi-storey buildings with doorways and floors
     for bx,bz in [(-34,-20),(-34,20),(34,-20),(34,20)]:
+        brick = 'tex/facade_brick.etx'
+        panel = 'tex/facade_panel.etx'
+        roof = 'tex/roof_tiles.etx'
         # front/back walls with doorway gap (two segments + lintel)
         for side in (-1,1):
             z = bz + side * 12
-            boxes.append(wall(bx-5,6,z,6,12,1,'tex/brick.etx',(0.55,0.50,0.48)))
-            boxes.append(wall(bx+5,6,z,6,12,1,'tex/brick.etx',(0.55,0.50,0.48)))
-            boxes.append(wall(bx,10.5,z,4,3,1,'tex/brick.etx',(0.55,0.50,0.48)))
-        boxes.append(wall(bx-12,6,bz,1,12,24,'tex/concrete_panel.etx',(0.5,0.46,0.44)))
-        boxes.append(wall(bx+12,6,bz,1,12,24,'tex/brick.etx',(0.5,0.46,0.44)))
+            boxes.append(wall(bx-5,6,z,6,12,1,brick,(0.86,0.80,0.74)))
+            boxes.append(wall(bx+5,6,z,6,12,1,brick,(0.86,0.80,0.74)))
+            boxes.append(wall(bx,10.5,z,4,3,1,brick,(0.80,0.74,0.68)))
+        boxes.append(wall(bx-12,6,bz,1,12,24,panel,(0.80,0.80,0.76)))
+        boxes.append(wall(bx+12,6,bz,1,12,24,panel,(0.78,0.78,0.74)))
         # floors + roof
-        for fy in (0.1, 4.0, 8.0, 12.1):
-            boxes.append(wall(bx,fy,bz,24,0.3,24,'tex/concrete.etx',(0.55,0.55,0.55)))
+        for fy, tex in ((0.1,'tex/concrete.etx'), (4.0,'tex/concrete.etx'), (8.0,'tex/concrete.etx'), (12.1, roof)):
+            boxes.append(wall(bx,fy,bz,24,0.3,24,tex,(0.62,0.62,0.60), top=roof if fy < 12 else ''))
         # interior stairs / cover
-        boxes.append(wall(bx-6,1.0,bz,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
-        boxes.append(wall(bx+4,5.0,bz+4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
-        boxes.append(wall(bx-4,9.0,bz-4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55)))
+        boxes.append(wall(bx-6,1.0,bz,3,2,3,'tex/crate.etx',(0.7,0.65,0.55), top='tex/wood_planks.etx'))
+        boxes.append(wall(bx+4,5.0,bz+4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55), top='tex/wood_planks.etx'))
+        boxes.append(wall(bx-4,9.0,bz-4,3,2,3,'tex/crate.etx',(0.7,0.65,0.55), top='tex/wood_planks.etx'))
     # Distant city blocks outside the playable square: asphalt aprons continue the streets
     # and rows of buildings + towers fill the horizon (visible, non-solid decoration).
     decor = []
     for (x, z, w, d) in [(-90, 0, 60, 118), (90, 0, 60, 118), (0, -90, 120, 60), (0, 90, 120, 60)]:
-        decor.append(deco(x, -0.55, z, w, 1.0, d, 'tex/asphalt_cracked.etx', (0.50, 0.52, 0.55)))
+        decor.append(deco(x, -0.55, z, w, 1.0, d, 'tex/asphalt_road.etx', (0.70, 0.72, 0.75)))
     rnd = random.Random(2082)
     def skyline_ring(radius, count, hmin, hmax):
         for i in range(count):
@@ -1438,44 +1775,53 @@ def level_city_block():
             x = math.sin(ang) * r; z = math.cos(ang) * r
             w = rnd.uniform(10, 22); d = rnd.uniform(10, 22)
             h = rnd.uniform(hmin, hmax)
-            shade = 0.26 + rnd.uniform(0, 0.10)
-            decor.append(deco(x, h * 0.5, z, w, h, d, 'tex/concrete.etx', (shade, shade + 0.02, shade + 0.05)))
-            # roof block / antenna
-            decor.append(deco(x, h + 0.8, z, w * 0.55, 1.6, d * 0.55, 'tex/metal.etx', (shade * 0.85, shade * 0.85, shade * 0.9)))
+            shade = 0.60 + rnd.uniform(0, 0.16)
+            face = 'tex/facade_panel.etx' if rnd.random() < 0.55 else 'tex/facade_brick.etx'
+            decor.append(deco(x, h * 0.5, z, w, h, d, face, (shade, shade + 0.02, shade + 0.05), top='tex/roof_metal.etx'))
+            # roof parapet + rooftop plant room / water tank
+            decor.append(deco(x, h + 0.55, z, w * 1.03, 1.1, d * 1.03, 'tex/concrete.etx', (0.62, 0.62, 0.60)))
+            decor.append(deco(x + rnd.uniform(-w*0.2, w*0.2), h + 1.6, z + rnd.uniform(-d*0.2, d*0.2),
+                              w * 0.34, 1.9, d * 0.34, 'tex/concrete.etx', (0.56, 0.56, 0.54), top='tex/roof_metal.etx'))
     skyline_ring(96, 26, 18, 64)
     skyline_ring(150, 30, 30, 110)
     skyline_ring(215, 26, 40, 150)
-    # street lamps around the block (tall thin poles with a warm head)
+    # street lamps around the block: real lamp models with a warm emissive head
     for i in range(16):
         ang = i / 16.0 * math.pi * 2
         x = math.sin(ang) * 72; z = math.cos(ang) * 72
-        decor.append(deco(x, 4.5, z, 0.35, 9.0, 0.35, 'tex/metal.etx', (0.25, 0.27, 0.3)))
-        decor.append(deco(x, 9.1, z, 1.2, 0.35, 1.2, 'tex/metal.etx', (0.85, 0.75, 0.45)))
-    # street cover: cars/barriers
+        add_deco(x, 0.0, z, 1.0, 'models/street_lamp.emd', ang + math.pi)
+    # street cover: barrier blocks (jersey barriers in concrete, lid from planks)
     for z in (-35,-15,5,25,40):
-        boxes.append(wall(-4+ (z%6), 0.6, z, 2.2, 1.2, 4.5, 'tex/metal.etx',(0.35,0.38,0.42)))
-        boxes.append(wall(5-(z%4), 0.6, z+4, 2.2, 1.2, 4.5, 'tex/metal.etx',(0.3,0.33,0.37)))
+        boxes.append(wall(-4+ (z%6), 0.6, z, 2.2, 1.2, 4.5, 'tex/concrete.etx',(0.56,0.58,0.60), top='tex/concrete.etx'))
+        boxes.append(wall(5-(z%4), 0.6, z+4, 2.2, 1.2, 4.5, 'tex/concrete.etx',(0.50,0.52,0.54), top='tex/concrete.etx'))
     # small park / courthouse square in the middle of the block: raised plaza, trees, benches
-    boxes.append(wall(0, 0.12, 0, 16, 0.24, 16, 'tex/concrete.etx', (0.66, 0.66, 0.62)))
+    boxes.append(wall(0, 0.12, 0, 16, 0.24, 16, 'tex/concrete_panel.etx', (0.70, 0.70, 0.66)))
     crnd = random.Random(77)
     for i in range(8):
         ang = i / 8.0 * math.pi * 2 + 0.3
         px, pz = math.sin(ang) * 6.2, math.cos(ang) * 6.2
-        boxes.append(wall(px, 0.9, pz, 0.5, 1.8, 0.5, 'tex/wood.etx', (0.28, 0.20, 0.13), yaw=crnd.uniform(0, 3.1)))
-        boxes.append(wall(px, 2.5, pz, 3.6, 2.2, 3.6, 'tex/forest_ground.etx', (0.26, 0.48, 0.22), yaw=crnd.uniform(0, 3.1)))
-        boxes.append(wall(px, 3.9, pz, 2.4, 1.4, 2.4, 'tex/forest_ground.etx', (0.30, 0.54, 0.26), yaw=crnd.uniform(0, 3.1)))
+        # low tree pit kerb + a real tree model (no more green cubes)
+        boxes.append(wall(px, 0.32, pz, 1.5, 0.16, 1.5, 'tex/concrete.etx', (0.62, 0.62, 0.58)))
+        mdl = 'models/tree_broadleaf.emd' if i % 2 else 'models/tree_broadleaf_b.emd'
+        add_deco(px, 0.30, pz, 0.85 + crnd.uniform(-0.08, 0.12), mdl, crnd.uniform(0, 6.28))
     # benches and a fountain plinth
     for i in range(4):
         ang = i / 4.0 * math.pi * 2
         boxes.append(wall(math.sin(ang) * 3.2, 0.55, math.cos(ang) * 3.2, 2.4, 0.12, 0.6,
-                          'tex/wood.etx', (0.42, 0.32, 0.22), yaw=ang))
-    boxes.append(wall(0, 0.55, 0, 1.8, 0.9, 1.8, 'tex/marble.etx' if False else 'tex/concrete.etx', (0.72, 0.72, 0.70)))
-    # parked cars along the kerb
+                          'tex/wood_planks.etx', (0.72, 0.58, 0.42), yaw=ang))
+        boxes.append(wall(math.sin(ang) * 3.2, 0.30, math.cos(ang) * 3.2, 2.0, 0.36, 0.16,
+                          'tex/concrete.etx', (0.60, 0.60, 0.58), yaw=ang))
+    boxes.append(wall(0, 0.55, 0, 1.8, 0.9, 1.8, 'tex/concrete.etx', (0.78, 0.78, 0.74), top='tex/concrete.etx'))
+    # parked cars along the kerb: actual car models instead of grey boxes
+    cr = random.Random(9)
     for cz in (-30, -8, 14, 34):
-        boxes.append(wall(-24.5, 0.75, cz, 1.9, 1.3, 4.4, 'tex/metal.etx', (0.30, 0.33, 0.38), yaw=0.04))
-        boxes.append(wall(-24.5, 1.52, cz - 0.3, 1.7, 0.22, 2.1, 'tex/metal.etx', (0.22, 0.24, 0.28), yaw=0.04))
-        boxes.append(wall(24.5, 0.75, cz + 6, 1.9, 1.3, 4.4, 'tex/metal.etx', (0.36, 0.30, 0.26), yaw=-0.03))
-        boxes.append(wall(24.5, 1.52, cz + 5.7, 1.7, 0.22, 2.1, 'tex/metal.etx', (0.22, 0.24, 0.28), yaw=-0.03))
+        add_deco(-24.5, 0.0, cz, 1.0, 'models/car_sedan.emd', 0.04 + cr.uniform(-0.02, 0.02))
+        add_deco(24.5, 0.0, cz + 6, 1.0, 'models/car_van.emd' if cz % 3 else 'models/car_truck.emd', math.pi - 0.03)
+    # a parked truck near the plaza corner
+    add_deco(18.0, 0.0, -30.0, 1.0, 'models/car_truck.emd', 0.6)
+    # a few street trees along the sidewalks
+    for (tx, tz) in [(-27, -44), (-27, 44), (27, -44), (27, 44), (-50, 30), (50, -30)]:
+        add_deco(tx, 0.0, tz, cr.uniform(0.8, 1.1), 'models/tree_broadleaf_b.emd', cr.uniform(0, 6.28))
     props = [([(x,0.5,z),(0.62,1.0,0.62),'models/barrel.emd','tex/metal.etx',12,0,2])
              for x,z in [(-20,-10),(-20,10),(20,-10),(20,10),(0,30)]]
     spawns = [([0,1.7,50], 0.0), ([4,1.7,50], 0.0)]
@@ -1485,6 +1831,7 @@ def level_city_block():
     boxes += decor
     return boxes, props, wps, spawns, targets
 
+
 def level_forest_mountain():
     """Summer mountain valley: heightfield terrain (rolling hills, northern slope, cliffs),
     dense mixed forest, dirt track, boulders, bunkers. Playable area stays within +-80 m."""
@@ -1492,117 +1839,98 @@ def level_forest_mountain():
     th = lambda x, z: terrain_sample(ter, x, z)
     boxes = []
     # far apron beyond the terrain mesh (fades into fog), well below the terrain border
-    boxes += [deco(0, -6.0, 0, 1400, 1.0, 1400, 'tex/forest_ground.etx', (0.30, 0.40, 0.25))]
+    boxes += [deco(0, -6.0, 0, 1400, 1.0, 1400, 'tex/forest_ground.etx', (0.44, 0.52, 0.38))]
     rnd = random.Random(2082)
 
-    # near mountain escarpment along the north edge: wide, low, tilted rock strata seated
-    # on the slope (the heightfield climbs underneath them, so they read as the rock face
-    # of the hill rather than freestanding blocks)
-    for i in range(18):
-        x = -76 + i * 8.6 + rnd.uniform(-2, 2)
-        z = -70 + rnd.uniform(-5, 4)
-        w = rnd.uniform(10, 18); h = rnd.uniform(5, 13); d = rnd.uniform(8, 14)
-        hb = th(x, z)
-        boxes.append(wall(x, hb + h * 0.30 - 1.0, z, w, h, d, 'tex/cliff_rock.etx',
-                          (0.44 + rnd.uniform(-0.05, 0.05), 0.46, 0.42), yaw=rnd.uniform(-0.5, 0.5)))
-    # eastern rocky ridge
-    for i in range(10):
-        z = -52 + i * 12 + rnd.uniform(-3, 3)
-        x = 72 + rnd.uniform(-4, 4)
-        w = rnd.uniform(10, 17); h = rnd.uniform(5, 11); d = rnd.uniform(9, 15)
-        hb = th(x, z)
-        boxes.append(wall(x, hb + h * 0.30 - 0.8, z, w, h, d, 'tex/cliff_rock.etx',
-                          (0.42 + rnd.uniform(-0.04, 0.04), 0.44, 0.40), yaw=rnd.uniform(-0.5, 0.5)))
-    # far mountain ranges outside the terrain mesh: each peak is a stack of shrinking,
-    # rotated slabs so the silhouette reads as a mountain, not a tower block
-    def peak(x, z, h, w, d, shade):
-        n = 4
-        for k in range(n):
-            f = 1.0 - k * (0.72 / n)
-            ww, dd = w * f, d * f
-            hh = h / n * 1.15
-            yy = (k + 0.5) * h / n - 10.0
-            boxes.append(deco(x + rnd.uniform(-w * 0.04, w * 0.04), yy, z + rnd.uniform(-d * 0.04, d * 0.04),
-                              ww, hh, dd, 'tex/cliff_rock.etx',
-                              (shade + rnd.uniform(-0.02, 0.02), shade + 0.02, shade - 0.01),
-                              yaw=rnd.uniform(-0.5, 0.5)))
-        # rocky shoulder slab on one side
-        boxes.append(deco(x + w * rnd.uniform(0.25, 0.45), h * 0.26 - 10.0, z + rnd.uniform(-d * 0.2, d * 0.2),
-                          w * 0.5, h * 0.55, d * 0.5, 'tex/cliff_rock.etx',
-                          (shade - 0.02, shade + 0.01, shade - 0.03), yaw=rnd.uniform(-0.7, 0.7)))
-    for i in range(16):
-        x = -170 + i * 22 + rnd.uniform(-5, 5)
-        peak(x, -136 - rnd.uniform(0, 30), 34 + rnd.randint(0, 34), rnd.uniform(40, 60), rnd.uniform(28, 40), 0.34)
+    # near mountain escarpment along the north edge: large rock masses (ridge + boulder
+    # models) seated on the slope so they read as a rock face, not freestanding blocks
     for i in range(14):
-        z = -136 + i * 21
+        x = -78 + i * 11.6 + rnd.uniform(-3, 3)
+        z = -76 + rnd.uniform(-5, 3)
+        hb = th(x, z)
+        sc = rnd.uniform(0.85, 1.25)
+        add_deco(x, hb - 4.2 * sc, z, sc, 'models/mountain_small.emd', rnd.uniform(0, 6.28))
+    for i in range(26):
+        x = rnd.uniform(-80, 80); z = rnd.uniform(-78, -56)
+        hb = th(x, z)
+        sc = rnd.uniform(1.6, 3.6)
+        add_deco(x, hb - 0.28 * sc, z, sc, 'models/boulder.emd' if i % 2 else 'models/boulder_b.emd', rnd.uniform(0, 6.28))
+    # eastern rocky ridge: boulders of varying size climbing the slope
+    for i in range(22):
+        z = -54 + i * 5.6 + rnd.uniform(-2.5, 2.5)
+        x = 74 + rnd.uniform(-5, 5)
+        hb = th(x, z)
+        sc = rnd.uniform(1.4, 3.2)
+        add_deco(x, hb - 0.3 * sc, z, sc, 'models/boulder.emd' if i % 3 else 'models/boulder_b.emd', rnd.uniform(0, 6.28))
+    # far mountain ranges outside the terrain mesh: real ridge meshes (jagged radial
+    # heightfields) so the horizon is a mountain range, not a skyline of towers
+    def peak(x, z, h, scale):
+        mdl = 'models/mountain_a.emd' if h > 44 else ('models/mountain_b.emd' if rnd.random() < 0.6 else 'models/mountain_snow.emd')
+        add_deco(x, -10.0, z, scale, mdl, rnd.uniform(0, 6.28))
+    for i in range(14):
+        x = -180 + i * 26 + rnd.uniform(-6, 6)
+        peak(x, -150 - rnd.uniform(0, 34), 34 + rnd.randint(0, 34), rnd.uniform(0.9, 1.5))
+    for i in range(12):
+        z = -140 + i * 26
         h = 28 + rnd.randint(0, 30)
         for sx in (1, -1):
-            peak(sx * (146 + rnd.uniform(0, 26)), z, h, rnd.uniform(34, 48), rnd.uniform(34, 46), 0.35)
-    for i in range(14):
-        x = -162 + i * 22 + rnd.uniform(-5, 5)
-        peak(x, 132 + rnd.uniform(0, 26), 26 + rnd.randint(0, 30), rnd.uniform(40, 58), rnd.uniform(28, 40), 0.34)
+            peak(sx * (152 + rnd.uniform(0, 30)), z, h, rnd.uniform(0.85, 1.4))
+    for i in range(12):
+        x = -170 + i * 28 + rnd.uniform(-6, 6)
+        peak(x, 146 + rnd.uniform(0, 30), 26 + rnd.randint(0, 30), rnd.uniform(0.85, 1.35))
 
-    # forest: conifers and broadleaf trees built from a trunk + two stacked canopy boxes,
-    # randomly rotated and scaled; denser on the slopes, clearing around spawn and track.
-    def tree(x, z, scale):
-        hb = th(x, z)
-        yaw = rnd.uniform(0, math.pi * 2)
-        trunk_h = 3.2 * scale
-        wid = rnd.uniform(0.45, 0.75) * scale
-        boxes.append(wall(x, hb + trunk_h * 0.5, z, wid, trunk_h, wid, 'tex/wood.etx', (0.28, 0.20, 0.13), yaw=yaw))
-        if rnd.random() < 0.55:      # conifer: three shrinking tiers
-            cw = rnd.uniform(2.4, 3.6) * scale
-            for tier in range(3):
-                yy = hb + trunk_h + (0.6 + tier * 1.35) * scale
-                boxes.append(wall(x, yy, z, cw * (1.0 - tier * 0.22), 1.7 * scale, cw * (1.0 - tier * 0.22),
-                                  'tex/forest_ground.etx', (0.26, 0.50 + tier * 0.04, 0.24), yaw=yaw))
-        else:                        # broadleaf: wide rounded crown from two slabs
-            cw = rnd.uniform(3.0, 4.6) * scale
-            boxes.append(wall(x, hb + trunk_h + 1.2 * scale, z, cw, 2.2 * scale, cw, 'tex/forest_ground.etx',
-                              (0.30, 0.54, 0.25), yaw=yaw))
-            boxes.append(wall(x, hb + trunk_h + 2.6 * scale, z, cw * 0.7, 1.6 * scale, cw * 0.7, 'tex/forest_ground.etx',
-                              (0.35, 0.60, 0.28), yaw=yaw + 0.6))
-
+    # forest: conifers and broadleaf trees as real models (trunk + cone tiers / blob crown
+    # + alpha foliage cards), randomly rotated and scaled; denser on the slopes, clearing
+    # around spawn and the dirt track.
     placed = 0
-    for i in range(190):
-        x = rnd.uniform(-76, 76); z = rnd.uniform(-62, 78)
+    for i in range(300):
+        x = rnd.uniform(-80, 80); z = rnd.uniform(-66, 82)
         # keep the spawn meadow and the dirt track clear
         if abs(x) < 10 and z > 26: continue
         if abs(x - 3.0 * math.sin(z * 0.045)) < 6.5: continue
-        if placed > 150: break
-        tree(x, z, rnd.uniform(0.75, 1.45))
+        if placed > 240: break
+        sc = rnd.uniform(0.72, 1.5)
+        if rnd.random() < 0.58:
+            mdl = 'models/tree_conifer.emd' if rnd.random() < 0.6 else 'models/tree_conifer_b.emd'
+        else:
+            mdl = 'models/tree_broadleaf.emd' if rnd.random() < 0.5 else 'models/tree_broadleaf_b.emd'
+        add_deco(x, th(x, z) - 0.03, z, sc, mdl, rnd.uniform(0, 6.28))
         placed += 1
-    # bushes and low scrub
+    # a few trees on the far apron beyond the playable valley (silhouette fill)
+    for i in range(120):
+        ang = rnd.uniform(0, math.pi * 2)
+        r = rnd.uniform(84, 140)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        mdls = ('models/tree_conifer.emd', 'models/tree_conifer_b.emd', 'models/tree_broadleaf.emd')
+        add_deco(x, terrain_sample(ter, min(max(x, -120), 120), min(max(z, -120), 120)) - 0.05 if abs(x) < 120 and abs(z) < 120 else -1.2,
+                 z, rnd.uniform(1.0, 1.9), mdls[i % 3], rnd.uniform(0, 6.28))
+    # bushes and low scrub as foliage models
     for i in range(120):
         x = rnd.uniform(-78, 78); z = rnd.uniform(-64, 78)
         if abs(x) < 7 and z > 30: continue
         s = rnd.uniform(0.8, 1.9)
-        boxes.append(wall(x, th(x, z) + s * 0.28, z, s * 1.3, s * 0.55, s * 1.1, 'tex/forest_ground.etx',
-                          (0.24, 0.46, 0.22), yaw=rnd.uniform(0, 3.1)))
-    # boulders
+        add_deco(x, th(x, z) - 0.04, z, s, 'models/bush.emd', rnd.uniform(0, 6.28))
+    # boulders as displaced-rock models
     for i in range(46):
         x = rnd.uniform(-74, 74); z = rnd.uniform(-60, 74)
         if abs(x) < 6 and z > 30: continue
-        s = rnd.uniform(1.2, 3.6)
-        boxes.append(wall(x, th(x, z) + s * 0.26, z, s * rnd.uniform(0.9, 1.4), s * 0.64, s * rnd.uniform(0.8, 1.2),
-                          'tex/cliff_rock.etx', (0.46 + rnd.uniform(-0.05, 0.05), 0.47, 0.44), yaw=rnd.uniform(0, 3.1)))
-    # fallen logs
-    for i in range(14):
+        s = rnd.uniform(0.9, 2.6)
+        add_deco(x, th(x, z) - 0.15 * s, z, s, 'models/boulder.emd' if i % 2 else 'models/boulder_b.emd', rnd.uniform(0, 6.28))
+    # fallen logs: real log models (tapered cylinder + end-grain caps + stub branches)
+    for i in range(16):
         x = rnd.uniform(-60, 60); z = rnd.uniform(-50, 60)
-        boxes.append(wall(x, th(x, z) + 0.32, z, 0.55, 0.55, rnd.uniform(2.8, 5.5), 'tex/wood.etx',
-                          (0.26, 0.19, 0.13), yaw=rnd.uniform(0, 3.1)))
-    # two concrete bunkers on the valley floor
+        if abs(x) < 6 and z > 30: continue
+        add_deco(x, th(x, z) + 0.12, z, rnd.uniform(0.7, 1.25), 'models/log.emd', rnd.uniform(0, 6.28))
+    # two concrete bunkers on the valley floor (weathered concrete + rusted iron roof)
     for (bx, bz, bw, bd) in [(-14, -10, 8, 6), (16, -28, 6, 8)]:
         hb = th(bx, bz)
-        boxes.append(wall(bx, hb + 1.1, bz, bw, 3, bd, 'tex/concrete_panel.etx', (0.55, 0.55, 0.52)))
-        boxes.append(wall(bx, hb + 2.9, bz, bw * 0.8, 0.5, bd * 0.8, 'tex/rust.etx', (0.42, 0.36, 0.30)))
-    # wooden watch platform
+        boxes.append(wall(bx, hb + 1.1, bz, bw, 3, bd, 'tex/concrete.etx', (0.62, 0.62, 0.58), top='tex/roof_metal.etx'))
+        boxes.append(wall(bx, hb + 2.9, bz, bw * 0.8, 0.5, bd * 0.8, 'tex/rust.etx', (0.60, 0.52, 0.44)))
+    # wooden watchtower model on a concrete footing
     wx, wz = -28, -34
     hb = th(wx, wz)
-    for dx, dz in ((-1.6, -1.6), (1.6, -1.6), (-1.6, 1.6), (1.6, 1.6)):
-        boxes.append(wall(wx + dx, hb + 1.8, wz + dz, 0.3, 3.6, 0.3, 'tex/wood.etx', (0.30, 0.22, 0.15)))
-    boxes.append(wall(wx, hb + 3.7, wz, 4.0, 0.25, 4.0, 'tex/wood_planks.etx', (0.34, 0.26, 0.18)))
-    boxes.append(wall(wx, hb + 4.3, wz - 1.85, 4.0, 1.0, 0.15, 'tex/wood.etx', (0.30, 0.22, 0.15)))
+    boxes.append(wall(wx, hb + 0.2, wz, 3.2, 0.4, 3.2, 'tex/concrete.etx', (0.58, 0.58, 0.54)))
+    add_deco(wx, hb + 0.25, wz, 1.0, 'models/watchtower.emd', 0.4)
 
     props = [([(x, th(x, z) + 0.55, z), (0.62, 1.0, 0.62), 'models/barrel.emd', 'tex/metal.etx', 12, 0, 2])
              for x, z in [(-10, -8), (12, -24), (3, 15), (-22, 24), (18, 34)]]
@@ -1619,45 +1947,60 @@ def level_winter_base():
     boxes = []
     # far snowfield beyond the terrain mesh; invisible walls bound play
     boxes += [deco(0, -6.0, 0, 1200, 1.0, 1200, 'tex/snow_ground.etx', (0.80, 0.86, 0.92))]
-    # ice ridges and rock walls ring the valley well outside the playable base
+    # ice ridges and rock walls ring the valley well outside the playable base: ring of
+    # snow-capped ridge models, with a few ice floe slabs for variety
     rnd = random.Random(2082)
-    for i in range(24):
-        ang = i / 24.0 * math.pi * 2 + rnd.uniform(-0.08, 0.08)
-        r = 80 + rnd.uniform(0, 22)
+    # ridge footprint is ~70 m * scale, so the near ring sits at 150 m (flanks clear of the
+    # base at +-50 m) and the far ring beyond 230 m
+    for i in range(18):
+        ang = i / 18.0 * math.pi * 2 + rnd.uniform(-0.08, 0.08)
+        r = 150 + rnd.uniform(0, 24)
         x = math.sin(ang) * r; z = math.cos(ang) * r
-        h = rnd.uniform(26, 62)
-        tex = 'tex/ice.etx' if rnd.random() < 0.6 else 'tex/snow_rock.etx'
-        col = (0.70, 0.82, 0.90) if tex == 'tex/ice.etx' else (0.60, 0.65, 0.70)
-        boxes.append(deco(x, th(x, z) + h * 0.5 - 4, z, rnd.uniform(18, 30), h, rnd.uniform(18, 30), tex, col))
+        sc = rnd.uniform(0.85, 1.25)
+        mdls = ('models/mountain_snow.emd', 'models/mountain_a.emd', 'models/mountain_b.emd')
+        add_deco(x, -6.0, z, sc, mdls[i % 3], rnd.uniform(0, 6.28))
     for i in range(20):
         ang = i / 20.0 * math.pi * 2 + rnd.uniform(-0.1, 0.1)
-        r = 135 + rnd.uniform(0, 30)
+        r = 235 + rnd.uniform(0, 40)
         x = math.sin(ang) * r; z = math.cos(ang) * r
-        h = rnd.uniform(60, 130)
-        boxes.append(deco(x, h * 0.5 + 2, z, rnd.uniform(30, 48), h, rnd.uniform(30, 48), 'tex/ice.etx', (0.74, 0.84, 0.92)))
+        sc = rnd.uniform(1.3, 2.0)
+        add_deco(x, -8.0, z, sc, 'models/mountain_snow.emd' if i % 3 else 'models/mountain_a.emd', rnd.uniform(0, 6.28))
     # distant fuel tanks / antenna masts on the periphery (decor)
     for (x, z) in [(-78, -20), (-78, 26), (78, -30), (76, 18), (10, 84)]:
-        boxes.append(deco(x, 3.5, z, 7, 7, 7, 'tex/metal.etx', (0.48, 0.54, 0.60)))
-        boxes.append(deco(x, 8.0, z, 0.8, 3.0, 0.8, 'tex/metal.etx', (0.42, 0.46, 0.5)))
-    # base compound: enterable barracks + hangar + watchtowers
+        boxes.append(deco(x, 3.5, z, 7, 7, 7, 'tex/roof_metal.etx', (0.62, 0.68, 0.74), top='tex/snow.etx'))
+        boxes.append(deco(x, 8.0, z, 0.8, 3.0, 0.8, 'tex/roof_metal.etx', (0.56, 0.60, 0.64)))
+    # base compound: enterable barracks + hangar + watchtowers — snow-covered roofs and
+    # corrugated walls with painted facades so the base stops reading as grey boxes
     for bx,bz in [(-20,10),(20,10)]:
         for side in (-1,1):
             z = bz + side*10
-            boxes.append(wall(bx-4,4,z,8,8,1,'tex/concrete.etx',(0.72,0.76,0.80)))
-            boxes.append(wall(bx+4,4,z,8,8,1,'tex/concrete.etx',(0.72,0.76,0.80)))
-            boxes.append(wall(bx,7,z,4,2,1,'tex/concrete.etx',(0.72,0.76,0.80)))
-        boxes.append(wall(bx-10,4,bz,1,8,20,'tex/concrete.etx',(0.72,0.76,0.80)))
-        boxes.append(wall(bx+10,4,bz,1,8,20,'tex/concrete.etx',(0.72,0.76,0.80)))
-        boxes.append(wall(bx,8.1,bz,20,0.3,20,'tex/metal.etx',(0.55,0.62,0.68)))
+            boxes.append(wall(bx-4,4,z,8,8,1,'tex/facade_panel.etx',(0.80,0.82,0.80)))
+            boxes.append(wall(bx+4,4,z,8,8,1,'tex/facade_panel.etx',(0.80,0.82,0.80)))
+            boxes.append(wall(bx,7,z,4,2,1,'tex/facade_panel.etx',(0.80,0.82,0.80)))
+        boxes.append(wall(bx-10,4,bz,1,8,20,'tex/facade_panel.etx',(0.80,0.82,0.80)))
+        boxes.append(wall(bx+10,4,bz,1,8,20,'tex/facade_panel.etx',(0.78,0.80,0.78)))
+        boxes.append(wall(bx,8.1,bz,20,0.3,20,'tex/roof_metal.etx',(0.62,0.68,0.74)))
+        boxes.append(wall(bx,8.42,bz,20.4,0.28,20.4,'tex/snow.etx',(0.88,0.92,0.96)))
     # hangar
-    boxes.append(wall(0,5,-22,26,10,1,'tex/metal.etx',(0.52,0.58,0.62)))
-    boxes.append(wall(-13,5,-14,1,10,18,'tex/metal.etx',(0.52,0.58,0.62)))
-    boxes.append(wall(13,5,-14,1,10,18,'tex/metal.etx',(0.52,0.58,0.62)))
-    boxes.append(wall(0,10,-14,26,0.4,18,'tex/metal.etx',(0.52,0.58,0.62)))
-    # watchtowers
+    boxes.append(wall(0,5,-22,26,10,1,'tex/roof_metal.etx',(0.60,0.66,0.70)))
+    boxes.append(wall(-13,5,-14,1,10,18,'tex/roof_metal.etx',(0.60,0.66,0.70)))
+    boxes.append(wall(13,5,-14,1,10,18,'tex/roof_metal.etx',(0.60,0.66,0.70)))
+    boxes.append(wall(0,10,-14,26,0.4,18,'tex/roof_metal.etx',(0.60,0.66,0.70)))
+    boxes.append(wall(0,10.42,-14,26.4,0.28,18.4,'tex/snow.etx',(0.86,0.90,0.95)))
+    # watchtowers (real models on concrete pads)
     for x in (-32,32):
-        boxes.append(wall(x,4,-4,3,8,3,'tex/metal.etx',(0.45,0.50,0.55)))
-        boxes.append(wall(x,8.2,-4,5,0.4,5,'tex/metal.etx',(0.45,0.50,0.55)))
+        boxes.append(wall(x,0.4,-4,3.6,0.8,3.6,'tex/concrete.etx',(0.62,0.66,0.70)))
+        add_deco(x, 0.7, -4, 1.0, 'models/watchtower.emd', 0.0 if x < 0 else 1.3)
+    # snow-dusted pines around the valley rim + street lamps along the approach road
+    prnd = random.Random(555)
+    for i in range(46):
+        ang = prnd.uniform(0, math.pi * 2)
+        r = prnd.uniform(48, 76)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        if abs(x) < 30 and abs(z) < 34: continue
+        add_deco(x, th(x, z) - 0.05, z, prnd.uniform(0.8, 1.4), 'models/tree_conifer_b.emd' if i % 2 else 'models/tree_conifer.emd', prnd.uniform(0, 6.28))
+    for (lx, lz) in [(-6, 40), (6, 40), (-6, 30), (6, 30), (-14, 18), (14, 18)]:
+        add_deco(lx, 0.0, lz, 0.85, 'models/street_lamp.emd', 0.0 if lz > 25 else 1.57)
     # perimeter sandbag/concrete barriers, partially covered with camo netting
     wrnd = random.Random(31)
     for z in range(-40,45,10):
@@ -1920,12 +2263,47 @@ def main():
             alt = os.path.join(src_dir, 'concrete.png')
             assets[dest] = make_etx_from_png(alt, 256) if os.path.exists(alt) else make_etx(4,4,bytearray([128,128,128,255]*16))
 
-    # sky panoramas (.etx, 512x256 equirectangular)
-    assets['tex/sky_day.etx'] = make_sky_etx('day', seed=11)
-    assets['tex/sky_dusk.etx'] = make_sky_etx('dusk', seed=23)
-    assets['tex/sky_night.etx'] = make_sky_etx('night', seed=31)
-    assets['tex/sky_winter.etx'] = make_sky_etx('winter', seed=41)
-    assets['tex/sky_forest.etx'] = make_sky_etx('forest', seed=53)
+    # --- procedural building / material textures (generated offline by gen_tex) -------
+    # Facades carry real windows, storeys, balconies and grime so the level boxes read as
+    # architecture; roof/ground/detail materials are 512x512 for crisp tiling up close.
+    def gen(name, img, size=(512, 512)):
+        if img.w != size[0] or img.h != size[1]:
+            img2 = gen_tex.Img(size[0], size[1])
+            for y in range(size[1]):
+                sy = y * img.h // size[1]
+                for x in range(size[0]):
+                    sx = x * img.w // size[0]
+                    si = (sy * img.w + sx) * 4
+                    di = (y * size[0] + x) * 4
+                    img2.px[di:di+4] = img.px[si:si+4]
+            img = img2
+        assets[name] = make_etx(img.w, img.h, img.rgba())
+    gen('tex/facade_brick.etx',   gen_tex.tex_facade_soviet(512))
+    gen('tex/facade_panel.etx',   gen_tex.tex_facade_panel(512))
+    gen('tex/plaster.etx',        gen_tex.tex_plaster(512))
+    gen('tex/roof_tiles.etx',     gen_tex.tex_roof_tiles(512))
+    gen('tex/roof_metal.etx',     gen_tex.tex_corrugated(512))
+    gen('tex/concrete.etx',       gen_tex.tex_concrete(512))
+    gen('tex/asphalt_road.etx',   gen_tex.tex_asphalt(512))
+    gen('tex/asphalt_cracked.etx', gen_tex.tex_asphalt(512, lanes=False, puddles=True))
+    gen('tex/forest_ground.etx',  gen_tex.tex_ground_moss(512))
+    gen('tex/grass.etx',          gen_tex.tex_ground_grass(512))
+    gen('tex/tree_bark.etx',      gen_tex.tex_bark(256), (256, 256))
+    gen('tex/metal_dark.etx',     gen_tex.tex_metal_dark(256), (256, 256))
+    gen('tex/glass_dark.etx',     gen_tex.tex_glass_dark(128), (128, 128))
+    gen('tex/rubber_dark.etx',    gen_tex.tex_rubber(128), (128, 128))
+    gen('tex/car_paint.etx',      gen_tex.tex_car_paint(128), (128, 128))
+    # foliage: opaque crown mass + two alpha cards (conifer spray / broadleaf cluster)
+    gen('tex/foliage_leaf.etx',   gen_tex.tex_foliage_dense(256, 5, (58, 104, 44)), (256, 256))
+    gen('tex/foliage_needles.etx', gen_tex.tex_foliage_needles(256, 4), (256, 256))
+    gen('tex/foliage_conifer.etx', gen_tex.tex_foliage(256, 'conifer', 5), (256, 256))
+    gen('tex/foliage_broadleaf.etx', gen_tex.tex_foliage(256, 'broadleaf', 9), (256, 256))
+
+    # sky panoramas (.etx, 768x384 equirectangular with layered fbm clouds + sun glow)
+    for nm, kind, sd in (('sky_day', 'day', 11), ('sky_dusk', 'dusk', 23), ('sky_night', 'night', 31),
+                         ('sky_winter', 'winter', 41), ('sky_forest', 'forest', 53)):
+        sky = gen_tex.tex_sky(kind, 768, 384, seed=sd)
+        assets['tex/' + nm + '.etx'] = make_etx(sky.w, sky.h, sky.rgba())
 
     # sounds (.ews offline synthesis): the whole catalogue is built by the multi-stage DSP
     # toolkit above (see _catalog); every entry is its own .ews resource.
@@ -1941,6 +2319,24 @@ def main():
     assets['models/barrel.emd'] = barrel_model()
     assets['models/soldier.emd'] = soldier_model()
     assets['models/attach.emd'] = make_emd([(box_tris((0,0,0),(0.04,0.04,0.12)), 'tex/metal.etx')])
+    # world props: trees, scrub, boulders, vehicles, street lights, watchtower
+    assets['models/tree_conifer.emd'] = tree_conifer_model(1, 6.6)
+    assets['models/tree_conifer_b.emd'] = tree_conifer_model(7, 5.4)
+    assets['models/tree_broadleaf.emd'] = tree_broadleaf_model(2, 6.4)
+    assets['models/tree_broadleaf_b.emd'] = tree_broadleaf_model(9, 5.2)
+    assets['models/bush.emd'] = bush_model()
+    assets['models/boulder.emd'] = boulder_model(7, 1.3)
+    assets['models/boulder_b.emd'] = boulder_model(12, 0.9)
+    assets['models/car_sedan.emd'] = car_model('sedan')
+    assets['models/car_van.emd'] = car_model('van')
+    assets['models/car_truck.emd'] = car_model('truck')
+    assets['models/street_lamp.emd'] = lamp_model(6.5)
+    assets['models/watchtower.emd'] = watchtower_model()
+    assets['models/log.emd'] = log_model(3, 4.0, 0.28)
+    assets['models/mountain_a.emd'] = mountain_model(1, 70.0, 52.0)
+    assets['models/mountain_b.emd'] = mountain_model(4, 58.0, 40.0)
+    assets['models/mountain_snow.emd'] = mountain_model(8, 66.0, 58.0, snow=0.55)
+    assets['models/mountain_small.emd'] = mountain_model(12, 22.0, 13.0)
 
     # levels (.elvl version 2: sky panorama, fog range, playable bounds, invisible walls)
     levels = {}
@@ -1953,6 +2349,7 @@ def main():
         'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
     }
     def build_level(fname, name, desc, sky, fog, flags, builder):
+        DECOS.clear()
         res = builder()
         boxes, props, wps, spawns, targets = res[:5]
         terrain = res[5] if len(res) > 5 else None
@@ -1960,8 +2357,9 @@ def main():
         bmin, bmax = level_bounds(boxes)
         assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets,
                                                   sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
-                                                  bounds=(bmin, bmax), terrain=terrain)
-        levels[fname] = (len(boxes), len(props), 'terrain %dx%d' % (terrain['nx'], terrain['nz']) if terrain else 'flat')
+                                                  bounds=(bmin, bmax), terrain=terrain, decos=list(DECOS))
+        levels[fname] = (len(boxes), len(props), 'terrain %dx%d' % (terrain['nx'], terrain['nz']) if terrain else 'flat',
+                         len(DECOS))
 
     # populate proving ground with every weapon on the stands & in the range
     boxes, props, _, spawns, targets = level_proving_ground()
@@ -1972,14 +2370,15 @@ def main():
     bmin, bmax = level_bounds(boxes)
     meta = level_meta['proving_ground']
     assets['maps/proving_ground.elvl'] = make_elvl('Полигон','Encombat','76 видов вооружения на стендах + тир с мишенями',0x9aaab8,0x9aaab8,0, boxes, props, wps, spawns, targets,
-                                                    sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin, bmax))
-    levels['proving_ground'] = (len(boxes), len(props))
+                                                    sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin, bmax), decos=list(DECOS))
+    levels['proving_ground'] = (len(boxes), len(props), 'flat', len(DECOS))
+    DECOS.clear()
     boxes2, props2, _, spawns2, targets2 = level_night_proving_ground()
     bmin2, bmax2 = level_bounds(boxes2)
     meta = level_meta['night_proving_ground']
     assets['maps/night_proving_ground.elvl'] = make_elvl('Ночной полигон','Encombat','Ночной тир с ПНВ (N) и полным арсеналом',0x0b1218,0x0b1218,3, boxes2, props2, wps, spawns2, targets2,
-                                                           sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin2, bmax2))
-    levels['night_proving_ground'] = (len(boxes2), len(props2))
+                                                           sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin2, bmax2), decos=list(DECOS))
+    levels['night_proving_ground'] = (len(boxes2), len(props2), 'flat', len(DECOS))
     build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
     build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
     build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)

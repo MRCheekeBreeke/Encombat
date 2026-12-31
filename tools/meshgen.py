@@ -1,0 +1,405 @@
+"""Procedural mesh primitives for the offline asset compiler.
+
+Everything returns flat lists of triangle vertices in the .emd vertex format:
+    (pos3, normal3, uv2, color3)
+Vertices are emitted triangle by triangle (three consecutive entries per triangle),
+matching the sequential index table written by make_emd().
+
+The primitives exist so world props, trees, vehicles and weapon view models are built
+from chamfered boxes, cylinders and displaced spheres instead of raw cubes.
+"""
+import math, random
+
+# ------------------------------------------------------------------ helpers
+def _sub(a, b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def _add(a, b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def _mul(a, s): return (a[0]*s, a[1]*s, a[2]*s)
+def _dot(a, b): return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+def _cross(a, b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+def _len(a): return math.sqrt(_dot(a, a))
+def _norm(a):
+    l = _len(a)
+    if l < 1e-9: return (0.0, 1.0, 0.0)
+    return (a[0]/l, a[1]/l, a[2]/l)
+
+def _tri(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, col):
+    return [(p0, n0, uv0, col), (p1, n1, uv1, col), (p2, n2, uv2, col)]
+
+def _quad(p0, p1, p2, p3, n, uv0, uv1, uv2, uv3, col):
+    return _tri(p0, p1, p2, n, n, n, uv0, uv1, uv2, col) + _tri(p0, p2, p3, n, n, n, uv0, uv2, uv3, col)
+
+def flat_normal(p0, p1, p2):
+    return _norm(_cross(_sub(p1, p0), _sub(p2, p0)))
+
+def transform(tris, translate=(0,0,0), rot_y=0.0, rot_x=0.0, rot_z=0.0, scale=(1,1,1)):
+    """Rigid transform of a triangle list (positions and normals)."""
+    sx, sy, sz = scale
+    cy, sy_ = math.cos(rot_y), math.sin(rot_y)
+    cx, sx_ = math.cos(rot_x), math.sin(rot_x)
+    cz, sz_ = math.cos(rot_z), math.sin(rot_z)
+    def rp(p):
+        x, y, z = p[0]*sx, p[1]*sy, p[2]*sz
+        # X rotation
+        y, z = y*cx - z*sx_, y*sx_ + z*cx
+        # Z rotation
+        x, y = x*cz - y*sz_, x*sz_ + y*cz
+        # Y rotation
+        x, z = x*cy + z*sy_, -x*sy_ + z*cy
+        return (x + translate[0], y + translate[1], z + translate[2])
+    def rn(n):
+        x, y, z = n[0]/ (sx if abs(sx)>1e-9 else 1.0), n[1]/(sy if abs(sy)>1e-9 else 1.0), n[2]/(sz if abs(sz)>1e-9 else 1.0)
+        y, z = y*cx - z*sx_, y*sx_ + z*cx
+        x, y = x*cz - y*sz_, x*sz_ + y*cz
+        x, z = x*cy + z*sy_, -x*sy_ + z*cy
+        return _norm((x, y, z))
+    out = []
+    for p, n, uv, c in tris:
+        out.append((rp(p), rn(n), uv, c))
+    return out
+
+# ------------------------------------------------------------------ boxes
+def box_tris(center, size, color=(1,1,1), uvscale=1.0):
+    """Plain axis-aligned box (kept for compatibility with the old asset code)."""
+    cx, cy, cz = center; hx, hy, hz = size[0]*0.5, size[1]*0.5, size[2]*0.5
+    faces = [
+        ((0,0,-1), [(-hx,-hy,-hz),(hx,-hy,-hz),(hx,hy,-hz),(-hx,hy,-hz)], (size[0],size[1])),
+        ((0,0, 1), [(-hx,-hy, hz),(hx,-hy, hz),(hx,hy, hz),(-hx,hy, hz)], (size[0],size[1])),
+        ((0,-1,0), [(-hx,-hy,-hz),(hx,-hy,-hz),(hx,-hy,hz),(-hx,-hy,hz)], (size[0],size[2])),
+        ((0, 1,0), [(-hx, hy,-hz),(hx, hy,-hz),(hx, hy,hz),(-hx, hy,hz)], (size[0],size[2])),
+        ((-1,0,0), [(-hx,-hy,-hz),(-hx, hy,-hz),(-hx, hy,hz),(-hx,-hy,hz)], (size[2],size[1])),
+        (( 1,0,0), [( hx,-hy,-hz),( hx, hy,-hz),( hx, hy,hz),( hx,-hy,hz)], (size[2],size[1])),
+    ]
+    tris = []
+    for n, corners, uvdim in faces:
+        pts = [(cx+p[0], cy+p[1], cz+p[2]) for p in corners]
+        uv = [(0,0),(uvdim[0]*uvscale,0),(uvdim[0]*uvscale,uvdim[1]*uvscale),(0,uvdim[1]*uvscale)]
+        tris += _quad(pts[0], pts[1], pts[2], pts[3], n, uv[0], uv[1], uv[2], uv[3], color)
+    return tris
+
+def bevel_box(center, size, bevel, color=(1,1,1), uvscale=1.0, taper=0.0):
+    """Box with chamfered edges and corners (6 faces + 12 chamfer strips + 8 corner tris).
+
+    `bevel` is the cut width on each face; clamped to 45% of the smallest half extent.
+    `taper` optionally shrinks the +Y face in X/Z (0 = straight, 0.3 = tapered top) so
+    housings, hoods and grips stop reading as cubes.
+    """
+    cx, cy, cz = center
+    hx, hy, hz = size[0]*0.5, size[1]*0.5, size[2]*0.5
+    b = max(1e-4, min(bevel, hx*0.45, hy*0.45, hz*0.45))
+    # top/bottom scale factors (taper narrows the top)
+    tx, tz = 1.0 - taper, 1.0 - taper
+    def sx(f): return hx*f, hz*f
+    # 24 vertices: for each corner sign (sx_,sy_,sz_) three points, one per adjacent chamfer.
+    V = {}
+    for sx_ in (-1, 1):
+        for sy_ in (-1, 1):
+            for sz_ in (-1, 1):
+                fx = 1.0 if sy_ < 0 else tx
+                fz = 1.0 if sy_ < 0 else tz
+                ex, ez = hx*fx, hz*fz
+                # point on the X-face (inset in Y and Z)
+                V[(sx_,sy_,sz_,'x')] = (cx + sx_*ex,     cy + sy_*(hy-b), cz + sz_*(ez-b))
+                # point on the Y-face (inset in X and Z)
+                V[(sx_,sy_,sz_,'y')] = (cx + sx_*(ex-b), cy + sy_*hy,     cz + sz_*(ez-b))
+                # point on the Z-face (inset in X and Y)
+                V[(sx_,sy_,sz_,'z')] = (cx + sx_*(ex-b), cy + sy_*(hy-b), cz + sz_*ez)
+    tris = []
+    def uvfor(p, axis):
+        # planar UVs from the two axes that are not `axis`
+        if axis == 0: return (p[2]*uvscale, p[1]*uvscale)
+        if axis == 1: return (p[0]*uvscale, p[2]*uvscale)
+        return (p[0]*uvscale, p[1]*uvscale)
+    # --- 6 main faces
+    for s in (-1, 1):
+        for axis in (0, 1, 2):
+            # gather the four 'x/y/z' points on this face
+            key = 'xyz'[axis]
+            pts = []
+            for a in (-1, 1):
+                for c in (-1, 1):
+                    if axis == 0: p = V[(s, a, c, 'x')]
+                    elif axis == 1: p = V[(a, s, c, 'y')]
+                    else: p = V[(a, c, s, 'z')]
+                    pts.append(p)
+            # order them around the face: (-,-), (+,-), (+,+), (-,+)
+            p0, p1, p2, p3 = pts[0], pts[1], pts[3], pts[2]
+            # flat normal from the actual quad, flipped to face outward (tapered faces tilt)
+            n = flat_normal(p0, p1, p2)
+            outward = [0.0, 0.0, 0.0]; outward[axis] = float(s)
+            if _dot(n, outward) < 0.0: n = _mul(n, -1.0)
+            uv = [uvfor(p, axis) for p in (p0, p1, p2, p3)]
+            tris += _quad(p0, p1, p2, p3, n, uv[0], uv[1], uv[2], uv[3], color)
+    # --- 12 edge chamfers
+    # edges parallel to each axis
+    for axis in (0, 1, 2):
+        o1, o2 = [a for a in (0, 1, 2) if a != axis]
+        for s1 in (-1, 1):
+            for s2 in (-1, 1):
+                # quad between face o1 and face o2 along this edge; the two ends along `axis`
+                q = []
+                for sa in (-1, 1):
+                    # endpoint on the o1 face: inset along axis and o2
+                    def mk(on_face):
+                        idx = [None, None, None]
+                        idx[axis] = sa
+                        idx[o1] = s1
+                        idx[o2] = s2
+                        if on_face == o1: p = V[(idx[0], idx[1], idx[2], 'xyz'[o1])]
+                        else: p = V[(idx[0], idx[1], idx[2], 'xyz'[o2])]
+                        return p
+                    q.append((mk(o1), mk(o2)))
+                (a0, b0), (a1, b1) = q  # a* on face o1, b* on face o2, at axis = -1 / +1
+                n = [0.0, 0.0, 0.0]; n[o1] = float(s1); n[o2] = float(s2)
+                n = _norm((n[0], n[1], n[2]))
+                pts = (a0, b0, b1, a1)
+                uv = [uvfor(p, o1) for p in pts]
+                tris += _quad(pts[0], pts[1], pts[2], pts[3], n, uv[0], uv[1], uv[2], uv[3], color)
+    # --- 8 corner triangles
+    for sx_ in (-1, 1):
+        for sy_ in (-1, 1):
+            for sz_ in (-1, 1):
+                p0 = V[(sx_, sy_, sz_, 'x')]
+                p1 = V[(sx_, sy_, sz_, 'y')]
+                p2 = V[(sx_, sy_, sz_, 'z')]
+                n = _norm((float(sx_), float(sy_), float(sz_)))
+                uv = [uvfor(p, 1) for p in (p0, p1, p2)]
+                tris += _tri(p0, p1, p2, n, n, n, uv[0], uv[1], uv[2], color)
+    return tris
+
+# ------------------------------------------------------------------ round shapes
+def cyl(p0, p1, r0, r1, segs=12, color=(1,1,1), uvscale=1.0, caps=True, cap_color=None):
+    """Tapered cylinder from p0 (radius r0) to p1 (radius r1)."""
+    if isinstance(r1, (int, float)) is False:
+        raise TypeError('r1 must be a number')
+    axis = _sub(p1, p0)
+    L = _len(axis)
+    if L < 1e-9: return []
+    a = (axis[0]/L, axis[1]/L, axis[2]/L)
+    # build an orthonormal frame
+    ref = (0.0, 1.0, 0.0) if abs(a[1]) < 0.9 else (1.0, 0.0, 0.0)
+    u = _norm(_cross(a, ref))
+    v = _cross(a, u)
+    circ = 2.0 * math.pi * max(r0, r1)
+    tris = []
+    ring0, ring1, nr = [], [], []
+    for i in range(segs + 1):
+        ang = 2.0 * math.pi * i / segs
+        dirv = (u[0]*math.cos(ang) + v[0]*math.sin(ang),
+                u[1]*math.cos(ang) + v[1]*math.sin(ang),
+                u[2]*math.cos(ang) + v[2]*math.sin(ang))
+        ring0.append(_add(p0, _mul(dirv, r0)))
+        ring1.append(_add(p1, _mul(dirv, r1)))
+        # side normal takes the taper into account
+        slope = (r0 - r1) / L
+        nr.append(_norm(_add(dirv, _mul(a, slope))))
+    for i in range(segs):
+        j = i + 1
+        u0, u1 = (i / segs) * circ * uvscale, (j / segs) * circ * uvscale
+        tris += _tri(ring0[i], ring1[i], ring1[j], nr[i], nr[i], nr[j], (u0, 0.0), (u0, L*uvscale), (u1, L*uvscale), color)
+        tris += _tri(ring0[i], ring1[j], ring0[j], nr[i], nr[j], nr[j], (u0, 0.0), (u1, L*uvscale), (u1, 0.0), color)
+    if caps:
+        cc = cap_color if cap_color is not None else color
+        for (center, r, n, flip) in ((p0, r0, _mul(a, -1.0), True), (p1, r1, a, False)):
+            if r <= 1e-6: continue
+            for i in range(segs):
+                ang0 = 2.0 * math.pi * i / segs
+                ang1 = 2.0 * math.pi * (i + 1) / segs
+                d0 = _add(center, _add(_mul(u, math.cos(ang0)*r), _mul(v, math.sin(ang0)*r)))
+                d1 = _add(center, _add(_mul(u, math.cos(ang1)*r), _mul(v, math.sin(ang1)*r)))
+                ruv = 2.0 * r * uvscale
+                if flip:
+                    tris += _tri(center, d1, d0, n, n, n, (0.0, 0.0), (ruv, 0.0), (0.0, ruv), cc)
+                else:
+                    tris += _tri(center, d0, d1, n, n, n, (0.0, 0.0), (0.0, ruv), (ruv, 0.0), cc)
+    return tris
+
+def sphere(center, radii, rings=6, segs=10, color=(1,1,1), uvscale=1.0, jitter=0.0, seed=1):
+    """Ellipsoid. With `jitter` > 0 the radius is perturbed per vertex (rock/foliage blob)."""
+    cx, cy, cz = center
+    rx, ry, rz = radii
+    rnd = random.Random(seed)
+    # vertex grid: (rings+1) x (segs+1)
+    pts, nrms = [], []
+    for r in range(rings + 1):
+        phi = math.pi * r / rings
+        rowp, rown = [], []
+        for s in range(segs + 1):
+            th = 2.0 * math.pi * s / segs
+            nx = math.sin(phi) * math.cos(th)
+            ny = math.cos(phi)
+            nz = math.sin(phi) * math.sin(th)
+            k = 1.0
+            if jitter > 0.0 and 0 < r < rings:
+                k = 1.0 + rnd.uniform(-jitter, jitter)
+            p = (cx + nx*rx*k, cy + ny*ry*k, cz + nz*rz*k)
+            rowp.append(p)
+            rown.append(_norm((nx/rx, ny/ry, nz/rz)))
+        pts.append(rowp); nrms.append(rown)
+    tris = []
+    for r in range(rings):
+        for s in range(segs):
+            p00, p10 = pts[r][s], pts[r+1][s]
+            p01, p11 = pts[r][s+1], pts[r+1][s+1]
+            n00, n10, n01, n11 = nrms[r][s], nrms[r+1][s], nrms[r][s+1], nrms[r+1][s+1]
+            u00 = (s / segs) * 2.0 * math.pi * max(rx, rz) * uvscale
+            u01 = ((s+1) / segs) * 2.0 * math.pi * max(rx, rz) * uvscale
+            v00 = (r / rings) * math.pi * ry * uvscale
+            v10 = ((r+1) / rings) * math.pi * ry * uvscale
+            if r > 0:
+                tris += _tri(p00, p10, p11, n00, n10, n11, (u00, v00), (u00, v10), (u01, v10), color)
+            if r < rings - 1:
+                tris += _tri(p00, p11, p01, n00, n11, n01, (u00, v00), (u01, v10), (u01, v00), color)
+    return tris
+
+def cone(base_center, radius, height, segs=10, color=(1,1,1), uvscale=1.0, jag=0.0, seed=3):
+    """Cone standing on +Y from base_center. `jag` randomises the rim radius (fir tiers)."""
+    cx, cy, cz = base_center
+    rnd = random.Random(seed)
+    apex = (cx, cy + height, cz)
+    rim = []
+    for i in range(segs + 1):
+        ang = 2.0 * math.pi * i / segs
+        r = radius * (1.0 + (rnd.uniform(-jag, jag) if jag > 0 and i < segs else 0.0))
+        rim.append((cx + math.cos(ang) * r, cy, cz + math.sin(ang) * r))
+    slope = radius / max(1e-6, height)
+    circ = 2.0 * math.pi * radius
+    tris = []
+    for i in range(segs):
+        a, b = rim[i], rim[i+1]
+        # outward normal: radial + up
+        mx = 0.5*(a[0]+b[0]) - cx; mz = 0.5*(a[2]+b[2]) - cz
+        ml = math.hypot(mx, mz) or 1.0
+        n = _norm((mx/ml, slope, mz/ml))
+        u0, u1 = (i / segs) * circ * uvscale, ((i+1) / segs) * circ * uvscale
+        tris += _tri(apex, a, b, n, n, n, ((u0+u1)*0.5, 0.0), (u0, height*uvscale), (u1, height*uvscale), color)
+    return tris
+
+def disc(center, normal, radius, segs=12, color=(1,1,1), uvscale=1.0):
+    """Flat disc facing `normal`."""
+    c = center
+    n = _norm(normal)
+    ref = (0.0, 1.0, 0.0) if abs(n[1]) < 0.9 else (1.0, 0.0, 0.0)
+    u = _norm(_cross(n, ref)); v = _cross(n, u)
+    tris = []
+    for i in range(segs):
+        a0 = 2.0 * math.pi * i / segs
+        a1 = 2.0 * math.pi * (i + 1) / segs
+        p0 = _add(c, _add(_mul(u, math.cos(a0)*radius), _mul(v, math.sin(a0)*radius)))
+        p1 = _add(c, _add(_mul(u, math.cos(a1)*radius), _mul(v, math.sin(a1)*radius)))
+        ruv = 2.0 * radius * uvscale
+        tris += _tri(c, p0, p1, n, n, n, (0.0, 0.0), (ruv, 0.0), (0.0, ruv), color)
+    return tris
+
+def rock(center, radius, color=(1,1,1), seed=5, uvscale=1.0, squash=0.75, lumps=0.22):
+    """Displaced sphere used for boulders (round silhouette, irregular surface)."""
+    rnd = random.Random(seed)
+    rings, segs = 5, 9
+    rx, ry, rz = radius * rnd.uniform(0.9, 1.15), radius * squash * rnd.uniform(0.85, 1.1), radius * rnd.uniform(0.85, 1.15)
+    # per-latitude lumpiness so the silhouette is not a perfect ellipsoid
+    pts = []
+    for r in range(rings + 1):
+        phi = math.pi * r / rings
+        row = []
+        for s in range(segs):
+            th = 2.0 * math.pi * s / segs
+            nx, ny, nz = math.sin(phi) * math.cos(th), math.cos(phi), math.sin(phi) * math.sin(th)
+            lump = 1.0 + lumps * (math.sin(nx*3.1 + seed) * math.cos(nz*2.7 + seed*0.7) + 0.6*math.sin(ny*4.3 + th*2.0))
+            row.append((center[0] + nx*rx*lump, center[1] + ny*ry*lump, center[2] + nz*rz*lump, nx, ny, nz))
+        pts.append(row)
+    tris = []
+    def nn(p):
+        d = _sub(p, center)
+        return _norm((d[0]/rx, d[1]/ry, d[2]/rz))
+    for r in range(rings):
+        for s in range(segs):
+            s2 = (s + 1) % segs
+            a = pts[r][s][:3]; b = pts[r+1][s][:3]; c = pts[r+1][s2][:3]; d = pts[r][s2][:3]
+            na, nb, nc, nd = nn(a), nn(b), nn(c), nn(d)
+            def uv(p):
+                return (math.atan2(p[2]-center[2], p[0]-center[0]) * radius * uvscale + 0.5*radius*uvscale,
+                        (p[1]-center[1]) * uvscale)
+            if r > 0:
+                tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), color)
+            if r < rings - 1:
+                tris += _tri(a, c, d, na, nc, nd, uv(a), uv(c), uv(d), color)
+    return tris
+
+def card(center, width, height, color=(1,1,1), yaw=0.0, pitch=0.0, double=True):
+    """Textured quad (foliage card). UV 0..1 across the whole quad."""
+    cx, cy, cz = center
+    hw, hh = width * 0.5, height * 0.5
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy_, sy_ = math.cos(yaw), math.sin(yaw)
+    def P(x, y):
+        # local quad: x right, y up; pitch tilts around the right axis, yaw turns around Y
+        ry = y * cp
+        rz = y * sp
+        wx = x * cy_ + rz * sy_
+        wz = -x * sy_ + rz * cy_
+        return (cx + wx, cy + ry, cz + wz)
+    n = _norm((sy_ * cp, sp, cy_ * cp))
+    p0, p1, p2, p3 = P(-hw, -hh), P(hw, -hh), P(hw, hh), P(-hw, hh)
+    tris = _quad(p0, p1, p2, p3, n, (0, 1), (1, 1), (1, 0), (0, 0), color)
+    if double:
+        tris += _quad(p0, p3, p2, p1, _mul(n, -1.0), (0, 1), (0, 0), (1, 0), (1, 1), color)
+    return tris
+
+def ridge(center, radius_x, radius_z, height, rings=5, segs=12, seed=7, color=(1,1,1), uvscale=0.12,
+          peak_off=(0.0, 0.0), snow_line=0.0, snow_color=None, jag=0.35):
+    """Mountain ridge: a radial heightfield dome with a noisy silhouette.
+
+    The summit sits at `peak_off` (fraction of the radius) and the profile falls off as a
+    power curve, so the flanks are concave and the crest is sharp-ish rather than a box.
+    A second smaller shoulder bump is mixed in for asymmetry.
+    """
+    rnd = random.Random(seed)
+    cx, cy, cz = center
+    px, pz = peak_off
+    # vertex grid: rings x segs (ring 0 = summit point)
+    pts = []
+    for r in range(rings + 1):
+        t = r / rings                     # 0 at summit, 1 at rim
+        row = []
+        for s in range(segs):
+            a = 2.0 * math.pi * s / segs
+            # radial noise so the rim is not a circle
+            jr = 1.0 + jag * (math.sin(a * 3.0 + seed) * 0.5 + 0.5) * 0.6 + rnd.uniform(-0.08, 0.08) * t
+            rr = t * jr
+            x = cx + px * radius_x + math.cos(a) * rr * radius_x
+            z = cz + pz * radius_z + math.sin(a) * rr * radius_z
+            # profile: steep near the top, flattening toward the base
+            prof = (1.0 - t) ** 1.7
+            # shoulder bump for an asymmetric ridge (only on one side)
+            bump = 0.22 * max(0.0, math.cos(a - 1.1)) * math.sin(t * math.pi) ** 1.2
+            h = height * (prof + bump)
+            row.append((x, cy + h, z))
+        pts.append(row)
+    tris = []
+    def nrm(p, t):
+        # approximate normal from the dome slope
+        d = ((p[0] - (cx + px * radius_x)) / max(1e-4, radius_x),
+             (p[1] - cy) / max(1e-4, height),
+             (p[2] - (cz + pz * radius_z)) / max(1e-4, radius_z))
+        n = _norm((d[0] * 0.7, 0.85, d[2] * 0.7))
+        return n
+    def uv(p):
+        return (p[0] * uvscale + 0.5, p[2] * uvscale + 0.5)
+    def shade(p):
+        if snow_color is not None and snow_line > 0.0:
+            k = (p[1] - cy) / max(1e-4, height)
+            if k > snow_line:
+                return snow_color
+        return color
+    # summit fan (ring 0 collapsed to a small cap)
+    for s in range(segs):
+        s2 = (s + 1) % segs
+        a = pts[0][s]; b = pts[1][s]; c = pts[1][s2]
+        tris += _tri(a, b, c, nrm(a, 0), nrm(b, 1), nrm(c, 1), uv(a), uv(b), uv(c), shade(a))
+    for r in range(1, rings):
+        for s in range(segs):
+            s2 = (s + 1) % segs
+            a = pts[r][s]; b = pts[r + 1][s]; c = pts[r + 1][s2]; d = pts[r][s2]
+            na, nb, nc, nd = nrm(a, r), nrm(b, r + 1), nrm(c, r + 1), nrm(d, r)
+            tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), shade(a))
+            tris += _tri(a, c, d, na, nc, nd, uv(a), uv(c), uv(d), shade(a))
+    return tris

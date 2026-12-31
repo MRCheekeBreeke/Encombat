@@ -103,7 +103,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version < 1 || version > 4) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
+    if (version < 1 || version > 5) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -171,7 +171,19 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         b.solid = (bf & 1) != 0;
         b.visible = (bf & 2) == 0;   // bit 1 = never rendered (invisible boundary wall)
         if (version >= 4) b.yaw = f32();
+        if (version >= 5) b.topTexture = str();
         level_.boxes.push_back(b);
+    }
+    if (version >= 5) {
+        uint32_t decoCount = u32();
+        for (uint32_t i = 0; i < decoCount; ++i) {
+            LevelDeco d;
+            float px = f32(), py = f32(), pz = f32();
+            d.pos = Vec3(px, py, pz);
+            d.scale = f32(); d.yaw = f32();
+            d.model = str();
+            level_.decos.push_back(d);
+        }
     }
     uint32_t propCount = u32();
     for (uint32_t i = 0; i < propCount; ++i) {
@@ -289,14 +301,59 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
     // textures, which made every wall read near-black under the key+fill lighting. Boost
     // the effective tint so surfaces land in a readable range while keeping their variation.
     auto boost = [](float v) { return std::min(1.35f, v * 1.55f); };
+    // World metres per texture repeat: facades carry storeys and windows, so one repeat must
+    // span a whole building floor rather than two metres. Everything else falls back to the
+    // historical 2 m tile.
+    auto tileMetres = [](const std::string& t) -> float {
+        auto has = [&](const char* k) { return t.find(k) != std::string::npos; };
+        if (has("facade_brick")) return 15.0f;
+        if (has("facade_panel")) return 12.0f;
+        if (has("roof_tiles")) return 3.2f;
+        if (has("roof_metal") || has("corrugated")) return 2.2f;
+        if (has("concrete_panel")) return 3.0f;
+        if (has("concrete")) return 4.0f;
+        if (has("asphalt_road")) return 12.0f;
+        if (has("asphalt")) return 6.0f;
+        if (has("forest_ground") || has("grass")) return 6.0f;
+        if (has("snow_ground") || has("snow.")) return 8.0f;
+        if (has("dirt_road") || has("gravel") || has("mud")) return 5.0f;
+        if (has("cliff_rock")) return 8.0f;
+        if (has("rock") || has("mossy")) return 6.0f;
+        if (has("ice")) return 6.0f;
+        if (has("stone_wall")) return 3.0f;
+        if (has("brick") || has("plaster")) return 3.0f;
+        if (has("wood_planks")) return 2.0f;
+        if (has("wood")) return 1.8f;
+        if (has("crate")) return 1.5f;
+        if (has("metal")) return 2.4f;
+        if (has("rust")) return 2.4f;
+        if (has("camo_net")) return 2.2f;
+        return 2.0f;
+    };
     for (auto& b : level_.boxes) {
         if (!b.visible) continue;               // invisible boundary walls
         unsigned tid = b.texture.empty() ? 0 : tex.get(b.texture);
         Color tint(boost(b.color.x), boost(b.color.y), boost(b.color.z));
-        if (b.yaw != 0.0f)
-            r.drawBoxRot(b.pos, b.size, b.yaw, tint, tid, tid != 0);
-        else
+        float uvk = 1.0f / tileMetres(b.texture);
+        if (!b.topTexture.empty() && b.topTexture != b.texture) {
+            // Roof texture on the +Y face only: walls keep their facade material.
+            unsigned tidTop = tex.get(b.topTexture);
+            Renderer::BoxTex bt;
+            bt.top = tidTop;
+            r.drawBoxTex(b.pos, b.size, b.yaw, tint, tid, tid != 0, bt, uvk);
+        } else if (b.yaw != 0.0f || uvk != 0.5f) {
+            r.drawBoxTex(b.pos, b.size, b.yaw, tint, tid, tid != 0, Renderer::BoxTex{}, uvk);
+        } else {
             r.drawBox(b.pos, b.size, tint, tid, tid != 0);
+        }
+    }
+    // Static decorative models (trees, vehicles, towers): visual only, no collision.
+    for (auto& d : level_.decos) {
+        if (d.model.empty()) continue;
+        Mat4 m = glm::translate(glm::identity<Mat4>(), d.pos);
+        if (d.yaw != 0.0f) m = glm::rotate(m, d.yaw, Vec3(0, 1, 0));
+        if (d.scale != 1.0f) m = glm::scale(m, Vec3(d.scale));
+        if (const Model* mdl = models.load(d.model)) models.draw(mdl, m, Color(1, 1, 1, 1));
     }
     if (g_physics) {
         for (auto& rb : g_physics->bodies()) {
@@ -315,6 +372,31 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         r.drawBox(t.pos + Vec3(0, -t.size.y * 0.15f, 0.07f), Vec3(t.size.x * 0.35f, t.size.y * 0.35f, 0.02f),
                   t.hit ? Color(0,0,0) : Color(0.85f, 0.15f, 0.1f));
         (void)i;
+    }
+    // Contact shadows: emitted last so they multiply over the floor, buildings and props
+    // already drawn in this pass and never get overdrawn by the geometry they belong to.
+    for (auto& b : level_.boxes) {
+        if (!b.visible || !b.solid) continue;
+        if (b.size.y < 1.2f || b.size.y > 60.0f) continue;
+        if (std::max(b.size.x, b.size.z) > 40.0f) continue;
+        float ground = b.pos.y - b.size.y * 0.5f;
+        if (ground > 2.5f || ground < -2.0f) continue;
+        float area = b.size.x * b.size.z;
+        float k = std::min(0.55f, 0.22f + b.size.y * 0.045f + area * 0.004f);
+        r.drawBoxGroundShadow(b.pos, b.size, b.yaw, k);
+    }
+    // Trees, lamps and towers get a soft radial blob instead of a box shadow.
+    for (auto& d : level_.decos) {
+        if (d.model.empty()) continue;
+        bool tree = d.model.find("tree") != std::string::npos;
+        bool bush = d.model.find("bush") != std::string::npos;
+        bool lamp = d.model.find("lamp") != std::string::npos || d.model.find("watchtower") != std::string::npos;
+        if (!tree && !bush && !lamp) continue;
+        if (d.pos.y > 4.0f) continue;                     // skip things sitting on roofs
+        float rad = tree ? 1.6f * d.scale : (bush ? 0.9f * d.scale : 0.5f * d.scale);
+        float h = tree ? 7.0f * d.scale : (bush ? 1.2f * d.scale : 6.0f * d.scale);
+        r.drawBoxGroundShadow(d.pos + Vec3(0, h * 0.5f, 0), Vec3(rad * 2.0f, 0.6f, rad * 2.0f), 0.0f,
+                              tree ? 0.42f : (bush ? 0.28f : 0.24f));
     }
 }
 

@@ -7,10 +7,17 @@ namespace enc {
 struct LevelBox {
     Vec3 pos, size, color{1,1,1};
     std::string texture;
+    std::string topTexture;  // optional roof texture for the +Y face (level v5)
     int material = 0;
     bool solid = true;
     bool visible = true;     // invisible boundary walls are solid but never drawn
     float yaw = 0.0f;        // rotation around Y (radians); physics/minimap use the AABB
+};
+// Static decorative model (level v5): trees, vehicles, watchtowers, lamps. Visual only.
+struct LevelDeco {
+    Vec3 pos;
+    float scale = 1.0f, yaw = 0.0f;
+    std::string model;
 };
 struct LevelProp {
     Vec3 pos, size;
@@ -53,6 +60,7 @@ struct Level {
     std::string skyTex = "tex/sky_day.etx";
     float fogStart = 70.0f, fogEnd = 650.0f;
     std::vector<LevelBox> boxes;
+    std::vector<LevelDeco> decos;
     std::vector<LevelProp> props;
     std::vector<LevelWeapon> weapons;
     std::vector<SpawnPoint> spawns;

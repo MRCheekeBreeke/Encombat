@@ -49,6 +49,24 @@
 #ifndef GL_TEXTURE0
   #define GL_TEXTURE0 0x84C0
 #endif
+#ifndef GL_ZERO
+  #define GL_ZERO 0
+#endif
+#ifndef GL_ONE
+  #define GL_ONE 1
+#endif
+#ifndef GL_SRC_COLOR
+  #define GL_SRC_COLOR 0x0300
+#endif
+#ifndef GL_ONE_MINUS_SRC_COLOR
+  #define GL_ONE_MINUS_SRC_COLOR 0x0301
+#endif
+#ifndef GL_DST_COLOR
+  #define GL_DST_COLOR 0x0306
+#endif
+#ifndef GL_ONE_MINUS_DST_COLOR
+  #define GL_ONE_MINUS_DST_COLOR 0x0307
+#endif
 #ifndef GL_VERTEX_SHADER
   #define GL_VERTEX_SHADER 0x8B31
 #endif

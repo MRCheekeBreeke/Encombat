@@ -35,11 +35,14 @@ static const char* VS3D = R"(
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec2 aUV;
 layout(location=2) in vec3 aNorm;
+layout(location=3) in vec3 aCol;
 uniform mat4 uModel, uView, uProj;
 uniform vec4 uTint;
+uniform float uUseVC;
 out vec2 vUV; out vec3 vNorm; out vec4 vTint; out vec3 vWorldPos;
 void main(){
-  vUV=aUV; vNorm=normalize(mat3(uModel)*aNorm); vTint=uTint;
+  vUV=aUV; vNorm=normalize(mat3(uModel)*aNorm);
+  vTint = (uUseVC > 0.5) ? vec4(uTint.rgb * aCol, uTint.a) : uTint;
   vec4 wp = uModel * vec4(aPos,1.0);
   vWorldPos = wp.xyz;
   gl_Position=uProj*uView*wp;
@@ -50,9 +53,13 @@ in vec2 vUV; in vec3 vNorm; in vec4 vTint; in vec3 vWorldPos;
 uniform sampler2D uTex; uniform bool uTextured;
 uniform vec3 uLightDir; uniform vec3 uLightColor; uniform vec3 uCamPos;
 uniform vec3 uFogColor; uniform vec2 uFogRange;
+uniform float uCard;
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
+  // Alpha-card mode (foliage, nets): cut the quad to the sprite silhouette.
+  if (uCard > 0.5 && c.a < 0.45) discard;
+  if (uCard > 0.5) c.a = 1.0;
   // Un-normaled draws (normals == null) leave the attribute at (0,0,0): fall back to a
   // default up normal instead of a NaN normalize.
   float nl = length(vNorm);
@@ -244,6 +251,7 @@ bool Renderer::init(bool software) {
     glGenBuffers(1, &ebo_);
     glGenBuffers(1, &uvbuf_);
     glGenBuffers(1, &nbuf_);
+    glGenBuffers(1, &vcbuf_);
     const char* ver = (const char*)glGetString(GL_VERSION);
     LOGC_I("render", "renderer initialised (OpenGL " + std::string(ver ? ver : "unknown") + ")");
     return true;
@@ -463,9 +471,20 @@ void Renderer::endFrame() {
 
 void Renderer::setCamera(const Camera& cam) { cam_ = cam; }
 
+void Renderer::drawMeshVC(const float* verts, int vertCount, const float* uvs, const float* normals,
+                          const float* cols, const Mat4& model, const Color& tint, unsigned texId, bool textured) {
+    vcNext_ = cols;
+    drawMesh(verts, vertCount, uvs, normals, model, tint, texId, textured);
+    vcNext_ = nullptr;
+}
+
 void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, const float* normals,
                         const Mat4& model, const Color& tint, unsigned texId, bool textured) {
     if (vertCount <= 0) return;
+    bool card = twoSidedNext_;
+    twoSidedNext_ = false;
+    const float* vc = vcNext_;
+    vcNext_ = nullptr;
     if (software_) {
         Mat4 view = cam_.view();
         Mat4 proj = cam_.proj(float(w_) / float(h_));
@@ -475,18 +494,27 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         Vec3 fillDir = glm::normalize(Vec3(-0.55f, 0.25f, -0.65f));
         // Per-vertex data in *eye space* (needed for near-plane clipping),
         // plus projected screen coords for the actual rasterisation.
-        struct EyeVert { Vec4 eye; Vec2 uv; float light; };
+        struct EyeVert { Vec4 eye; Vec2 uv; float light; Vec3 nrm; Vec3 col{1,1,1}; };
         for (int i = 0; i + 2 < vertCount; i += 3) {
             EyeVert ev[3];
             for (int j = 0; j < 3; ++j) {
                 ev[j].eye = mv * Vec4(verts[(i+j)*3], verts[(i+j)*3+1], verts[(i+j)*3+2], 1.0f);
                 ev[j].uv = uvs ? Vec2(uvs[(i+j)*2], uvs[(i+j)*2+1]) : Vec2(0, 0);
                 float diff = 0.78f;
+                ev[j].nrm = Vec3(0, 0, 0);
+                if (vc) ev[j].col = Vec3(vc[(i+j)*3], vc[(i+j)*3+1], vc[(i+j)*3+2]);
                 if (normals) {
                     Vec3 n = glm::normalize(nrmMat * Vec3(normals[(i+j)*3], normals[(i+j)*3+1], normals[(i+j)*3+2]));
+                    ev[j].nrm = n;
                     float sun = std::max(glm::dot(n, lightDir), 0.0f);
                     float fill = std::max(glm::dot(n, fillDir), 0.0f);
                     float hemi = 0.5f + 0.5f * n.y;               // sky light from above, bounce from below
+                    if (card) {
+                        // Foliage cards: soften the directional term so billboards never
+                        // flash dark when their plane turns edge-on to the sun.
+                        sun = sun * 0.55f + 0.25f;
+                        fill = fill * 0.5f + 0.15f;
+                    }
                     diff = 0.30f + 0.42f * sun + 0.21f * fill + 0.28f * hemi;
                 }
                 ev[j].light = diff * lightScale_;
@@ -522,8 +550,11 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
                     sv[k].screen = Vec3((c4.x / c4.w * 0.5f + 0.5f) * w_, (1.0f - (c4.y / c4.w * 0.5f + 0.5f)) * h_, c4.z / c4.w);
                     sv[k].uv = src[k]->uv;
                     sv[k].light = src[k]->light;
+                    sv[k].nrm = src[k]->nrm;
+                    sv[k].col = src[k]->col;
                 }
                 queueTriangle3D(sv[0], sv[1], sv[2], textured ? texId : 0, tint);
+                if (card && !tris_.empty()) tris_.back().twoSided = true;
                 stats_.triangles++;
             };
             for (int k = 1; k + 1 < pn; ++k) emit(poly[0], poly[k], poly[k + 1]);
@@ -532,6 +563,13 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
         return;
     }
     glUseProgram(prog3D_);
+    glUniform1f(glGetUniformLocation(prog3D_, "uCard"), card ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(prog3D_, "uUseVC"), vc ? 1.0f : 0.0f);
+    if (shadowPass_) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_ZERO, GL_SRC_COLOR);
+    }
     Mat4 view = cam_.view();
     Mat4 proj = cam_.proj(float(w_) / float(h_));
     glUniformMatrix4fv(glGetUniformLocation(prog3D_, "uModel"), 1, GL_FALSE, &model[0][0]);
@@ -569,10 +607,30 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     } else {
         glDisableVertexAttribArray(2);
     }
+    if (vc) {
+        glBindBuffer(GL_ARRAY_BUFFER, vcbuf_);
+        glBufferData(GL_ARRAY_BUFFER, vertCount * 3 * sizeof(float), vc, GL_DYNAMIC_DRAW);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+    } else {
+        glDisableVertexAttribArray(3);
+    }
     glDrawArrays(GL_TRIANGLES, 0, vertCount);
     stats_.drawCalls++;
     stats_.triangles += vertCount / 3;
     glBindVertexArray(0);
+    if (shadowPass_) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
+}
+
+void Renderer::drawMeshCard(const float* verts, int vertCount, const float* uvs, const float* normals,
+                            const Mat4& model, const Color& tint, unsigned texId, bool textured) {
+    twoSidedNext_ = true;
+    drawMesh(verts, vertCount, uvs, normals, model, tint, texId, textured);
+    twoSidedNext_ = false;
 }
 
 void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color, unsigned texId, bool textured) {
@@ -604,6 +662,102 @@ void Renderer::drawBox(const Vec3& center, const Vec3& size, const Color& color,
     for (int i = 0; i < 36 * 2; ++i) uv[i] *= 0.5f;
     Mat4 model = glm::translate(glm::identity<Mat4>(), center);
     drawMesh(v, 36, textured ? uv : nullptr, n, model, color, texId, textured);
+}
+
+void Renderer::drawBoxTex(const Vec3& center, const Vec3& size, float yaw, const Color& color,
+                          unsigned texId, bool textured, const BoxTex& bt, float uvk) {
+    float hx = size.x * 0.5f, hy = size.y * 0.5f, hz = size.z * 0.5f;
+    const float cr = std::cos(yaw), sr = std::sin(yaw);
+    auto P = [&](float x, float y, float z) -> Vec3 {
+        return center + Vec3(x * cr + z * sr, y, -x * sr + z * cr);
+    };
+    // World-space planar UVs: every face maps through the two world axes perpendicular to
+    // its normal, so facades tiles continuously across neighbouring boxes (window grids
+    // line up between wall segments instead of restarting per box).
+    bool txS = textured, txT = textured, txB = textured;
+    if (textured) {
+        if (bt.side) txS = true;
+        if (bt.top) txT = true;
+        if (bt.bottom) txB = true;
+    }
+    unsigned tS = bt.side ? bt.side : texId;
+    unsigned tT = bt.top ? bt.top : texId;
+    unsigned tB = bt.bottom ? bt.bottom : texId;
+    auto emit = [&](Vec3 n, Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, unsigned t, bool tx) {
+        float v[18] = {p0.x,p0.y,p0.z, p1.x,p1.y,p1.z, p2.x,p2.y,p2.z,
+                       p0.x,p0.y,p0.z, p2.x,p2.y,p2.z, p3.x,p3.y,p3.z};
+        float uv[12];
+        Vec3 ps[4] = {p0, p1, p2, p3};
+        for (int i = 0; i < 4; ++i) {
+            // Choose the planar projection by the dominant normal axis.
+            float ax = std::abs(n.x), ay = std::abs(n.y), az = std::abs(n.z);
+            float u, vv;
+            if (ay >= ax && ay >= az) { u = ps[i].x * uvk; vv = ps[i].z * uvk; }
+            else if (ax >= az)        { u = ps[i].z * uvk; vv = -ps[i].y * uvk; }
+            else                      { u = ps[i].x * uvk; vv = -ps[i].y * uvk; }
+            uv[i*2] = u; uv[i*2+1] = vv;
+        }
+        float uv6[12] = {uv[0],uv[1], uv[2],uv[3], uv[4],uv[5], uv[0],uv[1], uv[4],uv[5], uv[6],uv[7]};
+        float nn[18]; for (int i = 0; i < 6; ++i) { nn[i*3]=n.x; nn[i*3+1]=n.y; nn[i*3+2]=n.z; }
+        Mat4 model = glm::identity<Mat4>();
+        drawMesh(v, 6, tx ? uv6 : nullptr, nn, model, color, t, tx);
+    };
+    Vec3 nF = Vec3(sr, 0, cr), nR = Vec3(cr, 0, -sr);
+    emit(-nF, P(-hx,-hy,-hz), P(hx,-hy,-hz), P(hx,hy,-hz), P(-hx,hy,-hz), tS, txS);
+    emit( nF, P(-hx,-hy, hz), P(hx,-hy, hz), P(hx,hy, hz), P(-hx,hy, hz), tS, txS);
+    emit(Vec3(0,-1,0), P(-hx,-hy,-hz), P(hx,-hy,-hz), P(hx,-hy,hz), P(-hx,-hy,hz), tB, txB);
+    emit(Vec3(0, 1,0), P(-hx, hy,-hz), P(hx, hy,-hz), P(hx, hy,hz), P(-hx, hy,hz), tT, txT);
+    emit(-nR, P(-hx,-hy,-hz), P(-hx,hy,-hz), P(-hx,hy,hz), P(-hx,-hy,hz), tS, txS);
+    emit( nR, P( hx,-hy,-hz), P( hx,hy,-hz), P( hx,hy,hz), P( hx,-hy,hz), tS, txS);
+}
+
+void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength) {
+    // Soft ground shadow for a box standing under the key light: two nested quads on the
+    // floor, each pushed away from the light by an amount proportional to box height (so
+    // tall things throw longer shadows). Drawn through the shadow pass, which multiplies
+    // the floor colour and leaves the depth buffer untouched.
+    if (strength <= 0.01f) return;
+    const float hx = size.x * 0.5f, hz = size.z * 0.5f;
+    const float cr = std::cos(yaw), sr = std::sin(yaw);
+    const float groundY = center.y - size.y * 0.5f + 0.04f;
+    // Light arrives from (+0.4, +0.8, +0.3): the shadow falls the opposite way.
+    const float L = 0.8f;
+    const float ox = -0.4f / L, oz = -0.3f / L;
+    const float reach = std::min(size.y, 12.0f) * 0.55f;
+    for (int layer = 1; layer <= 2; ++layer) {
+        float grow = 1.0f + layer * 0.22f;
+        float push = reach * (layer == 1 ? 0.45f : 0.95f);
+        float k = strength * (layer == 1 ? 0.62f : 0.34f);
+        float ax = ox * push, az = oz * push;
+        Vec3 q[4];
+        const float sx[4] = {-hx * grow, hx * grow, hx * grow, -hx * grow};
+        const float sz[4] = {-hz * grow, -hz * grow, hz * grow, hz * grow};
+        for (int i = 0; i < 4; ++i) {
+            q[i] = Vec3(center.x + sx[i] * cr + sz[i] * sr + ax, groundY,
+                        center.z - sx[i] * sr + sz[i] * cr + az);
+        }
+        float v[18] = {q[0].x,q[0].y,q[0].z, q[1].x,q[1].y,q[1].z, q[2].x,q[2].y,q[2].z,
+                       q[0].x,q[0].y,q[0].z, q[2].x,q[2].y,q[2].z, q[3].x,q[3].y,q[3].z};
+        float n[18] = {0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0};
+        Mat4 model = glm::identity<Mat4>();
+        shadowPass_ = true;
+        drawMesh(v, 6, nullptr, n, model, Color(1.0f - k, 1.0f - k, 1.0f - k, 1.0f), 0, false);
+        shadowPass_ = false;
+    }
+}
+
+void Renderer::drawShadowPoly3D(const Vec3* pts, int count, float strength) {
+    if (!pts || count < 3 || strength <= 0.01f) return;
+    float k = std::max(0.0f, 1.0f - strength);
+    Color col(k, k, k, 1.0f);
+    Mat4 model = glm::identity<Mat4>();
+    shadowPass_ = true;
+    for (int i = 1; i + 1 < count; ++i) {
+        float v[9] = {pts[0].x,pts[0].y,pts[0].z, pts[i].x,pts[i].y,pts[i].z, pts[i+1].x,pts[i+1].y,pts[i+1].z};
+        float nn[9] = {0,1,0, 0,1,0, 0,1,0};
+        drawMesh(v, 3, nullptr, nn, model, col, 0, false);
+    }
+    shadowPass_ = false;
 }
 
 void Renderer::drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId, bool textured) {
@@ -944,6 +1098,21 @@ void Renderer::cpuImage(float x, float y, float w, float h, unsigned texId,
     }
 }
 
+void Renderer::bindSurface(SoftTri& t, unsigned texId) const {
+    if (!texId) return;
+    auto sit = softSurfaces_.find(texId);
+    if (sit != softSurfaces_.end()) {
+        t.pix = sit->second.px.data(); t.tw = sit->second.w; t.th = sit->second.h;
+        t.mask = sit->second.alphaMask;
+    } else if (g_textureManager) {
+        const Texture* tx = g_textureManager->info(texId);
+        if (tx && !tx->pixels.empty()) {
+            t.pix = tx->pixels.data(); t.tw = tx->width; t.th = tx->height;
+            t.hasAlpha = tx->hasAlpha;
+        }
+    }
+}
+
 void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftVert& c,
                                unsigned texId, const Color& tint) {
     // Cheap early-outs so degenerate / off-screen triangles never enter the queue.
@@ -960,20 +1129,13 @@ void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftV
     SoftTri t;
     t.v[0] = a; t.v[1] = b; t.v[2] = c;
     t.pass = pass_;
-    t.tint = tint;
-    if (texId) {
-        auto sit = softSurfaces_.find(texId);
-        if (sit != softSurfaces_.end()) {
-            t.pix = sit->second.px.data(); t.tw = sit->second.w; t.th = sit->second.h;
-            t.mask = sit->second.alphaMask;
-        } else if (g_textureManager) {
-            const Texture* tx = g_textureManager->info(texId);
-            if (tx && !tx->pixels.empty()) {
-                t.pix = tx->pixels.data(); t.tw = tx->width; t.th = tx->height;
-                t.hasAlpha = tx->hasAlpha;
-            }
-        }
+    t.tint = Color(tint.r * a.col.x, tint.g * a.col.y, tint.b * a.col.z, tint.a);
+    t.shadow = shadowPass_;
+    if (shadowPass_) {
+        t.v[0].light = t.v[1].light = t.v[2].light = 1.0f;
+        tris_.push_back(t); return;
     }
+    bindSurface(t, texId);
     const float tA = tint.a;
     t.opaque = (tA >= 0.999f) && !t.mask && (!t.pix || !t.hasAlpha);
     // A fully transparent non-textured triangle contributes nothing.
@@ -1066,11 +1228,40 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
             float uu = urow + dUdx * span, vv = vrow + dVdx * span;
             size_t zi = size_t(y) * w_ + xl;
             uint8_t* dst = fb_.data() + zi * 4;
-            if (opaque) {
+            if (t.shadow) {
+                // Contact-shadow slab: multiply what is already on screen, keep the depth
+                // buffer untouched so nothing is occluded by the shadow volume.
+                for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                        dst[0] = uint8_t(dst[0] * tR);
+                        dst[1] = uint8_t(dst[1] * tG);
+                        dst[2] = uint8_t(dst[2] * tB);
+                    }
+                    w0 += dW0dx; w1 += dW1dx;
+                    z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+                }
+            } else if (opaque) {
                 // Fast path: no blending, no alpha fetch, straight opaque store.
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
                     if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
+                        if (t.twoSided && pix) {
+                            // Foliage card: cut out the transparent texels (same rule as the
+                            // GL shader's discard) so the sprite holds its silhouette instead
+                            // of painting a solid quad.
+                            float invIwC = 1.0f / iw;
+                            float uc = uu * invIwC, vc = vv * invIwC;
+                            float fuc = uc - float(int(uc)); if (fuc < 0.0f) fuc += 1.0f;
+                            float fvc = vc - float(int(vc)); if (fvc < 0.0f) fvc += 1.0f;
+                            int txc = int(fuc * tw); if (txc >= tw) txc = tw - 1;
+                            int tyc = int(fvc * th); if (tyc >= th) tyc = th - 1;
+                            if (pix[(size_t(tyc) * tw + txc) * 4 + 3] < 115) {
+                                w0 += dW0dx; w1 += dW1dx;
+                                z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+                                continue;
+                            }
+                        }
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f;
                         float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
                         float fogT = (viewDist - fogStart_) * invFogSpan;
@@ -1085,7 +1276,11 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
                             sr = s[0]; sg = s[1]; sb = s[2];
                         }
-                        float fr = sr * tR * light, fg = sg * tG * light, fb = sb * tB * light;
+                        // Soft foliage cards: light them like a hemisphere (a thin billboard
+                        // should never flash dark when it turns edge-on to the key light).
+                        float lightO = t.twoSided ? (0.30f + 0.21f * 0.25f + 0.28f * 0.5f + 0.42f * 0.72f) * lightScale_
+                                                  : light;
+                        float fr = sr * tR * lightO, fg = sg * tG * lightO, fb = sb * tB * lightO;
                         if (fogT > 0.001f) {
                             fr += (fogR - fr) * fogT;
                             fg += (fogG - fg) * fogT;

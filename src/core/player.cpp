@@ -623,7 +623,9 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     const float len = zRear - zFront;
     const float yTop = bmax.y, yBot = bmin.y;
     const bool pistol = d->cls == WeaponClass::Pistol || d->cls == WeaponClass::MachinePistol;
-    const float scale = 0.40f;
+    // View-model scale: long guns fill the lower-right corner at ~0.46; pistols stay
+    // compact so they read as a sidearm rather than a sawn-off rifle.
+    const float scale = pistol ? 0.42f : (d->cls == WeaponClass::Launcher ? 0.42f : 0.46f);
 
     // Which sight the player looks through: the fitted optic's window, or the iron sights.
     const AttachmentDef* optic = nullptr;
@@ -642,7 +644,9 @@ void Player::renderViewModel(Renderer& r, ModelManager& models, TextureManager& 
     const float bobV = std::cos(bobPhase * 2.0f) * bobAmp * 0.6f;
     // Hip position: gun held low and to the right. ADS: bore/sight line on the eye line.
     Vec3 hip(0.20f, -0.21f, 0.58f);
-    Vec3 adsPos(0.0f, -sightLocalY * scale, 0.40f);
+    // ADS puts the sight line on the eye line; the gun sits a little further forward so the
+    // rear of the stock drops out of the centre of the screen instead of forming a black wall.
+    Vec3 adsPos(0.0f, -sightLocalY * scale, 0.52f);
     Vec3 rel = glm::mix(hip, adsPos, adsBlend);
     Vec3 base = c.pos + fwd * rel.z + right * (rel.x + bob)
               + up * (rel.y + bobV + (reloading ? 0.15f : 0.0f));
