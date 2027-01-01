@@ -505,6 +505,67 @@ int main(int argc, char** argv) {
         check(hbb.linVel.x < lbb.linVel.x - 1.0f, "phys_friction scale changes sliding deceleration");
     }
 
+    // 5d. Dynamic-body settling: the bugs that made dropped guns float and barrels levitate.
+    //     * angular integration: the quaternion step used (w=wx, x=wy, y=wz, z=0) instead of
+    //       (0, wx, wy, wz), so spin went around the wrong axis and a tilted box could not
+    //       tip over (it balanced on one point and gained energy instead of losing it);
+    //     * a box dropped flat must come to rest on its face with zero velocity (no creep);
+    //     * a cylinder is a real 6-DOF cylinder: knocked over it lies on its side at
+    //       y == radius and sleeps;
+    //     * a sleeping body must not hang in the air: losing its support wakes it.
+    {
+        enc::PhysicsWorld w;
+        w.setGravity(enc::Vec3(0,-9.81f,0));
+        w.addStaticBox(enc::Vec3(0,-0.5f,0), enc::Vec3(40,1,40));
+        w.rebuildBroadphase();
+        // flat box at a small tilt: settles flat, does not skate
+        enc::RigidBody bx; bx.halfExtents = enc::Vec3(0.5f); bx.pos = enc::Vec3(0,1.0f,0);
+        bx.orient = glm::angleAxis(0.05f, enc::Vec3(1,0,0));
+        bx.setMass(20.0f); bx.restitution = 0.05f; bx.friction = 0.7f;
+        w.addBody(bx);
+        for (int i = 0; i < 300; ++i) w.step(1.0f/60.0f);
+        const enc::RigidBody& b0 = w.bodies()[0];
+        enc::Vec3 e0 = glm::degrees(glm::eulerAngles(b0.orient));
+        check(std::abs(b0.pos.y - 0.5f) < 0.03f, "dropped box rests on its face (y == half extent)");
+        check(std::abs(b0.linVel.x) < 0.02f && std::abs(b0.linVel.z) < 0.02f,
+              "resting box does not creep sideways");
+        check(std::abs(e0.x) < 4.0f && std::abs(e0.z) < 4.0f, "tilted box settles flat, not balanced on a corner");
+        check(b0.sleeping, "settled box falls asleep");
+        // cylinder knocked sideways: it must tip over and lie at radius height
+        enc::RigidBody cy; cy.shape = enc::BodyShape::Cylinder; cy.radius = 0.3f;
+        cy.halfExtents = enc::Vec3(0.3f,0.5f,0.3f); cy.pos = enc::Vec3(4,0.51f,0);
+        cy.setMass(12.0f); cy.restitution = 0.1f; cy.friction = 0.7f;
+        cy.angVel = enc::Vec3(12.0f,0,0);
+        w.addBody(cy);
+        for (int i = 0; i < 420; ++i) w.step(1.0f/60.0f);
+        const enc::RigidBody& c0 = w.bodies()[1];
+        check(c0.pos.y < 0.42f && c0.pos.y > 0.25f,
+              "knocked-over cylinder lies on its side (y == radius, not half height)");
+        check(c0.sleeping, "tipped cylinder comes to rest and sleeps");
+        // a sleeping body losing its support must wake up instead of hovering
+        enc::RigidBody box; box.halfExtents = enc::Vec3(0.25f); box.pos = enc::Vec3(-6,0.26f,0);
+        box.setMass(2.0f);
+        w.addBody(box);
+        for (int i = 0; i < 90; ++i) w.step(1.0f/60.0f);
+        enc::RigidBody& bs = w.bodiesMut()[2];
+        check(bs.sleeping, "supported box sleeps");
+        bs.pos.y += 1.0f;            // pickup / teleport: no more floor underneath
+        bs.sleepPos = bs.pos;
+        for (int i = 0; i < 60; ++i) w.step(1.0f/60.0f);
+        check(bs.linVel.y < -0.5f || bs.contacts > 0, "a body that lost its support wakes instead of hanging in the air");
+        // two bodies touching: the sleeper wakes when hit
+        enc::RigidBody p1; p1.halfExtents = enc::Vec3(0.25f); p1.pos = enc::Vec3(-12,0.26f,0); p1.setMass(2.0f);
+        enc::RigidBody p2; p2.halfExtents = enc::Vec3(0.25f); p2.pos = enc::Vec3(-11.2f,0.26f,0); p2.setMass(2.0f);
+        w.addBody(p1); w.addBody(p2);
+        for (int i = 0; i < 120; ++i) w.step(1.0f/60.0f);
+        enc::RigidBody& q1 = w.bodiesMut()[3];
+        enc::RigidBody& q2 = w.bodiesMut()[4];
+        check(q1.sleeping && q2.sleeping, "two touching boxes fall asleep");
+        w.applyImpulseAt(q1, enc::Vec3(80,0,0), q1.pos + enc::Vec3(0,0.2f,0));
+        for (int i = 0; i < 90; ++i) w.step(1.0f/60.0f);
+        check(q2.pos.x > -11.05f, "a sleeping body wakes when another body bumps into it");
+    }
+
     // 5c. Player locomotion: jump arc (v^2 / 2g), step-up over a low kerb, a tall wall blocks,
     //     and the phys_* cvars drive the player's jump / speed / gravity. Uses the main game
     //     instance: a second Game cannot exist (engine systems are process-wide singletons).

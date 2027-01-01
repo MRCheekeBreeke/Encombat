@@ -543,10 +543,13 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
             if (glm::dot(rb.pos - cam.pos, rb.pos - cam.pos) > (cullDist + rad) * (cullDist + rad)) continue;
             if (!r.sphereInFrame(rb.pos, rad)) continue;
             if (!rb.model.empty() && rb.model != "box") {
+                // Model meshes carry their own origin (the weapon receiver); the collider
+                // can be offset via localCenter, so the mesh is drawn from pos/orient.
                 models.drawNamed(rb.model, rb.transform(), Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)));
             } else {
                 unsigned tid = rb.material.empty() ? 0 : tex.get(rb.material);
-                r.drawBox(rb.pos, rb.halfExtents * 2.0f, Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)), tid, tid != 0);
+                // A plain box body is drawn where its collision box actually is.
+                r.drawBox(rb.com(), rb.halfExtents * 2.0f, Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)), tid, tid != 0);
             }
         }
     }

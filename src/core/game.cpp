@@ -714,10 +714,25 @@ void Game::spawnGroundWeapons() {
         gw.weapon.pos = wdefs[i].pos;
         gw.weapon.onGround = true;
         gw.bob = float(i) * 0.7f;
-        // Map-placed weapons are physical bodies too: they rest on whatever is underneath.
+        // Map-placed weapons are physical bodies too.  A gun authored sitting on a rack or a
+        // table must stay put (a static body: it is level dressing, and a dynamic one
+        // balanced on a shelf edge would rock forever).  A gun authored in mid-air with
+        // nothing underneath used to stay frozen there ("guns floating in the air"), so it
+        // falls: support is tested at spawn and an unsupported weapon becomes dynamic.
         gw.weapon.vel = Vec3(0);
         groundWeapons_.push_back(gw);
-        spawnGroundWeaponBody(groundWeapons_.back(), false);   // map-placed: static body
+        bool supported = false;
+        if (g_physics) {
+            Vec3 hit, nrm;
+            const float probe = 0.60f;     // reach below the receiver: the magazine hangs low
+            supported = g_physics->raycastStatic(gw.weapon.pos, Vec3(0, -1, 0), probe, hit, nrm);
+            if (supported) {
+                // Give up the few cm of authored clearance: a static body sits on the surface.
+                float gap = gw.weapon.pos.y - hit.y;
+                if (gap > 0.02f && gap < probe) gw.weapon.pos.y -= gap - 0.01f;
+            }
+        }
+        spawnGroundWeaponBody(groundWeapons_.back(), !supported);
     }
 }
 
@@ -750,6 +765,24 @@ void Game::spawnGroundWeaponBody(GroundWeapon& gw, bool dynamic) {
     RigidBody rb;
     rb.shape = BodyShape::Box;
     rb.halfExtents = he;
+    // The .emd weapon meshes are NOT centred on their origin: the receiver sits at (0,0,0),
+    // the barrel reaches +Z and the magazine/grip hang below -Y (e.g. AK-M82 bounds
+    // y -0.174..+0.065, z -0.493..+0.566).  A collider centred on the origin therefore
+    // sticks 0.12 m *below* the visible gun and covers only half of its barrel: the gun
+    // looked like it was hovering or sunk into the floor, and it tipped over a point that
+    // did not exist on the mesh.  Fit the box to the model bounds and keep the offset as the
+    // body's local centre, so rendering (pos/orient = mesh origin) and collision agree.
+    if (g_modelManager && d) {
+        if (const Model* mdl = g_modelManager->load(d->model)) {
+            Vec3 c = (mdl->boundsMin + mdl->boundsMax) * 0.5f;
+            Vec3 half = (mdl->boundsMax - mdl->boundsMin) * 0.5f;
+            const float minHalf = 0.012f;      // never collapse a degenerate axis to zero
+            if (half.x > minHalf && half.y > minHalf && half.z > minHalf) {
+                rb.halfExtents = half;
+                rb.localCenter = c;
+            }
+        }
+    }
     rb.setMass(mass);
     if (!dynamic) { rb.kind = BodyKind::Static; rb.dynamic = false; }
     rb.pos = gw.weapon.pos;
@@ -1437,10 +1470,11 @@ void Game::renderSunShadows(Renderer& r) {
             if (!rb.dynamic && rb.kind != BodyKind::Dynamic) continue;
             if (glm::dot(rb.pos - cam.pos, rb.pos - cam.pos) > range * range) continue;
             Vec3 he = rb.worldHalfExtents();
-            float ground = rb.pos.y - he.y;
+            Vec3 ctr = rb.com();          // collision box centre (offset for weapon bodies)
+            float ground = ctr.y - he.y;
             if (ground > 14.0f) continue;
-            Vec2 corners[4] = { Vec2(rb.pos.x - he.x, rb.pos.z - he.z), Vec2(rb.pos.x + he.x, rb.pos.z - he.z),
-                                Vec2(rb.pos.x + he.x, rb.pos.z + he.z), Vec2(rb.pos.x - he.x, rb.pos.z + he.z) };
+            Vec2 corners[4] = { Vec2(ctr.x - he.x, ctr.z - he.z), Vec2(ctr.x + he.x, ctr.z - he.z),
+                                Vec2(ctr.x + he.x, ctr.z + he.z), Vec2(ctr.x - he.x, ctr.z + he.z) };
             float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
             float h = std::min(he.y * 2.0f, 20.0f);
             float y = ground + 0.035f;

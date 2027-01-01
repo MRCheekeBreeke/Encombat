@@ -25,6 +25,11 @@ struct RigidBody {
     BodyKind kind = BodyKind::Dynamic;
     BodyShape shape = BodyShape::Box;
     Vec3 halfExtents{0.5f};
+    // Centre of the collision shape in the body's local frame. Weapons are authored with
+    // the origin at the receiver, so their bounding box is NOT centred on the origin; the
+    // box is fitted to the mesh bounds and this offset keeps the two aligned (rendering
+    // still uses `pos`/`orient` as the mesh origin).
+    Vec3 localCenter{0};
     float radius = 0.5f;
     float mass = 1.0f, invMass = 1.0f;
     Vec3 pos{0};
@@ -36,6 +41,17 @@ struct RigidBody {
     float linearDamping = 0.06f, angularDamping = 0.14f;
     bool sleeping = false;
     float sleepTimer = 0;
+    // Smoothed speed used by the sleep test.  A body perched on another body rocks: its
+    // velocity spikes to ~0.1 m/s for one substep and drops back to zero.  An instantaneous
+    // threshold either lets the spikes keep it awake forever (the pile jitter) or puts a
+    // genuinely moving body to sleep.  Averaged over ~0.15 s the spikes vanish and only
+    // sustained motion counts.
+    float sleepAvgLin = 0.0f, sleepAvgAng = 0.0f;
+    // Grace period after the last contact.  A resting body is pushed out of the floor by
+    // the position solver every other substep and then falls ~1 mm back: it misses a
+    // contact for one substep, which used to count as "not supported" and kept resetting
+    // the sleep timer of a perfectly motionless body.
+    float contactGrace = 0.0f;
     std::string model;
     std::string material;
     Vec3 color{0.5f};
@@ -61,6 +77,8 @@ struct RigidBody {
     Mat4 transform() const {
         return glm::translate(glm::identity<Mat4>(), pos) * glm::mat4_cast(orient);
     }
+    // World-space centre of mass (= centre of the collision shape).
+    Vec3 com() const { return pos + rotationMatrix() * localCenter; }
     float supportRadius() const {
         return shape == BodyShape::Box ? glm::length(halfExtents) : std::max(radius, halfExtents.y);
     }
@@ -72,7 +90,7 @@ struct RigidBody {
             std::abs(R[0].y) * he.x + std::abs(R[1].y) * he.y + std::abs(R[2].y) * he.z,
             std::abs(R[0].z) * he.x + std::abs(R[1].z) * he.y + std::abs(R[2].z) * he.z);
     }
-    float bottom() const { return pos.y - worldHalfExtents().y; }
+    float bottom() const { return com().y - worldHalfExtents().y; }
 };
 
 // Vertical capsule versus static AABB resolution (used by the player controller).
@@ -121,6 +139,24 @@ inline bool capsuleVsAABB(const Vec3& foot, float radius, float height, const AA
     push = dirs[best] * pen[best];
     return true;
 }
+
+// One contact point produced while a substep is assembled and consumed by the sequential
+// impulse solver.  `a` is the index of body A (-1 = static world geometry), `b` the index
+// of body B; `normal` is a unit vector pointing from A to B, so a normal impulse +J*normal
+// is applied to B and -J*normal to A.  `depth` is the penetration at the moment the contact
+// was created; `jn`, `jt1`, `jt2` are the impulses accumulated over the solver iterations.
+struct PhysContact {
+    int a = -1, b = -1;
+    Vec3 point{0}, normal{0, 1, 0};
+    float depth = 0.0f;
+    float mu = 0.6f;                 // Coulomb friction coefficient (already scaled)
+    float bounce = 0.0f;             // restitution target speed (m/s)
+    float bias = 0.0f;               // Baumgarte penetration-correction speed (m/s)
+    float jn = 0.0f, jt1 = 0.0f, jt2 = 0.0f;
+    Vec3 rA{0}, rB{0};               // contact arms from each centre of mass
+    Vec3 t1{1, 0, 0}, t2{0, 0, 1};   // tangent basis of the contact plane
+    float kn = 0.0f, kt1 = 0.0f, kt2 = 0.0f;   // inverse effective masses
+};
 
 class PhysicsWorld {
 public:
@@ -181,19 +217,23 @@ private:
     bool gridBuilt_ = false;
     std::vector<std::vector<int>> grid_;
     mutable std::vector<int> scratch_;
+    std::vector<PhysContact> contacts_;
     void buildGrid();
     void gridInsert(int idx, const AABB& box);
     void gridQuery(const AABB& q, std::vector<int>& out) const;
-    void resolveTerrain(RigidBody& b);
+    // --- contact generation (runs once per substep, before the solver) --------------------
+    // `collideBodyStatic` tests one body's shape against one static AABB; `collideBodyTerrain`
+    // against the heightfield; `collidePair` against another body. All three append to
+    // `contacts_` through `addContact` (which also maintains the grounded/contact counters).
+    void collideBodyStatic(int bi, const AABB& box);
+    void collideBodyTerrain(int bi);
+    void collidePair(int ia, int ib);
+    void addContact(int a, int b, const Vec3& point, const Vec3& normal, float depth);
+    void prepareContacts(float h);
+    void solveContacts();
+    void solvePositions();
+    bool supportCheck(int idx);
     void applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint);
-    void resolveStatic(RigidBody& b, const StaticBox& box);
-    void resolveStaticBox(RigidBody& b, const AABB& box);
-    // Exact shape-vs-AABB contact: a sphere is tested against the box surface (closest point),
-    // a cylinder as a vertical axis segment with radius against the box, a box by the SAT
-    // fallback in resolveStaticBox. `n` points out of the box towards the body, `depth` is the
-    // penetration and `contact` the world-space contact point used for the impulse.
-    bool contactStatic(RigidBody& b, const AABB& box, Vec3& n, float& depth, Vec3& contact) const;
-    void resolvePair(RigidBody& a, RigidBody& b);
     void clampToBounds(RigidBody& b);
     float frictionScale_ = 1.0f;
     float airScale_ = 1.0f;
