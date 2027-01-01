@@ -53,6 +53,8 @@ set(CORE_SOURCES
   src/core/particles.cpp
   src/core/audio.cpp
   src/core/lights.cpp
+	src/core/collision.cpp
+	src/core/dsp.cpp
 	src/core/physics.cpp
   src/core/ballistics.cpp
   src/core/world.cpp

@@ -765,6 +765,11 @@ void Game::spawnGroundWeaponBody(GroundWeapon& gw, bool dynamic) {
     RigidBody rb;
     rb.shape = BodyShape::Box;
     rb.halfExtents = he;
+    // The gun's collision shape is its actual mesh: the model is drawn from pos/orient and
+    // the mesh lives in the same space, so the stock, the magazine and the barrel collide
+    // exactly where they are visible.  The box above stays as the broadphase fallback for
+    // models without a mesh.
+    rb.model = d ? d->model : std::string();
     // The .emd weapon meshes are NOT centred on their origin: the receiver sits at (0,0,0),
     // the barrel reaches +Z and the magazine/grip hang below -Y (e.g. AK-M82 bounds
     // y -0.174..+0.065, z -0.493..+0.566).  A collider centred on the origin therefore
@@ -782,6 +787,10 @@ void Game::spawnGroundWeaponBody(GroundWeapon& gw, bool dynamic) {
                 rb.localCenter = c;
             }
         }
+    }
+    if (auto mesh = sharedTriMesh(rb.model)) {
+        // Mesh collision: real triangles, real volume, real inertia tensor.
+        PhysicsWorld::setBodyMesh(rb, mesh);
     }
     rb.setMass(mass);
     if (!dynamic) { rb.kind = BodyKind::Static; rb.dynamic = false; }

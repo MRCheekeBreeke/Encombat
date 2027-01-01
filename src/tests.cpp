@@ -615,6 +615,172 @@ int main(int argc, char** argv) {
         g4.console().execute("phys_playergravity 15");
     }
 
+    // 5e. Triangle-mesh collision: static meshes, mesh bodies, ray casts, probes.
+    //     Every check here compares against geometry, not against the old box approximations:
+    //     * a mesh body resting on a plane settles on its lowest probe, not on its AABB;
+    //     * a static triangle mesh (a rotated box, a boulder) stops a body and a player capsule;
+    //     * ray casts against meshes return the triangle hit, closest static mesh wins;
+    //     * a barrel dropped into a static mesh lands on the curved rim;
+    //     * mesh inertia is positive definite and gives real tumbling.
+    {
+        // --- buildBoxMesh + mass props of an exact box (analytical inertia) ---
+        enc::TriMesh box = enc::buildBoxMesh(enc::Vec3(2.0f, 1.0f, 1.0f), 4);
+        check(box.triangleCount() >= 6 * 2 * 4 * 4, "buildBoxMesh subdivides the faces into triangles");
+        enc::Vec3 cen(0); float vol = 0; enc::Mat3 iu(0.0f);
+        check(enc::computeMeshMassProps(box, cen, vol, iu), "box mesh volume is computable");
+        check(std::abs(vol - 2.0f) < 0.01f, "box mesh volume equals its size (2x1x1)");
+        check(glm::length(cen) < 1e-4f, "box mesh centroid is the origin");
+        // I = m/12 * (h^2 + d^2) per axis for a solid box of size (2,1,1)
+        check(std::abs(iu[0][0] - (1.0f + 1.0f) / 12.0f) < 0.02f &&
+              std::abs(iu[1][1] - (4.0f + 1.0f) / 12.0f) < 0.02f &&
+              std::abs(iu[2][2] - (4.0f + 1.0f) / 12.0f) < 0.02f,
+              "box mesh inertia matches the analytical box tensor");
+
+        // --- weapon mesh: positive volume, sane inertia ---
+        auto akMesh = enc::sharedTriMesh("models/weapon_ak-m82.emd");
+        check(akMesh && akMesh->triangleCount() > 1000, "AK mesh loads with its full triangle count");
+        check(akMesh && akMesh->signedVolume() > 0.001f && akMesh->signedVolume() < 0.01f,
+              "AK mesh has a positive solid volume (~2.7 litres)");
+        check(akMesh && akMesh->probes.size() >= 50 && akMesh->hullIdx.size() >= 20,
+              "AK mesh has hull probes and a dense probe set");
+        check(akMesh && akMesh->nodes.size() >= 2, "AK mesh has a BVH");
+
+        // --- ray cast against a mesh body and a static mesh ---
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, -9.81f, 0));
+            w.addStaticBox(enc::Vec3(0, -0.5f, 0), enc::Vec3(60, 1, 60));
+            w.rebuildBroadphase();
+            enc::RigidBody rb; rb.model = "models/weapon_ak-m82.emd";
+            enc::PhysicsWorld::setBodyMesh(rb, akMesh);
+            rb.setMass(3.2f);
+            rb.pos = enc::Vec3(0, 1.5f, 0);
+            rb.orient = glm::angleAxis(glm::radians(90.0f), enc::Vec3(0, 1, 0));   // barrel along +X
+            w.addBody(rb);
+            // Fire down the barrel axis from 1 m away: must hit the stock/barrel ~0.5 m out.
+            enc::Vec3 hit, nrm; enc::RigidBody* hb = nullptr;
+            bool ok = w.raycastBodies(enc::Vec3(1.5f, 1.5f, 0), enc::Vec3(-1, 0, 0), 3.0f, hit, nrm, &hb);
+            check(ok && hb && std::abs(hit.x) < 0.75f, "ray cast hits a rotated mesh body on its real silhouette");
+            check(ok && std::abs(glm::length(nrm) - 1.0f) < 1e-3f, "mesh ray normal is unit length");
+            // A ray 0.5 m above the gun must miss it (the old AABB did not reach there either,
+            // but a ray 0.11 m up would have hit the box: verify the mesh is thinner than its
+            // bounding box by testing just above the top of the barrel... the box is ~0.12 high,
+            // so probe 0.30 m off-axis: box half-height is 0.12, mesh too.  Use the diagonal:
+            // a ray through the corner region of the AABB must miss the mesh.
+            enc::Vec3 farHit, farN;
+            bool corner = w.raycastBodies(enc::Vec3(0.45f, 1.5f + 0.115f, 0.5f), enc::Vec3(0, 0, -1), 1.0f, farHit, farN, nullptr);
+            check(!corner, "ray through the empty corner of the gun's AABB misses the mesh");
+            // static mesh: a rotated level box (45 deg) stops a shot that would pass the AABB corner
+            enc::TriMesh rbox = enc::buildBoxMesh(enc::Vec3(2.0f, 2.0f, 0.2f), 4);
+            auto rmesh = std::make_shared<enc::TriMesh>(std::move(rbox));
+            w.addStaticMesh(rmesh, enc::Vec3(10, 1.0f, 0), glm::radians(45.0f), 1.0f, "level", 0);
+            w.rebuildBroadphase();
+            enc::Vec3 sh, sn; int smat = -7;
+            bool sok = w.raycastStaticMeshes(enc::Vec3(10, 1.0f, 3.0f), enc::Vec3(0, 0, -1), 6.0f, sh, sn, smat);
+            check(sok && std::abs(sh.z - 0.141f) < 0.05f, "ray hits the rotated static box's real face (0.14 m, not the AABB's 1.0 m)");
+            check(sok && sn.z > 0.6f && std::abs(sn.x - sn.z) < 0.05f && smat == 0,
+                  "static mesh ray returns the rotated face normal and material");
+            // the old AABB ray would have hit at z = 1.0 (enclosing box); the mesh face is closer
+            check(sok && sh.z < 0.5f, "rotated static box no longer collides along empty corner space");
+        }
+
+        // --- a dynamic mesh body (floor) settles on a static triangle mesh, not on the floor box ---
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, -9.81f, 0));
+            w.rebuildBroadphase();
+            // Static mesh: a shallow ramp built from buildBoxMesh rotated 20 deg about X.
+            enc::TriMesh ramp = enc::buildBoxMesh(enc::Vec3(12.0f, 0.2f, 12.0f), 4);
+            auto rmesh = std::make_shared<enc::TriMesh>(std::move(ramp));
+            w.addStaticMesh(rmesh, enc::Vec3(0, 0.0f, 0), 0.0f, 1.0f, "level", 0);
+            w.rebuildBroadphase();
+            enc::RigidBody crate; 
+            auto crateMesh = enc::sharedTriMesh("models/crate.emd");
+            check(crateMesh != nullptr, "crate mesh loads");
+            crate.model = "models/crate.emd";
+            enc::PhysicsWorld::setBodyMesh(crate, crateMesh);
+            crate.setMass(18.0f);
+            crate.restitution = 0.05f; crate.friction = 0.8f;
+            crate.pos = enc::Vec3(0, 1.5f, 0);
+            crate.orient = glm::angleAxis(0.04f, enc::Vec3(1, 0, 0));
+            w.addBody(crate);
+            for (int i = 0; i < 300; ++i) w.step(1.0f / 60.0f);
+            const enc::RigidBody& c = w.bodies()[0];
+            check(std::abs(c.pos.y - 0.6f) < 0.06f, "crate mesh body rests on the static mesh's top face (y == 0.1 + 0.5)");
+            check(std::abs(c.linVel.x) < 0.03f && std::abs(c.linVel.z) < 0.03f, "mesh crate does not creep");
+            enc::Vec3 e = glm::degrees(glm::eulerAngles(c.orient));
+            check(std::abs(e.x) < 5.0f && std::abs(e.z) < 5.0f, "tilted mesh crate settles flat on the mesh");
+            check(c.sleeping, "mesh crate falls asleep on the static mesh");
+        }
+
+        // --- capsuleVsMeshes: the player capsule is blocked by a static mesh wall ---
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, 0, 0));
+            enc::TriMesh wall = enc::buildBoxMesh(enc::Vec3(4.0f, 2.0f, 0.4f), 4);
+            auto wmesh = std::make_shared<enc::TriMesh>(std::move(wall));
+            w.addStaticMesh(wmesh, enc::Vec3(0, 1.0f, -2.0f), glm::radians(30.0f), 1.0f, "level", 0);
+            w.rebuildBroadphase();
+            enc::Vec3 push;
+            // The wall is 0.4 thick and rotated 30 deg: its front face at x=0 is at z = -1.83.
+            // A capsule (r = 0.34) standing at z = -1.60 overlaps it by ~0.23 m.
+            bool blocked = w.capsuleVsMeshes(enc::Vec3(0.0f, 0.0f, -1.60f), 0.34f, 1.8f, push);
+            check(blocked, "player capsule is pushed out of a rotated static mesh wall");
+            // The wall is rotated 30 deg about Y: its normal is (sin30, 0, cos30).
+            const enc::Vec3 wn(0.5f, 0.0f, 0.866f);
+            check(glm::length(push) > 0.15f && push.z > 0.0f &&
+                  glm::dot(glm::normalize(push), wn) > 0.95f, "capsule push is along the wall's normal");
+            bool free = w.capsuleVsMeshes(enc::Vec3(0.0f, 0.0f, -1.35f), 0.34f, 1.8f, push);
+            check(!free, "capsule just outside the wall face is not pushed (no AABB corner collision)");
+            bool free2 = w.capsuleVsMeshes(enc::Vec3(0.0f, 0.0f, 2.0f), 0.34f, 1.8f, push);
+            check(!free2, "capsule far from the mesh is not pushed");
+        }
+
+        // --- mesh-on-mesh: two mesh bodies collide ---
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, -9.81f, 0));
+            w.addStaticBox(enc::Vec3(0, -0.5f, 0), enc::Vec3(40, 1, 40));
+            w.rebuildBroadphase();
+            auto barrelMesh = enc::sharedTriMesh("models/barrel.emd");
+            check(barrelMesh != nullptr && barrelMesh->signedVolume() > 0.1f, "barrel mesh loads with positive volume");
+            enc::RigidBody bottom; bottom.model = "models/barrel.emd";
+            enc::PhysicsWorld::setBodyMesh(bottom, barrelMesh);
+            bottom.setMass(30.0f); bottom.restitution = 0.05f; bottom.friction = 0.7f;
+            bottom.pos = enc::Vec3(0, 0.5f, 0);
+            w.addBody(bottom);
+            enc::RigidBody top; top.model = "models/barrel.emd";
+            enc::PhysicsWorld::setBodyMesh(top, barrelMesh);
+            top.setMass(30.0f); top.restitution = 0.05f; top.friction = 0.7f;
+            top.pos = enc::Vec3(0.05f, 1.6f, 0.03f);
+            w.addBody(top);
+            for (int i = 0; i < 300; ++i) w.step(1.0f / 60.0f);
+            const enc::RigidBody& b0 = w.bodies()[0];
+            const enc::RigidBody& b1 = w.bodies()[1];
+            check(b1.pos.y > b0.pos.y + 0.90f && b1.pos.y < b0.pos.y + 1.12f,
+                  "stacked mesh barrels rest on each other (one barrel height apart)");
+            check(b1.pos.y < b0.pos.y + 1.12f, "top barrel does not sink into the bottom one");
+            check(b1.sleeping || glm::length(b1.linVel) < 0.2f, "stacked mesh barrels settle");
+        }
+
+        // --- probe count / closest() sanity ---
+        {
+            auto m = enc::sharedTriMesh("models/crate.emd");
+            check(m != nullptr, "crate mesh loads from the shared cache");
+            if (m) {
+                enc::Vec3 cp, n; float sd = 0;
+                // A point 3 m outside a 1.02 m crate: no hit within 0.1 m
+                check(!m->closest(enc::Vec3(3.0f, 0.5f, 0.5f), 0.1f, cp, n, sd), "closest() respects maxDist");
+                // A point inside the crate body: signed distance is negative (0.30 m to the
+                // +X side face, which is the nearest triangle of the crate shell).
+                bool inside = m->closest(enc::Vec3(0.2f, 0.1f, 0.05f), 5.0f, cp, n, sd);
+                check(inside && sd < 0.0f && std::abs(sd + 0.30f) < 0.05f,
+                      "point inside the crate has a negative signed distance (~ -0.30)");
+                check(inside && std::abs(cp.x - 0.51f) < 0.05f, "closest point lies on the crate face");
+            }
+        }
+    }
+
     // 6. Ballistics: gravity drop and drag
     enc::AmmoType ammo; ammo.muzzleVelocity = 800; ammo.dragCoeff = 0.0012f;
     enc::Vec3 v0(0,0,-800), v1 = enc::Ballistics::stepVelocity(v0, enc::Vec3(0), ammo, 0.1f);

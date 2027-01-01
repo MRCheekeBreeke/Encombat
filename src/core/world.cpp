@@ -371,6 +371,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         }
     }
 
+    int decoMeshCount = 0;
     if (g_physics) {
         g_physics->clear();
         if (level_.terrain.present) {
@@ -380,10 +381,26 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         for (auto& b : level_.boxes) {
             if (!b.solid) continue;
             if (b.yaw != 0.0f) {
-                // Rotated box: collide with its enclosing world-aligned box.
-                float c = std::abs(std::cos(b.yaw)), sn = std::abs(std::sin(b.yaw));
-                Vec3 sz(b.size.x * c + b.size.z * sn, b.size.y, b.size.x * sn + b.size.z * c);
-                g_physics->addStaticBox(b.pos, sz, b.visible ? "level" : "boundary", b.visible ? b.material : -1);
+                // Rotated box: collide with the real rotated volume (a triangle-mesh box
+                // instance) instead of its enclosing world-aligned box, which collided
+                // along empty space around the corners.
+                static std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<const TriMesh>> boxMeshes;
+                uint32_t kx, ky;
+                std::memcpy(&kx, &b.size.x, 4); std::memcpy(&ky, &b.size.y, 4);
+                uint32_t kz; std::memcpy(&kz, &b.size.z, 4);
+                auto makeKey = [](uint32_t a, uint32_t b_, uint32_t c) {
+                    uint64_t h = (uint64_t(a) * 73856093ull) ^ (uint64_t(b_) * 19349663ull) ^ (uint64_t(c) * 83492791ull);
+                    return std::pair<uint32_t, uint32_t>(uint32_t(h >> 32), uint32_t(h & 0xffffffffu));
+                };
+                auto key = makeKey(kx, ky, kz);
+                auto it = boxMeshes.find(key);
+                if (it == boxMeshes.end()) {
+                    auto mesh = std::make_shared<TriMesh>();
+                    *mesh = buildBoxMesh(b.size, 4);
+                    it = boxMeshes.emplace(key, std::move(mesh)).first;
+                }
+                g_physics->addStaticMesh(it->second, b.pos, b.yaw, 1.0f,
+                                         b.visible ? "level" : "boundary", b.visible ? b.material : -1);
             } else {
                 g_physics->addStaticBox(b.pos, b.size, b.visible ? "level" : "boundary", b.visible ? b.material : -1);
             }
@@ -403,13 +420,42 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
             rb.model = pr.model; rb.material = pr.texture;
             rb.color = Color(0.6f,0.6f,0.6f).rgb();
             rb.homePos = pr.pos;
+            // Dynamic props collide with their real model mesh when one exists: a barrel
+            // rests and rolls on its rim and hoops, not on an idealised cylinder.
+            if (rb.kind == BodyKind::Dynamic && !pr.model.empty()) {
+                if (auto mesh = sharedTriMesh(pr.model)) {
+                    if (mesh->triangleCount() > 0) PhysicsWorld::setBodyMesh(rb, mesh);
+                }
+            }
             if (rb.kind == BodyKind::Static) {
                 // Static props are part of the collision world: register their box so
-                // bullets and capsules hit them like any other solid geometry.
+                // bullets and capsules hit them like any other solid geometry, and the
+                // render model itself as a triangle mesh so bodies collide with its real
+                // silhouette (a barrel's rim, a crate's bevels).
                 Vec3 sz = pr.shape == 1 ? Vec3(rb.radius * 2.0f) : pr.size;
                 g_physics->addStaticBox(pr.pos, sz, "prop", pr.material);
+                if (!pr.model.empty()) {
+                    // The prop is rendered from the model at scale 1, so its collision mesh
+                    // is the same model mesh: what is drawn is what is hit.
+                    if (auto mesh = sharedTriMesh(pr.model))
+                        g_physics->addStaticMesh(mesh, pr.pos, 0.0f, 1.0f, "propmesh", pr.material);
+                }
             }
+            rb.collidesBodies = false;      // collision comes from the static geometry above
             g_physics->addBody(rb);
+        }
+        // Decorative models: trees collide with their trunks, boulders, logs, vehicles,
+        // lamps and watchtowers with their whole mesh.  Alpha-card bushes, mountains and
+        // visual-only foliage stay without collision.
+        for (auto& d : level_.decos) {
+            if (d.model.empty()) continue;
+            if (d.model.find("bush") != std::string::npos) continue;
+            if (d.model.find("mountain") != std::string::npos) continue;
+            if (d.model.find("foliage") != std::string::npos) continue;
+            auto mesh = sharedTriMesh(d.model);
+            if (!mesh) continue;
+            g_physics->addStaticMesh(mesh, d.pos, d.yaw, d.scale, "deco", 0);
+            decoMeshCount++;
         }
         if (level_.hasBounds) g_physics->setBounds(level_.boundsMin, level_.boundsMax);
         else g_physics->clearBounds();
@@ -419,6 +465,8 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
          (std::to_string(level_.terrain.nx) + "x" + std::to_string(level_.terrain.nz)) : std::string("no")) +
          " boxes=" + std::to_string(level_.boxes.size()) +
          " props=" + std::to_string(level_.props.size()) +
+         " meshes=" + std::to_string(g_physics ? g_physics->staticMeshCount() : size_t(0)) +
+         " decoMeshes=" + std::to_string(decoMeshCount) +
          " weapons=" + std::to_string(level_.weapons.size()) +
          " spawns=" + std::to_string(level_.spawns.size()) +
          " targets=" + std::to_string(level_.targets.size()) +
@@ -638,6 +686,19 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
                 if (body) *body = nullptr;
             }
         }
+        // static triangle meshes (rotated boxes, props, decorative vehicles/boulders/trees)
+        {
+            Vec3 mhit, mnrm; int mmat = 0;
+            if (g_physics->raycastStaticMeshes(a, dir, best, mhit, mnrm, mmat)) {
+                float t = glm::dot(mhit - a, dir);
+                if (t <= best) {
+                    best = t; hit = true;
+                    point = mhit; normal = mnrm;
+                    material = mmat;
+                    if (body) *body = nullptr;
+                }
+            }
+        }
         // dynamic bodies
         Vec3 bhit, bnrm; RigidBody* bbody = nullptr;
         if (g_physics->raycastBodies(a, dir, best, bhit, bnrm, &bbody) && bbody) {
@@ -723,6 +784,15 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
                 any = true; collided = true;
             }
         }
+        // Static triangle meshes (rotated boxes, vehicle bodies, boulders, tree trunks, lamp
+        // posts): the capsule is swept against the real triangles, not their bounding boxes.
+        {
+            Vec3 push;
+            if (g_physics->capsuleVsMeshes(resolved, radius, height, push)) {
+                resolved += push;
+                any = true; collided = true;
+            }
+        }
         // Terrain: the capsule's feet may not sink below the ground. A steep slope pushes
         // the body out along the surface normal's horizontal part so it slides, not sticks.
         if (level_.terrain.present) {
@@ -746,6 +816,10 @@ bool World::overlapsSolid(const Vec3& foot, float radius, float height) const {
         Vec3 push;
         if (capsuleVsAABB(foot, radius, height, g_physics->staticGeometry()[size_t(idx)].box, push)) return true;
     }
+    {
+        Vec3 push;
+        if (g_physics->capsuleVsMeshes(foot, radius, height, push)) return true;
+    }
     return false;
 }
 
@@ -765,6 +839,16 @@ bool World::floorBelow(const Vec3& foot, float radius, float maxDrop, float& flo
         if (b.max.y > foot.y + 0.02f) continue;
         if (b.max.y < foot.y - maxDrop) continue;
         if (b.max.y > best) { best = b.max.y; found = true; }
+    }
+    // Static triangle meshes: a ray straight down from the foot finds a floor on a boulder,
+    // a vehicle roof or a rotated box's top face.
+    if (g_physics) {
+        Vec3 mh, mn;
+        int mmat = 0;
+        if (g_physics->raycastStaticMeshes(Vec3(foot.x, foot.y + 0.05f, foot.z), Vec3(0, -1, 0),
+                                           maxDrop + 0.05f, mh, mn, mmat) && mn.y > 0.45f) {
+            if (mh.y <= foot.y + 0.06f && mh.y >= foot.y - maxDrop && mh.y > best) { best = mh.y; found = true; }
+        }
     }
     // Terrain: on a slope the ground rises away from the foot centre, so only the height
     // directly under the capsule is a valid floor candidate (sampling a radius would reject

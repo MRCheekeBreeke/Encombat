@@ -1479,8 +1479,15 @@ void Game::registerCommands() {
         auto st = g_physics->lastStats();
         int dynBodies = 0, sleeping = 0;
         for (auto& b : g_physics->bodies()) { if (b.dynamic) dynBodies++; if (b.sleeping) sleeping++; }
+        int meshBodies = 0;
+        for (auto& b : g_physics->bodies()) if (b.shape == BodyShape::Mesh && b.mesh) meshBodies++;
+        size_t meshTris = 0;
+        for (auto& sm : g_physics->staticMeshes()) if (sm.mesh) meshTris += sm.mesh->triangleCount();
         return "bodies=" + std::to_string(g_physics->bodies().size()) + " dynamic=" + std::to_string(dynBodies) +
-               " sleeping=" + std::to_string(sleeping) + " substeps=" + std::to_string(st.substeps) +
+               " sleeping=" + std::to_string(sleeping) + " meshes=" +
+               std::to_string(g_physics->staticMeshCount()) + " meshTris=" + std::to_string(meshTris) +
+               " meshBodies=" + std::to_string(meshBodies) +
+               " substeps=" + std::to_string(st.substeps) +
                " contacts=" + std::to_string(st.contacts) + " pairs=" + std::to_string(st.pairTests) +
                " gravity=" + fmtF(-g_physics->gravity().y, 2) +
                " playerGravity=" + fmtF(player_.gravity, 2) + " step=" + fmtF(player_.stepHeight, 2);
@@ -1670,6 +1677,27 @@ void Game::registerCommands() {
                 placed++;
             }
         return "cone of " + std::to_string(placed) + " bodies";
+    });
+    C("phys_mesh", "phys_mesh [model] — бросить динамическое тело-меш (модель .emd) перед игроком", [&](auto& a) -> std::string {
+        if (!g_physics) return "no physics";
+        std::string model = a.empty() ? std::string("models/crate.emd") : a[0];
+        if (model.find('/') == std::string::npos) model = "models/" + model + ".emd";
+        auto mesh = sharedTriMesh(model);
+        if (!mesh || mesh->empty()) return "model not found: " + model;
+        RigidBody rb;
+        rb.model = model;
+        PhysicsWorld::setBodyMesh(rb, mesh);
+        rb.setMass(std::max(0.5f, std::abs(mesh->signedVolume()) * 400.0f));
+        rb.pos = feetAhead(*this, 2.4f, 1.6f);
+        rb.restitution = 0.12f;
+        rb.friction = 0.75f;
+        rb.linearDamping = 0.10f;
+        rb.angularDamping = 0.30f;
+        rb.color = Color(0.62f, 0.58f, 0.50f).rgb();
+        rb.collidesStatics = true;
+        g_physics->addBody(rb);
+        return "mesh body added: " + model + " tris=" + std::to_string(mesh->triangleCount()) +
+               " vol=" + fmtF(mesh->signedVolume(), 4) + " at " + fmtV(rb.pos);
     });
     C("phys_wind", "phys_wind [x y z] — ветер для баллистики (синоним wind)", [&](auto& a) -> std::string {
         if (a.size() < 3) return "usage: phys_wind <x> <y> <z>";

@@ -269,7 +269,578 @@ bool sphereOBB(const Vec3& c, float r, const OBB& b, Vec3& n, Vec3& pt, float& d
     return depth > 0.0f;
 }
 
+
 } // namespace
+
+// ---------------------------------------------------------------------------------------
+// Mesh collision helpers
+// ---------------------------------------------------------------------------------------
+namespace {
+
+// A candidate contact collected from a probe before it is filtered into the manifold.
+struct ProbeHit {
+    Vec3 point;
+    Vec3 normal;     // from A to B (the solver convention)
+    float depth;
+};
+
+// Keeps up to `maxCount` deepest hits that are at least `minSep` apart; the accepted points
+// form a support patch, which is what keeps a gun or a crate from balancing on one vertex.
+inline void selectProbeHits(std::vector<ProbeHit>& hits, int maxCount, float minSep) {
+    if (hits.empty()) return;
+    std::sort(hits.begin(), hits.end(), [](const ProbeHit& a, const ProbeHit& b) { return a.depth > b.depth; });
+    const float maxDepth = hits[0].depth;
+    int accepted = 0;
+    ProbeHit sel[8];
+    for (auto& h : hits) {
+        if (accepted >= maxCount) break;
+        if (accepted > 0 && h.depth < maxDepth - 0.03f) break;
+        bool clash = false;
+        for (int i = 0; i < accepted; ++i) {
+            Vec3 d = sel[i].point - h.point;
+            if (glm::dot(d, d) < minSep * minSep) { clash = true; break; }
+        }
+        if (clash) continue;
+        sel[accepted++] = h;
+    }
+    // The caller appends through addContact; store the selection back in hits[0..accepted).
+    for (int i = 0; i < accepted; ++i) hits[size_t(i)] = sel[i];
+    hits.resize(size_t(accepted));
+}
+
+// Sylvester's criterion: a symmetric 3x3 is positive definite when all leading principal
+// minors are positive.  An inertia tensor from a mesh with inconsistent winding (a few
+// flipped triangles) can come out indefinite; using it flips the sign of angular impulses
+// and blows the body up, so such a tensor is rejected.
+inline bool symmetricPositiveDefinite(const Mat3& m) {
+    const float m1 = m[0][0];
+    const float m2 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    const float m3 = glm::determinant(m);
+    return m1 > 1e-12f && m2 > 1e-12f && m3 > 1e-12f;
+}
+
+// Oriented-box SAT overlap for the mesh-mesh broadphase: two crossing rifles overlap in AABB
+// space far more often than their actual boxes overlap.  Uses the 3+3 face axes and the
+// corner-region test; enough to reject ~all false positives.
+inline bool obbOverlap(const Vec3& ca, const Mat3& Ra, const Vec3& ha,
+                       const Vec3& cb, const Mat3& Rb, const Vec3& hb) {
+    Vec3 d = cb - ca;
+    const Vec3 axesA[3] = {Ra[0], Ra[1], Ra[2]};
+    const Vec3 axesB[3] = {Rb[0], Rb[1], Rb[2]};
+    auto separated = [&](const Vec3& axis) {
+        float ra = ha.x * std::abs(glm::dot(axis, axesA[0])) + ha.y * std::abs(glm::dot(axis, axesA[1])) + ha.z * std::abs(glm::dot(axis, axesA[2]));
+        float rb = hb.x * std::abs(glm::dot(axis, axesB[0])) + hb.y * std::abs(glm::dot(axis, axesB[1])) + hb.z * std::abs(glm::dot(axis, axesB[2]));
+        return std::abs(glm::dot(d, axis)) > ra + rb;
+    };
+    for (int i = 0; i < 3; ++i) if (separated(axesA[i])) return false;
+    for (int i = 0; i < 3; ++i) if (separated(axesB[i])) return false;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            Vec3 axis = glm::cross(axesA[i], axesB[j]);
+            float l = glm::length(axis);
+            if (l < 1e-5f) continue;
+            if (separated(axis / l)) return false;
+        }
+    return true;
+}
+
+// Axis/shape description of a primitive collider in a world position (used for static boxes
+// too: a static AABB is just an oriented box with an identity rotation).
+struct PrimShape {
+    BodyShape shape = BodyShape::Box;
+    Vec3 c{0};
+    Vec3 he{0.5f};
+    float radius = 0.5f;
+    Mat3 R{1.0f};
+};
+
+inline PrimShape primOf(const RigidBody& b) {
+    PrimShape p;
+    p.shape = b.shape;
+    p.c = b.com();
+    p.he = b.halfExtents;
+    p.radius = b.radius;
+    p.R = b.rotationMatrix();
+    return p;
+}
+
+inline PrimShape primOfBox(const AABB& box) {
+    PrimShape p;
+    p.shape = BodyShape::Box;
+    p.c = (box.min + box.max) * 0.5f;
+    p.he = (box.max - box.min) * 0.5f;
+    p.R = Mat3(1.0f);
+    return p;
+}
+
+// Pushes a world-space point out of an oriented box / sphere / cylinder shape.  Returns
+// true when the point penetrates; `outDir` is the direction that moves the POINT out of the
+// shape, `outPoint` the nearest surface point and `depth` the penetration distance.
+bool pointOutOfPrim(const PrimShape& s, const Vec3& p, Vec3& outPoint, Vec3& outDir, float& depth) {
+    const Mat3& R = s.R;
+    const Vec3& c = s.c;
+    if (s.shape == BodyShape::Box) {
+        Vec3 l = glm::transpose(R) * (p - c);
+        const Vec3& e = s.he;
+        float dx = e.x - std::abs(l.x), dy = e.y - std::abs(l.y), dz = e.z - std::abs(l.z);
+        if (dx < -kContactEps || dy < -kContactEps || dz < -kContactEps) return false;
+        int axis = 0; float pen = dx;
+        if (dy < pen) { pen = dy; axis = 1; }
+        if (dz < pen) { pen = dz; axis = 2; }
+        float sign = l[axis] >= 0.0f ? 1.0f : -1.0f;
+        Vec3 nl(0); nl[axis] = sign;
+        outDir = R * nl;
+        outPoint = c + R * (l - nl * pen);
+        depth = pen;
+        return depth > -kContactEps;
+    }
+    if (s.shape == BodyShape::Sphere) {
+        Vec3 d = p - c;
+        float dist = glm::length(d);
+        float r = std::max(s.radius, 1e-4f);
+        if (dist > r + kContactEps) return false;
+        outDir = dist > 1e-6f ? d / dist : Vec3(0, 1, 0);
+        outPoint = c + outDir * r;
+        depth = r - dist;
+        return depth > -kContactEps;
+    }
+    if (s.shape == BodyShape::Cylinder) {
+        Vec3 l = glm::transpose(R) * (p - c);
+        const float h = std::max(s.he.y, 1e-3f);
+        const float r = std::max(s.radius, 1e-3f);
+        float rho = std::sqrt(l.x * l.x + l.z * l.z);
+        float dSide = r - rho;
+        float dCap = h - std::abs(l.y);
+        if (dSide < -kContactEps || dCap < -kContactEps) return false;
+        if (dSide < dCap) {
+            Vec3 nl(l.x, 0, l.z);
+            float rl = glm::length(nl);
+            nl = rl > 1e-6f ? nl / rl : Vec3(1, 0, 0);
+            outDir = R * nl;
+            outPoint = c + R * (Vec3(nl.x * r, l.y, nl.z * r));
+            depth = dSide;
+        } else {
+            Vec3 nl(0, l.y >= 0.0f ? 1.0f : -1.0f, 0);
+            outDir = R * nl;
+            outPoint = c + R * (Vec3(l.x, nl.y * h, l.z));
+            depth = dCap;
+        }
+        return depth > -kContactEps;
+    }
+    return false;
+}
+
+inline bool pointOutOfShape(const RigidBody& b, const Vec3& p, Vec3& outPoint, Vec3& outDir, float& depth) {
+    return pointOutOfPrim(primOf(b), p, outPoint, outDir, depth);
+}
+
+// Surface sample points of a primitive shape: box corners + face centres + edge midpoints,
+// sphere poles, cylinder rings.  Spread enough that a wide face resting on small triangles
+// produces a real support patch.
+void primProbes(const PrimShape& s, std::vector<Vec3>& out) {
+    out.clear();
+    if (s.shape == BodyShape::Sphere) {
+        for (int i = 0; i < 6; ++i) {
+            Vec3 d(0); d[i / 2] = (i & 1) ? 1.0f : -1.0f;
+            out.push_back(s.c + d * s.radius);
+        }
+        return;
+    }
+    if (s.shape == BodyShape::Cylinder) {
+        Vec3 ax = s.R[1];
+        float al = glm::length(ax);
+        ax = al > 1e-6f ? ax / al : Vec3(0, 1, 0);
+        Vec3 u = anyPerp(ax), v = glm::cross(ax, u);
+        const float h = std::max(s.he.y, 0.01f);
+        const float r = std::max(s.radius, 0.01f);
+        for (int ring = 0; ring < 3; ++ring) {
+            float sy = (ring == 0) ? -h : (ring == 1 ? 0.0f : h);
+            for (int k = 0; k < 10; ++k) {
+                float ang = float(k) * (6.28318530718f / 10.0f);
+                out.push_back(s.c + ax * sy + (u * std::cos(ang) + v * std::sin(ang)) * r);
+            }
+        }
+        return;
+    }
+    const Vec3& e = s.he;
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sy = -1; sy <= 1; sy += 2)
+            for (int sz = -1; sz <= 1; sz += 2)
+                out.push_back(s.c + s.R[0] * (e.x * sx) + s.R[1] * (e.y * sy) + s.R[2] * (e.z * sz));
+    for (int axis = 0; axis < 3; ++axis)
+        for (int sg = -1; sg <= 1; sg += 2)
+            out.push_back(s.c + s.R[axis] * (e[axis] * float(sg)));
+    for (int a = 0; a < 3; ++a) {
+        int b1 = (a + 1) % 3, b2 = (a + 2) % 3;
+        for (int s1 = -1; s1 <= 1; s1 += 2)
+            for (int s2 = -1; s2 <= 1; s2 += 2)
+                out.push_back(s.c + s.R[b1] * (e[b1] * float(s1)) + s.R[b2] * (e[b2] * float(s2)));
+    }
+}
+
+} // namespace
+
+
+// Closest point on triangle abc to p (barycentric clamp, same routine the BVH uses).
+inline Vec3 q_dummy(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& p) {
+    const Vec3 ab = b - a, ac = c - a, ap = p - a;
+    const float d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) return a;
+    const Vec3 bp = p - b;
+    const float d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) return b;
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * (d1 / (d1 - d3));
+    const Vec3 cp = p - c;
+    const float d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) return c;
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * (d2 / (d2 - d6));
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    const float denom = 1.0f / (va + vb + vc);
+    const float v = vb * denom, w = vc * denom;
+    return a + ab * v + ac * w;
+}
+
+// ------------------------------------------------------------------ mesh collision
+// Generates contact points by testing surface samples of one shape against the actual
+// triangles of another (via the mesh BVH closest-point query): probes of the body inside a
+// static mesh, static mesh probes inside a primitive body shape, and probes of each body
+// inside the other's mesh for body/body pairs.  The signed side of the closest triangle
+// decides inside from outside; the triangle's authored outward normal is the contact normal.
+namespace {
+
+// World-space surface samples of a primitive shape (mesh bodies use their own probe set:
+// the hull support points only, or the full hull + cluster set).
+void shapeSurfaceProbes(const RigidBody& b, std::vector<Vec3>& out, bool hullOnly = false) {
+    out.clear();
+    if (b.shape == BodyShape::Mesh && b.mesh) {
+        const Mat4 m = b.transform();
+        if (hullOnly) {
+            out.reserve(b.mesh->hullIdx.size());
+            for (uint32_t i : b.mesh->hullIdx) out.push_back(Vec3(m * Vec4(b.mesh->verts[i], 1.0f)));
+        } else {
+            out.reserve(b.mesh->probes.size());
+            for (const auto& p : b.mesh->probes) out.push_back(Vec3(m * Vec4(p, 1.0f)));
+        }
+        return;
+    }
+    const Mat3 R = b.rotationMatrix();
+    const Vec3 c = b.com();
+    if (b.shape == BodyShape::Sphere) {
+        for (int i = 0; i < 6; ++i) {
+            Vec3 d(0); d[i / 2] = (i & 1) ? 1.0f : -1.0f;
+            out.push_back(c + d * b.radius);
+        }
+        return;
+    }
+    if (b.shape == BodyShape::Cylinder) {
+        Vec3 ax = R[1];
+        float al = glm::length(ax);
+        ax = al > 1e-6f ? ax / al : Vec3(0, 1, 0);
+        Vec3 u = anyPerp(ax), v = glm::cross(ax, u);
+        const float h = std::max(b.halfExtents.y, 0.01f);
+        const float r = std::max(b.radius, 0.01f);
+        for (int ring = 0; ring < 3; ++ring) {
+            float s = (ring == 0) ? -h : (ring == 1 ? 0.0f : h);
+            for (int k = 0; k < 10; ++k) {
+                float ang = float(k) * (6.28318530718f / 10.0f);
+                out.push_back(c + ax * s + (u * std::cos(ang) + v * std::sin(ang)) * r);
+            }
+        }
+        return;
+    }
+    // Box: corners (support polygon), face centres (wide faces resting on small triangles)
+    // and edge midpoints (boxes resting on a rail or a barrel's rim).
+    const Vec3& e = b.halfExtents;
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sy = -1; sy <= 1; sy += 2)
+            for (int sz = -1; sz <= 1; sz += 2)
+                out.push_back(c + R[0] * (e.x * sx) + R[1] * (e.y * sy) + R[2] * (e.z * sz));
+    for (int axis = 0; axis < 3; ++axis)
+        for (int s = -1; s <= 1; s += 2) {
+            Vec3 p = c;
+            p += R[axis] * (e[axis] * float(s));
+            out.push_back(p);
+        }
+    for (int a = 0; a < 3; ++a) {
+        int b1 = (a + 1) % 3, b2 = (a + 2) % 3;
+        for (int s1 = -1; s1 <= 1; s1 += 2)
+            for (int s2 = -1; s2 <= 1; s2 += 2)
+                out.push_back(c + R[b1] * (e[b1] * float(s1)) + R[b2] * (e[b2] * float(s2)));
+    }
+}
+
+// World AABB of a body: mesh bodies use the transformed mesh bounds (their com may sit off
+// the bounding-box centre), primitives the centre + world half extents.
+AABB bodyAABB(const RigidBody& b, float grow) {
+    AABB out;
+    if (b.shape == BodyShape::Mesh && b.mesh) {
+        const Mat4 m = b.transform();
+        out.min = Vec3(1e9f); out.max = Vec3(-1e9f);
+        for (int c = 0; c < 8; ++c) {
+            Vec3 p((c & 1) ? b.mesh->bmax.x : b.mesh->bmin.x, (c & 2) ? b.mesh->bmax.y : b.mesh->bmin.y,
+                   (c & 4) ? b.mesh->bmax.z : b.mesh->bmin.z);
+            Vec3 w = Vec3(m * Vec4(p, 1.0f));
+            out.min = glm::min(out.min, w); out.max = glm::max(out.max, w);
+        }
+        out.min -= Vec3(grow); out.max += Vec3(grow);
+        return out;
+    }
+    Vec3 he = b.worldHalfExtents() + Vec3(grow);
+    Vec3 c = b.com();
+    out.min = c - he; out.max = c + he;
+    return out;
+}
+
+} // namespace
+
+// Body (any shape) vs one static triangle-mesh instance.
+void PhysicsWorld::collideBodyMeshInstance(int bi, const StaticMesh& sm) {
+    RigidBody& b = bodies_[size_t(bi)];
+    if (!sm.mesh || sm.mesh->empty()) return;
+    const Mat4& xf = sm.xform;
+    const Mat4& inv = sm.invXform;
+    const Mat3 Nmat = glm::transpose(glm::mat3(inv));   // world -> normal space for the mesh
+    const float invScale = 1.0f / std::max(sm.scale, 1e-4f);
+    const float eps = 0.008f;                           // surface tolerance, world units
+    const float reach = 0.35f;                          // how deep inside a solid a probe may be
+
+    std::vector<ProbeHit> hits;
+    hits.reserve(16);
+
+    // ---- pass A: body surface probes against the mesh ----
+    if (b.shape == BodyShape::Sphere) {
+        // Exact sphere query: the nearest triangle to the centre gives the distance and the
+        // outward side (sd > 0 outside, sd < 0 inside).
+        const Vec3 lc = Vec3(inv * Vec4(b.com(), 1.0f));
+        const float rLocal = std::max(b.radius, 0.001f) * invScale;
+        Vec3 lq, ln; float lsd;
+        if (sm.mesh->closest(lc, rLocal + reach * invScale, lq, ln, lsd)) {
+            const float dist = glm::length(lc - lq);
+            const float pen = rLocal - (lsd < 0.0f ? -dist : dist);
+            if (pen > -eps * invScale) {
+                Vec3 nW = Nmat * ln;
+                float nl = glm::length(nW);
+                if (nl > 1e-9f) nW /= nl;
+                ProbeHit h;
+                h.point = Vec3(xf * Vec4(lq, 1.0f));
+                h.normal = nW;                       // push the body out along +n
+                h.depth = std::max(0.0f, pen * sm.scale);
+                hits.push_back(h);
+            }
+        }
+    } else {
+        std::vector<Vec3> probes;
+        shapeSurfaceProbes(b, probes, true);           // hull support points
+        for (const Vec3& wp : probes) {
+            // Only probes within the instance's reach can touch it.
+            if (wp.x < sm.box.min.x - reach || wp.x > sm.box.max.x + reach ||
+                wp.y < sm.box.min.y - reach || wp.y > sm.box.max.y + reach ||
+                wp.z < sm.box.min.z - reach || wp.z > sm.box.max.z + reach) continue;
+            const Vec3 lp = Vec3(inv * Vec4(wp, 1.0f));
+            Vec3 lq, ln; float lsd;
+            // BVH closest-point query: O(log T) per probe instead of scanning every
+            // triangle of the instance that overlaps the body's AABB.
+            if (!sm.mesh->closest(lp, reach * invScale, lq, ln, lsd)) continue;
+            if (lsd > eps * invScale) continue;                 // probe is outside the mesh
+            Vec3 nW = Nmat * ln;
+            float nl = glm::length(nW);
+            if (nl > 1e-9f) nW /= nl;
+            ProbeHit h;
+            h.point = Vec3(xf * Vec4(lq, 1.0f));
+            h.normal = nW;
+            h.depth = std::max(0.0f, (lsd < 0.0f ? -lsd : 0.0f) * sm.scale);
+            hits.push_back(h);
+        }
+        // ---- pass B: static mesh probes inside the primitive body shape ----
+        // Thin scenery (a lamp post, a fence rail, a tree trunk) can sit inside a much larger
+        // body shape without any body corner entering it; its own probes, tested against the
+        // exact shape, push the body out.
+        if (b.shape != BodyShape::Mesh) {
+            AABB wb = bodyAABB(b, 0.02f);
+            for (const Vec3& mpLocal : sm.mesh->probes) {
+                Vec3 w = Vec3(xf * Vec4(mpLocal, 1.0f));
+                if (w.x < wb.min.x || w.x > wb.max.x || w.y < wb.min.y || w.y > wb.max.y ||
+                    w.z < wb.min.z || w.z > wb.max.z) continue;
+                Vec3 q, dir; float depth;
+                if (!pointOutOfShape(b, w, q, dir, depth)) continue;
+                if (depth < -eps) continue;
+                ProbeHit h;
+                h.point = w;
+                h.normal = -dir;                 // push the body away from the static probe
+                h.depth = std::max(0.0f, depth);
+                hits.push_back(h);
+            }
+        }
+    }
+    if (hits.empty()) return;
+
+    selectProbeHits(hits, 6, 0.025f);
+    for (auto& h : hits) addContact(-1, bi, h.point, h.normal, h.depth);
+}
+
+void PhysicsWorld::collideBodyStaticMeshes(int bi) {
+    if (staticMeshes_.empty()) return;
+    RigidBody& b = bodies_[size_t(bi)];
+    AABB q = bodyAABB(b, 0.06f);
+    gridQueryMeshes(q, meshScratch_);
+    for (int idx : meshScratch_) collideBodyMeshInstance(bi, staticMeshes_[size_t(idx)]);
+}
+
+// Body vs body where at least one side is a mesh body.  Both directions are tested: the
+// probes of A against B's shape/mesh and the probes of B against A's.  The closest triangle
+// of a mesh (or the nearest face of a primitive) gives the contact normal; a mesh's authored
+// outward normal defines which side is inside.
+void PhysicsWorld::collideMeshPair(int ia, int ib) {
+    RigidBody& A = bodies_[size_t(ia)];
+    RigidBody& B = bodies_[size_t(ib)];
+    const float eps = 0.008f;
+    std::vector<ProbeHit> hits;
+    hits.reserve(16);
+    // Wide reject: if the two bounding spheres do not touch there is nothing to do, even if
+    // the AABBs overlap (two crossing rifles' AABBs overlap deeply, their shapes do not).
+    {
+        Vec3 d = A.com() - B.com();
+        float r = std::max(A.supportRadius(), 0.02f) + std::max(B.supportRadius(), 0.02f);
+        if (glm::dot(d, d) > r * r) return;
+    }
+    // Tighter: oriented-bounds SAT reject (mesh bodies are long and thin; their AABBs
+    // overlap for pairs whose actual volumes are metres apart).
+    if (A.shape == BodyShape::Mesh && A.mesh && B.shape == BodyShape::Mesh && B.mesh) {
+        const Mat3 Ra = A.rotationMatrix(), Rb = B.rotationMatrix();
+        const Vec3 ca = A.pos + Ra * ((A.mesh->bmin + A.mesh->bmax) * 0.5f);
+        const Vec3 cb = B.pos + Rb * ((B.mesh->bmin + B.mesh->bmax) * 0.5f);
+        const Vec3 ha = (A.mesh->bmax - A.mesh->bmin) * 0.5f + Vec3(0.01f);
+        const Vec3 hb = (B.mesh->bmax - B.mesh->bmin) * 0.5f + Vec3(0.01f);
+        if (!obbOverlap(ca, Ra, ha, cb, Rb, hb)) return;
+    }
+
+    auto meshXformOf = [](const RigidBody& r) { return r.transform(); };
+
+    // Contact from A's probes against B.  `normal` in the solver points from A to B.
+    static thread_local std::vector<Vec3> probes;
+    static thread_local std::vector<Vec3> kept;
+    auto probesOfAIntoB = [&](bool aIsProbe) {
+        const RigidBody& P = aIsProbe ? A : B;      // probe owner
+        const RigidBody& T = aIsProbe ? B : A;      // target
+        probes.clear();
+        if (P.shape == BodyShape::Sphere) {
+            probes.push_back(P.com());
+        } else if (P.shape == BodyShape::Mesh && P.mesh) {
+            shapeSurfaceProbes(P, probes, true);
+        } else {
+            shapeSurfaceProbes(P, probes);
+        }
+        // Only probes near the target can touch it: prefilter by the target's world AABB.
+        const AABB ta = bodyAABB(T, 0.16f);
+        {
+            kept.clear();
+            kept.reserve(probes.size());
+            for (const Vec3& p : probes)
+                if (p.x >= ta.min.x && p.x <= ta.max.x && p.y >= ta.min.y && p.y <= ta.max.y &&
+                    p.z >= ta.min.z && p.z <= ta.max.z) kept.push_back(p);
+            probes.swap(kept);
+        }
+        if (probes.empty()) return;
+        if (T.shape == BodyShape::Mesh && T.mesh) {
+            const Mat4 xf = meshXformOf(T);
+            const Mat4 inv = glm::inverse(xf);
+            const Mat3 Nmat = glm::transpose(glm::mat3(inv));
+            const float invScale = 1.0f / std::max(std::cbrt(std::abs(glm::determinant(glm::mat3(xf)))), 1e-4f);
+            for (const Vec3& wp : probes) {
+                const Vec3 lp = Vec3(inv * Vec4(wp, 1.0f));
+                // Tight reject in the TARGET's own space: a rotated rifle's world AABB is
+                // much larger than its box, so only probes inside the target's local bounds
+                // (plus the contact tolerance) can produce a contact.
+                const float lmar = (0.03f + eps) * invScale;
+                if (lp.x < T.mesh->bmin.x - lmar || lp.x > T.mesh->bmax.x + lmar ||
+                    lp.y < T.mesh->bmin.y - lmar || lp.y > T.mesh->bmax.y + lmar ||
+                    lp.z < T.mesh->bmin.z - lmar || lp.z > T.mesh->bmax.z + lmar) continue;
+                if (P.shape == BodyShape::Sphere) {
+                    // Exact sphere-vs-mesh: distance from the centre to the nearest triangle.
+                    Vec3 lq, ln; float lsd;
+                    const float rLocal = std::max(P.radius, 0.001f) * invScale;
+                    if (!T.mesh->closest(lp, rLocal + 0.35f * invScale, lq, ln, lsd)) continue;
+                    const float dist = glm::length(lp - lq);
+                    const float pen = rLocal - (lsd < 0.0f ? -dist : dist);
+                    if (pen < -eps * invScale) continue;
+                    Vec3 nW = Nmat * ln;
+                    float nl = glm::length(nW);
+                    if (nl > 1e-9f) nW /= nl;
+                    Vec3 qw = Vec3(xf * Vec4(lq, 1.0f));
+                    ProbeHit h;
+                    h.point = qw;
+                    // Sphere's centre pushed out along +nW: if the sphere is A, A->B normal is -nW.
+                    h.normal = aIsProbe ? -nW : nW;
+                    h.depth = std::max(0.0f, pen / invScale);
+                    hits.push_back(h);
+                    continue;
+                }
+                Vec3 lq, ln; float lsd;
+                if (!T.mesh->closest(lp, 0.14f * invScale, lq, ln, lsd)) continue;
+                if (lsd > eps * invScale) continue;            // probe is outside the solid
+                Vec3 nW = Nmat * ln;
+                float nl = glm::length(nW);
+                if (nl > 1e-9f) nW /= nl;
+                ProbeHit h;
+                h.point = Vec3(xf * Vec4(lq, 1.0f));
+                // Out of T is +nW.  T is pushed along -nW and P along +nW:
+                // if P is A: A pushed by +nW means the A->B normal is -nW (A gets -J n = +J nW).
+                // if P is B: B pushed by +nW means normal from A to B is +nW.
+                h.normal = aIsProbe ? -nW : nW;
+                h.depth = std::max(0.0f, (lsd < 0.0f ? -lsd : 0.0f) / invScale);
+                hits.push_back(h);
+            }
+        } else {
+            // Target is a primitive shape (box, sphere, cylinder): exact inside tests.
+            if (T.shape == BodyShape::Sphere) {
+                // Sphere target: use the sphere centre against P's probes (exact sphere contact).
+                std::vector<Vec3> pp;
+                if (P.shape == BodyShape::Mesh && P.mesh) {
+                    const Mat4 m = P.transform();
+                    pp.reserve(P.mesh->probes.size());
+                    for (const auto& p : P.mesh->probes) pp.push_back(Vec3(m * Vec4(p, 1.0f)));
+                } else {
+                    shapeSurfaceProbes(P, pp);
+                }
+                for (const Vec3& wp : pp) {
+                    Vec3 d = wp - T.com();
+                    float dist = glm::length(d);
+                    if (dist > T.radius + eps) continue;
+                    Vec3 nW = dist > 1e-6f ? d / dist : Vec3(0, 1, 0);
+                    // The sphere surface is at T.com + nW*r; pushing the probe out of the sphere
+                    // is along +nW.  Normal A->B: if P is A, -nW; if P is B, +nW.
+                    ProbeHit h;
+                    h.point = T.com() + nW * T.radius;
+                    h.normal = aIsProbe ? -nW : nW;
+                    h.depth = std::max(0.0f, T.radius - dist);
+                    hits.push_back(h);
+                }
+            } else {
+                for (const Vec3& wp : probes) {
+                    Vec3 q, dir; float depth;
+                    if (!pointOutOfShape(T, wp, q, dir, depth)) continue;
+                    if (depth < -eps) continue;
+                    ProbeHit h;
+                    h.point = wp;
+                    // dir pushes the probe out of T: if P is A, A is pushed by +dir so the
+                    // A->B normal is -dir; if P is B, normal is +dir.
+                    h.normal = aIsProbe ? -dir : dir;
+                    h.depth = std::max(0.0f, depth);
+                    hits.push_back(h);
+                }
+            }
+        }
+    };
+    probesOfAIntoB(true);
+    probesOfAIntoB(false);
+    if (hits.empty()) return;
+    selectProbeHits(hits, 6, 0.025f);
+    for (auto& h : hits) addContact(ia, ib, h.point, h.normal, h.depth);
+}
 
 // -----------------------------------------------------------------------------------------
 // RigidBody
@@ -293,6 +864,16 @@ void RigidBody::updateInertia() {
         float h = std::max(halfExtents.y * 2.0f, 0.01f);
         float ixz = mass * (3.0f * r * r + h * h) / 12.0f;
         I = Vec3(ixz, 0.5f * mass * r * r, ixz);
+    } else if (shape == BodyShape::Mesh && inertiaFromMesh && symmetricPositiveDefinite(inertiaUnit)) {
+        // Full differential inertia tensor of the actual mesh volume, scaled by mass.
+        Mat3 I3 = inertiaUnit * mass;
+        invInertiaLocal = Mat3(0.0f);
+        Mat3 inv = glm::inverse(I3);
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+            if (std::isfinite(inv[i][j])) invInertiaLocal[i][j] = inv[i][j];
+        Mat3 R = rotationMatrix();
+        invInertia = R * invInertiaLocal * glm::transpose(R);
+        return;
     } else {
         I = Vec3(mass / 12.0f * (y*y + z*z), mass / 12.0f * (x*x + z*z), mass / 12.0f * (x*x + y*y));
     }
@@ -326,12 +907,95 @@ void PhysicsWorld::addStaticBox(const Vec3& center, const Vec3& size, const std:
     }
 }
 
+void PhysicsWorld::addStaticMeshXform(const std::shared_ptr<const TriMesh>& mesh, const Mat4& xform,
+                                      const std::string& tag, int material) {
+    if (!mesh || mesh->empty()) return;
+    StaticMesh sm;
+    sm.mesh = mesh;
+    sm.xform = xform;
+    sm.invXform = glm::inverse(xform);
+    sm.scale = std::cbrt(std::abs(glm::determinant(glm::mat3(xform))));
+    // World AABB of the transformed mesh bounds (8 corners).
+    sm.box.min = Vec3(1e9f); sm.box.max = Vec3(-1e9f);
+    for (int c = 0; c < 8; ++c) {
+        Vec3 p((c & 1) ? mesh->bmax.x : mesh->bmin.x, (c & 2) ? mesh->bmax.y : mesh->bmin.y,
+               (c & 4) ? mesh->bmax.z : mesh->bmin.z);
+        Vec3 w = Vec3(xform * Vec4(p, 1.0f));
+        sm.box.min = glm::min(sm.box.min, w);
+        sm.box.max = glm::max(sm.box.max, w);
+    }
+    sm.material = material;
+    sm.boundary = (tag == "boundary");
+    sm.tag = sm.boundary ? 1 : 0;
+    int idx = int(staticMeshes_.size());
+    staticMeshes_.push_back(sm);
+    if (gridBuilt_) {
+        // Insert into the mesh broadphase (same grid as the boxes).
+        int x0 = std::max(0, int((sm.box.min.x - gridOrigin_.x) / gridCell_));
+        int y0 = std::max(0, int((sm.box.min.y - gridOrigin_.y) / gridCell_));
+        int z0 = std::max(0, int((sm.box.min.z - gridOrigin_.z) / gridCell_));
+        int x1 = std::min(gx_ - 1, int((sm.box.max.x - gridOrigin_.x) / gridCell_));
+        int y1 = std::min(gy_ - 1, int((sm.box.max.y - gridOrigin_.y) / gridCell_));
+        int z1 = std::min(gz_ - 1, int((sm.box.max.z - gridOrigin_.z) / gridCell_));
+        if (meshGrid_.size() != grid_.size()) meshGrid_.assign(grid_.size(), {});
+        for (int z = z0; z <= z1; ++z)
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                    meshGrid_[size_t((z * gy_ + y) * gx_ + x)].push_back(idx);
+    }
+    for (auto& rb : bodies_) {
+        if (rb.kind == BodyKind::Dynamic && rb.dynamic) { rb.sleeping = false; rb.sleepTimer = 0.0f; }
+    }
+}
+
+void PhysicsWorld::addStaticMesh(const std::shared_ptr<const TriMesh>& mesh, const Vec3& pos, float yaw,
+                                 float scale, const std::string& tag, int material) {
+    Mat4 m = glm::translate(glm::identity<Mat4>(), pos);
+    if (yaw != 0.0f) m = glm::rotate(m, yaw, Vec3(0, 1, 0));
+    if (scale != 1.0f) m = glm::scale(m, Vec3(scale));
+    addStaticMeshXform(mesh, m, tag, material);
+}
+
+void PhysicsWorld::setBodyMesh(RigidBody& rb, const std::shared_ptr<const TriMesh>& mesh) {
+    if (!mesh || mesh->empty()) return;
+    rb.shape = BodyShape::Mesh;
+    rb.mesh = mesh;
+    rb.halfExtents = (mesh->bmax - mesh->bmin) * 0.5f;
+    Vec3 centroid(0); float volume = 0.0f; Mat3 unit(0.0f);
+    if (computeMeshMassProps(*mesh, centroid, volume, unit)) {
+        rb.localCenter = centroid;
+        rb.inertiaUnit = unit;
+        rb.inertiaFromMesh = true;
+    } else {
+        rb.localCenter = (mesh->bmin + mesh->bmax) * 0.5f;
+        rb.inertiaFromMesh = false;
+    }
+    rb.radius = mesh->boundRadius();
+    rb.updateInertia();
+}
+
 RigidBody& PhysicsWorld::addBody(const RigidBody& b) {
     bodies_.push_back(b);
     RigidBody& r = bodies_.back();
     r.id = int(bodies_.size());
     r.homePos = b.pos;
     r.sleepPos = b.pos;
+    // A mesh body without an explicit mesh takes it from its model (weapons, barrels,
+    // crates): the collision geometry is the rendered geometry.
+    if (r.shape == BodyShape::Mesh && !r.mesh && !r.model.empty() && r.model != "box") {
+        auto sh = sharedTriMesh(r.model);
+        if (sh) {
+            r.mesh = sh;
+            Vec3 centroid(0); float volume = 0.0f; Mat3 unit(0.0f);
+            if (computeMeshMassProps(*sh, centroid, volume, unit)) {
+                r.localCenter = centroid; r.inertiaUnit = unit; r.inertiaFromMesh = true;
+            } else {
+                r.localCenter = (sh->bmin + sh->bmax) * 0.5f;
+            }
+            r.halfExtents = (sh->bmax - sh->bmin) * 0.5f;
+            r.radius = sh->boundRadius();
+        }
+    }
     if (r.kind == BodyKind::Static) { r.dynamic = false; r.invMass = 0; r.invInertiaLocal = Mat3(0.0f); r.invInertia = r.invInertiaLocal; }
     else r.updateInertia();
     if (r.shape == BodyShape::Cylinder) r.radius = std::max(r.radius, std::max(r.halfExtents.x, r.halfExtents.z));
@@ -352,6 +1016,7 @@ RigidBody* PhysicsWorld::bodyById(uint32_t ownerId, int ownerKind) {
 
 void PhysicsWorld::clear() {
     bodies_.clear(); staticBoxes_.clear(); staticGeometry_.clear(); staticTags_.clear();
+    staticMeshes_.clear(); meshGrid_.clear();
     grid_.clear(); gridBuilt_ = false;
     contacts_.clear();
     respawnCount_ = 0;
@@ -372,11 +1037,17 @@ void PhysicsWorld::clearDynamic() {
 // touches instead of scanning every level box / prop collider in the map.
 void PhysicsWorld::buildGrid() {
     grid_.clear(); gridBuilt_ = false;
-    if (staticGeometry_.empty()) return;
+    // The grid spans static boxes AND static meshes: a map made purely of meshes (decor,
+    // props, rotated boxes) still has a valid broadphase.
+    if (staticGeometry_.empty() && staticMeshes_.empty()) return;
     Vec3 mn(1e9f), mx(-1e9f);
     for (const auto& sb : staticGeometry_) {
         mn = glm::min(mn, sb.box.min);
         mx = glm::max(mx, sb.box.max);
+    }
+    for (const auto& sm : staticMeshes_) {
+        mn = glm::min(mn, sm.box.min);
+        mx = glm::max(mx, sm.box.max);
     }
     // Pad by one cell so objects always have a containing cell; cap the total cell count
     // (big maps would otherwise allocate a huge grid for sparse far-away scenery).
@@ -392,8 +1063,22 @@ void PhysicsWorld::buildGrid() {
         gz_ = std::max(1, int(std::ceil(sz / gridCell_)));
     }
     grid_.assign(size_t(gx_) * gy_ * gz_, {});
+    meshGrid_.assign(grid_.size(), {});
     gridBuilt_ = true;
     for (int i = 0; i < int(staticGeometry_.size()); ++i) gridInsert(i, staticGeometry_[size_t(i)].box);
+    for (int i = 0; i < int(staticMeshes_.size()); ++i) {
+        const AABB& b = staticMeshes_[size_t(i)].box;
+        int x0 = std::max(0, int((b.min.x - gridOrigin_.x) / gridCell_));
+        int y0 = std::max(0, int((b.min.y - gridOrigin_.y) / gridCell_));
+        int z0 = std::max(0, int((b.min.z - gridOrigin_.z) / gridCell_));
+        int x1 = std::min(gx_ - 1, int((b.max.x - gridOrigin_.x) / gridCell_));
+        int y1 = std::min(gy_ - 1, int((b.max.y - gridOrigin_.y) / gridCell_));
+        int z1 = std::min(gz_ - 1, int((b.max.z - gridOrigin_.z) / gridCell_));
+        for (int z = z0; z <= z1; ++z)
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                    meshGrid_[size_t((z * gy_ + y) * gx_ + x)].push_back(i);
+    }
     LOGI_C("physics", "broadphase grid " + std::to_string(gx_) + "x" + std::to_string(gy_) + "x" +
                       std::to_string(gz_) + " cell=" + std::to_string(gridCell_) + " statics=" + std::to_string(staticGeometry_.size()));
 }
@@ -435,6 +1120,25 @@ void PhysicsWorld::gridQuery(const AABB& q, std::vector<int>& out) const {
             for (int x = x0; x <= x1; ++x)
                 for (int idx : grid_[size_t((z * gy_ + y) * gx_ + x)])
                     out.push_back(idx);
+}
+
+void PhysicsWorld::gridQueryMeshes(const AABB& q, std::vector<int>& out) const {
+    out.clear();
+    if (!gridBuilt_ || meshGrid_.empty() || meshGrid_.size() != grid_.size()) return;
+    int x0 = std::max(0, int((q.min.x - gridOrigin_.x) / gridCell_));
+    int y0 = std::max(0, int((q.min.y - gridOrigin_.y) / gridCell_));
+    int z0 = std::max(0, int((q.min.z - gridOrigin_.z) / gridCell_));
+    int x1 = std::min(gx_ - 1, int((q.max.x - gridOrigin_.x) / gridCell_));
+    int y1 = std::min(gy_ - 1, int((q.max.y - gridOrigin_.y) / gridCell_));
+    int z1 = std::min(gz_ - 1, int((q.max.z - gridOrigin_.z) / gridCell_));
+    if (x1 < x0 || y1 < y0 || z1 < z0) return;
+    for (int z = z0; z <= z1; ++z)
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+                for (int idx : meshGrid_[size_t((z * gy_ + y) * gx_ + x)])
+                    out.push_back(idx);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
 void PhysicsWorld::queryStatics(const AABB& q, std::vector<int>& out) const {
@@ -531,8 +1235,91 @@ void PhysicsWorld::addContact(int a, int b, const Vec3& point, const Vec3& norma
 }
 
 // ------------------------------------------------------------------- body vs static AABB
+// Narrow-phase cull for mesh bodies: a long thin body (a rifle, a plank) overlaps many
+// grid cells of static boxes without touching them.  A body can only touch a box if its
+// bounding sphere would, so a cheap distance test first; the exact same rule as a
+// sphere-vs-AABB distance.
+bool PhysicsWorld::bodyTouchesBox(int bi, const AABB& box) const {
+    const RigidBody& b = bodies_[size_t(bi)];
+    if (b.shape != BodyShape::Mesh) return true;
+    const Vec3 c = b.com();
+    const float r = std::max(b.supportRadius(), 0.05f);
+    Vec3 d(std::max({box.min.x - c.x, 0.0f, c.x - box.max.x}),
+           std::max({box.min.y - c.y, 0.0f, c.y - box.max.y}),
+           std::max({box.min.z - c.z, 0.0f, c.z - box.max.z}));
+    return glm::dot(d, d) <= r * r;
+}
+
 void PhysicsWorld::collideBodyStatic(int bi, const AABB& box) {
     RigidBody& b = bodies_[size_t(bi)];
+    // A mesh body is a real (non-box) solid: its bounding box must not collide with the
+    // world; the triangle pass between the body's mesh and the box geometry does.
+    if (b.shape == BodyShape::Mesh) {
+        const PrimShape boxPrim = primOfBox(box);
+        const float eps = 0.008f;
+        std::vector<ProbeHit> hits;
+        // Wide-AABB cull: a long body overlapping a grid cell whose box is far away is common.
+        {
+            Vec3 c = b.com();
+            float r = std::max(b.supportRadius(), 0.05f);
+            Vec3 d(std::max({box.min.x - c.x, 0.0f, c.x - box.max.x}),
+                   std::max({box.min.y - c.y, 0.0f, c.y - box.max.y}),
+                   std::max({box.min.z - c.z, 0.0f, c.z - box.max.z}));
+            if (glm::dot(d, d) > r * r) return;
+        }
+        // A) the body's own support probes inside the box (floor / wall penetration)
+        std::vector<Vec3> probes;
+        if (b.mesh) {
+            const Mat4 m = b.transform();
+            probes.reserve(b.mesh->hullIdx.size());
+            for (uint32_t i : b.mesh->hullIdx) probes.push_back(Vec3(m * Vec4(b.mesh->verts[i], 1.0f)));
+        }
+        for (const Vec3& wp : probes) {
+            if (wp.x < box.min.x - eps || wp.x > box.max.x + eps ||
+                wp.y < box.min.y - eps || wp.y > box.max.y + eps ||
+                wp.z < box.min.z - eps || wp.z > box.max.z + eps) continue;
+            Vec3 q, dir; float depth;
+            if (!pointOutOfPrim(boxPrim, wp, q, dir, depth)) continue;
+            if (depth < -eps) continue;
+            ProbeHit h;
+            h.point = wp;
+            h.normal = dir;                    // static box is A: normal A->B pushes the body out
+            h.depth = std::max(0.0f, depth);
+            hits.push_back(h);
+        }
+        // B) the box's own surface samples inside the body's mesh (thin ledge under a gun)
+        if (b.mesh) {
+            std::vector<Vec3> bp;
+            primProbes(boxPrim, bp);
+            const Mat4 xf = b.transform();
+            const Mat4 inv = glm::inverse(xf);
+            const Mat3 Nmat = glm::transpose(glm::mat3(inv));
+            const float invScale = 1.0f / std::max(std::cbrt(std::abs(glm::determinant(glm::mat3(xf)))), 1e-4f);
+            for (const Vec3& w : bp) {
+                if (w.x < box.min.x - 0.3f && false) continue;
+                Vec3 lp = Vec3(inv * Vec4(w, 1.0f));
+                Vec3 lq, ln; float lsd;
+                if (!b.mesh->closest(lp, 0.35f * invScale, lq, ln, lsd)) continue;
+                if (lsd > eps * invScale) continue;
+                Vec3 nW = Nmat * ln;
+                float nl = glm::length(nW);
+                if (nl > 1e-9f) nW /= nl;
+                ProbeHit h;
+                h.point = Vec3(xf * Vec4(lq, 1.0f));
+                // nW is the outward normal of the BODY's mesh at the closest point.  The static
+                // probe is inside the body's solid; to let it out, the probe has to move along
+                // +nW, i.e. the BODY moves along -nW.  The solver pushes B along +normal, so
+                // the A->B normal is -nW.
+                h.normal = -nW;
+                h.depth = std::max(0.0f, (lsd < 0.0f ? -lsd : 0.0f) / invScale);
+                hits.push_back(h);
+            }
+        }
+        if (hits.empty()) return;
+        selectProbeHits(hits, 6, 0.025f);
+        for (auto& h : hits) addContact(-1, bi, h.point, h.normal, h.depth);
+        return;
+    }
     if (b.shape == BodyShape::Sphere) {
         Vec3 n, pt;
         float depth;
@@ -926,11 +1713,29 @@ void PhysicsWorld::solvePositions() {
 bool PhysicsWorld::supportCheck(int idx) {
     const RigidBody& b = bodies_[size_t(idx)];
     if (!b.collidesStatics) return true;
+    // A mesh body can rest on a face that is not underneath its bounding box (a rifle
+    // leaning on a crate edge, a stock hooked over a rail).  Contacts it had on the step it
+    // fell asleep are the reliable record of that support; the straight-down probe below
+    // only covers the box-shaped case.
+    if (b.shape == BodyShape::Mesh && b.contacts > 0) return true;
     const Vec3 c = b.com();
     const float below = b.worldHalfExtents().y;
     if (hasBounds_ && c.y <= boundsMin_.y + 0.01f) return true;
     Vec3 hit, nrm;
     if (raycastStatic(c, Vec3(0, -1, 0), below + 0.12f, hit, nrm)) return true;
+    // A mesh body can rest on a static mesh below its bounding-box bottom (an irregular
+    // shape's lowest probe is what touches).  Probe the nearest static triangle.
+    if (b.shape == BodyShape::Mesh && b.mesh && !staticMeshes_.empty()) {
+        AABB sq = bodyAABB(b, 0.14f);
+        gridQueryMeshes(sq, meshScratch_);
+        for (int idx : meshScratch_) {
+            const StaticMesh& sm = staticMeshes_[size_t(idx)];
+            if (!sm.mesh) continue;
+            Vec3 lp = Vec3(sm.invXform * Vec4(c, 1.0f));
+            Vec3 lq, ln; float lsd;
+            if (sm.mesh->closest(lp, (below + 0.14f) / std::max(sm.scale, 1e-4f), lq, ln, lsd)) return true;
+        }
+    }
     if (terrain_) {
         float g = terrain_(c.x, c.z);
         if (g > -1e8f && (c.y - below) <= g + 0.12f) return true;
@@ -1004,6 +1809,7 @@ void PhysicsWorld::step(float dt) {
                 AABB q{c - he - Vec3(0.06f), c + he + Vec3(0.06f)};
                 gridQuery(q, scratch_);
                 for (int idx : scratch_) collideBodyStatic(int(i), staticGeometry_[size_t(idx)].box);
+                collideBodyStaticMeshes(int(i));
                 collideBodyTerrain(int(i));
             }
         }
@@ -1038,7 +1844,8 @@ void PhysicsWorld::step(float dt) {
                 // a body resting ON a sleeping one lose its support every other substep: it
                 // fell a millimetre, woke its neighbour, was pushed back, fell again - the
                 // "settled weapons never sleep" jitter.
-                collidePair(int(i), int(j));
+                if (ai.shape == BodyShape::Mesh || bj.shape == BodyShape::Mesh) collideMeshPair(int(i), int(j));
+                else collidePair(int(i), int(j));
             }
         }
 
@@ -1149,6 +1956,14 @@ bool PhysicsWorld::raycastStatic(const Vec3& origin, const Vec3& dir, float maxD
     cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
     bool found = false;
     float best = maxDist;
+    // Triangle meshes first, so the box pass can start from their closest hit.
+    {
+        Vec3 mh, mn; int mm = 0;
+        if (raycastStaticMeshes(origin, dir, maxDist, mh, mn, mm)) {
+            float t = glm::dot(mh - origin, dir);
+            if (t <= best) { best = t; hit = mh; normal = mn; found = true; }
+        }
+    }
     for (int idx : cand) {
         const auto& b = staticGeometry_[size_t(idx)].box;
         float tmin = 0, tmax = best;
@@ -1174,12 +1989,136 @@ bool PhysicsWorld::raycastStatic(const Vec3& origin, const Vec3& dir, float maxD
     return found;
 }
 
+
+bool PhysicsWorld::raycastStaticMeshes(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit,
+                                       Vec3& normal, int& material) const {
+    if (staticMeshes_.empty()) return false;
+    Vec3 end = origin + dir * maxDist;
+    AABB seg{glm::min(origin, end), glm::max(origin, end)};
+    std::vector<int> cand;
+    gridQueryMeshes(seg, cand);
+    bool found = false;
+    float best = maxDist;
+    for (int idx : cand) {
+        const StaticMesh& sm = staticMeshes_[size_t(idx)];
+        if (!sm.mesh) continue;
+        // Cheap world-AABB reject before the local ray.
+        Vec3 inv(std::abs(dir.x) > 1e-9f ? 1.0f / dir.x : 1e9f,
+                 std::abs(dir.y) > 1e-9f ? 1.0f / dir.y : 1e9f,
+                 std::abs(dir.z) > 1e-9f ? 1.0f / dir.z : 1e9f);
+        float tn;
+        bool inside = origin.x >= sm.box.min.x && origin.x <= sm.box.max.x &&
+                      origin.y >= sm.box.min.y && origin.y <= sm.box.max.y &&
+                      origin.z >= sm.box.min.z && origin.z <= sm.box.max.z;
+        if (!inside) {
+            float t1 = (sm.box.min.x - origin.x) * inv.x, t2 = (sm.box.max.x - origin.x) * inv.x;
+            float tmin = std::min(t1, t2), tmax = std::max(t1, t2);
+            t1 = (sm.box.min.y - origin.y) * inv.y; t2 = (sm.box.max.y - origin.y) * inv.y;
+            tmin = std::max(tmin, std::min(t1, t2)); tmax = std::min(tmax, std::max(t1, t2));
+            t1 = (sm.box.min.z - origin.z) * inv.z; t2 = (sm.box.max.z - origin.z) * inv.z;
+            tmin = std::max(tmin, std::min(t1, t2)); tmax = std::min(tmax, std::max(t1, t2));
+            if (tmax < std::max(tmin, 0.0f) || tmin > best) continue;
+            tn = tmin;
+        } else tn = 0.0f;
+        (void)tn;
+        Vec3 lo = Vec3(sm.invXform * Vec4(origin, 1.0f));
+        Vec3 ld = glm::mat3(sm.invXform) * dir;
+        float ldl = glm::length(ld);
+        if (ldl < 1e-9f) continue;
+        ld /= ldl;
+        float lt; Vec3 ln; int tri;
+        if (!sm.mesh->raycast(lo, ld, best * ldl, lt, ln, tri)) continue;
+        float t = lt / ldl;
+        if (t < 0 || t > best) continue;
+        Vec3 nW = glm::transpose(glm::mat3(sm.invXform)) * ln;
+        float nl = glm::length(nW);
+        if (nl > 1e-9f) nW /= nl;
+        if (glm::dot(nW, dir) > 0.0f) nW = -nW;             // face the ray origin
+        best = t; found = true;
+        hit = origin + dir * t;
+        normal = nW;
+        material = sm.boundary ? -1 : sm.material;
+    }
+    return found;
+}
+
+bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height, Vec3& push) const {
+    if (staticMeshes_.empty()) return false;
+    const float r = radius;
+    float segMinY = foot.y + r;
+    float segMaxY = foot.y + height - r;
+    if (segMaxY < segMinY) { float mid = foot.y + height * 0.5f; segMinY = segMaxY = mid; }
+    AABB q;
+    q.min = Vec3(foot.x - r, segMinY, foot.z - r);
+    q.max = Vec3(foot.x + r, segMaxY, foot.z + r);
+    std::vector<int> cand;
+    gridQueryMeshes(q, cand);
+    bool hitAny = false;
+    float bestD = 1e30f;
+    std::vector<int> tris;
+    for (int idx : cand) {
+        const StaticMesh& sm = staticMeshes_[size_t(idx)];
+        if (!sm.mesh) continue;
+        if (sm.box.max.x < q.min.x || sm.box.min.x > q.max.x) continue;
+        if (sm.box.max.y < q.min.y || sm.box.min.y > q.max.y) continue;
+        if (sm.box.max.z < q.min.z || sm.box.min.z > q.max.z) continue;
+        Vec3 l0 = Vec3(sm.invXform * Vec4(Vec3(foot.x, segMinY, foot.z), 1.0f));
+        Vec3 l1 = Vec3(sm.invXform * Vec4(Vec3(foot.x, segMaxY, foot.z), 1.0f));
+        float rLocal = r / std::max(sm.scale, 1e-4f);
+        tris.clear();
+        Vec3 pad(rLocal + 0.02f);
+        sm.mesh->queryAABB(glm::min(l0, l1) - pad, glm::max(l0, l1) + pad, tris);
+        for (int ti : tris) {
+            const Vec3& a = sm.mesh->verts[sm.mesh->tris[size_t(ti) * 3]];
+            const Vec3& b = sm.mesh->verts[sm.mesh->tris[size_t(ti) * 3 + 1]];
+            const Vec3& c = sm.mesh->verts[sm.mesh->tris[size_t(ti) * 3 + 2]];
+            Vec3 cs, ct;
+            float d = closestSegmentTriangle(l0, l1, a, b, c, cs, ct);
+            if (d >= rLocal || d >= bestD) continue;
+            // push in world space: from the triangle towards the capsule axis point
+            Vec3 ws = Vec3(sm.xform * Vec4(cs, 1.0f));
+            Vec3 wt = Vec3(sm.xform * Vec4(ct, 1.0f));
+            Vec3 dir = ws - wt;
+            float dl = glm::length(dir);
+            dir = dl > 1e-6f ? dir / dl : Vec3(0, 1, 0);
+            bestD = d;
+            push = dir * ((r - d) + 1e-4f);
+            hitAny = true;
+        }
+    }
+    return hitAny;
+}
+
 bool PhysicsWorld::raycastBodies(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal, RigidBody** body) const {
     bool found = false;
     float best = maxDist;
     if (body) *body = nullptr;
     for (auto& rb : bodies_) {
         if (rb.kind == BodyKind::Static) continue;
+        if (!rb.collidesBodies) continue;                      // collision proxy duplicates statics
+        if (rb.shape == BodyShape::Mesh && rb.mesh) {
+            // Exact triangle ray in the body's local frame.
+            const Mat4 m = rb.transform();
+            const Mat4 inv = glm::inverse(m);
+            Vec3 lo = Vec3(inv * Vec4(origin, 1.0f));
+            Vec3 ld = glm::mat3(inv) * dir;
+            float ldl = glm::length(ld);
+            if (ldl < 1e-9f) continue;
+            ld /= ldl;
+            float lt; Vec3 ln; int tri;
+            if (!rb.mesh->raycast(lo, ld, maxDist / ldl, lt, ln, tri)) continue;
+            float t = lt / ldl;
+            if (t < 0 || t > best) continue;
+            Vec3 nW = glm::transpose(glm::mat3(inv)) * ln;
+            float nl = glm::length(nW);
+            if (nl > 1e-9f) nW /= nl;
+            if (glm::dot(nW, dir) > 0.0f) nW = -nW;            // face the shooter
+            best = t; found = true;
+            hit = origin + dir * t;
+            normal = nW;
+            if (body) *body = const_cast<RigidBody*>(&rb);
+            continue;
+        }
         Vec3 oc = origin - rb.com();
         float r = rb.supportRadius() * 0.95f;
         float bq = glm::dot(oc, dir), cq = glm::dot(oc, oc) - r*r;

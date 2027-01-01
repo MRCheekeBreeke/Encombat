@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "collision.hpp"
 #include <functional>
 
 namespace enc {
@@ -17,7 +18,23 @@ struct StaticBox { AABB box; int material = 0; bool boundary = false; int tag = 
 //   * Static: never move, provide collision to everything else (level geometry, terrain,
 //     solid props). They can be queried but do not participate in the solver.
 enum class BodyKind { Dynamic, Static };
-enum class BodyShape { Box, Sphere, Cylinder };
+// Mesh: the body collides with its actual triangle mesh (weapons, barrels, crates).  The
+// mesh lives in model space = body local space (rendered from pos/orient), so what you see
+// is exactly what collides.
+enum class BodyShape { Box, Sphere, Cylinder, Mesh };
+
+// A triangle mesh placed in the world (level scenery: trees, boulders, cars, lamps,
+// watchtowers, rotated level boxes).  Several instances may share one local-space TriMesh:
+// the BVH is built once per model, and every instance only carries its transform.
+struct StaticMesh {
+    std::shared_ptr<const TriMesh> mesh;
+    Mat4 xform{1.0f}, invXform{1.0f};
+    float scale = 1.0f;
+    AABB box;
+    int material = 0;
+    bool boundary = false;
+    int tag = 0;
+};
 
 // Custom 6-DOF rigid body...
 struct RigidBody {
@@ -55,6 +72,15 @@ struct RigidBody {
     std::string model;
     std::string material;
     Vec3 color{0.5f};
+    // Collision mesh for BodyShape::Mesh (shared per model: the BVH is built once).
+    std::shared_ptr<const TriMesh> mesh;
+    // Mesh-derived inertia: per-unit-mass tensor about the centroid, computed from the mesh
+    // volume.  Used by updateInertia() so a long gun rotates around its real mass centre.
+    Mat3 inertiaUnit = Mat3(0.0f);
+    bool inertiaFromMesh = false;
+    // Static bodies are visual proxies when their geometry already lives in the static mesh
+    // list (a rotated level box, a static prop): they must not collide a second time.
+    bool collidesBodies = true;
     bool dynamic = true;
     // Physics bookkeeping
     Vec3 homePos{0};
@@ -77,14 +103,20 @@ struct RigidBody {
     Mat4 transform() const {
         return glm::translate(glm::identity<Mat4>(), pos) * glm::mat4_cast(orient);
     }
-    // World-space centre of mass (= centre of the collision shape).
+    // World-space centre of mass.  For a mesh body the origin IS the mesh origin (rendered
+    // from pos/orient), so the centre is `pos` plus the mesh centroid; `localCenter` is kept
+    // equal to it by addBody() for diagnostics.
     Vec3 com() const { return pos + rotationMatrix() * localCenter; }
+    // The mesh frame (local -> world) for BodyShape::Mesh: the same transform rendering uses.
+    Mat4 meshTransform() const { return transform(); }
+    Mat3 meshRot() const { return rotationMatrix(); }
+    bool boxLike() const { return shape == BodyShape::Box || shape == BodyShape::Mesh; }
     float supportRadius() const {
-        return shape == BodyShape::Box ? glm::length(halfExtents) : std::max(radius, halfExtents.y);
+        return boxLike() ? glm::length(halfExtents) : std::max(radius, halfExtents.y);
     }
     Vec3 worldHalfExtents() const {
         Mat3 R = rotationMatrix();
-        Vec3 he = shape == BodyShape::Box ? halfExtents : Vec3(radius, halfExtents.y > 0 ? halfExtents.y : radius, radius);
+        Vec3 he = boxLike() ? halfExtents : Vec3(radius, halfExtents.y > 0 ? halfExtents.y : radius, radius);
         return Vec3(
             std::abs(R[0].x) * he.x + std::abs(R[1].x) * he.y + std::abs(R[2].x) * he.z,
             std::abs(R[0].y) * he.x + std::abs(R[1].y) * he.y + std::abs(R[2].y) * he.z,
@@ -177,6 +209,13 @@ public:
     struct Stats { int substeps = 0, contacts = 0, pairTests = 0, awake = 0; };
     Stats lastStats() const { return stats_; }
     void addStaticBox(const Vec3& center, const Vec3& size, const std::string& tag = "", int material = 0);
+    // Registers a triangle mesh instance in the static world (world = T(pos) * R_y(yaw) * S(scale)).
+    void addStaticMesh(const std::shared_ptr<const TriMesh>& mesh, const Vec3& pos, float yaw, float scale,
+                       const std::string& tag = "", int material = 0);
+    void addStaticMeshXform(const std::shared_ptr<const TriMesh>& mesh, const Mat4& xform,
+                            const std::string& tag = "", int material = 0);
+    // Makes a body collide with `mesh` (its local-space triangle mesh): sets shape = Mesh.
+    static void setBodyMesh(RigidBody& rb, const std::shared_ptr<const TriMesh>& mesh);
     RigidBody& addBody(const RigidBody& b);
     void removeBodyById(uint32_t ownerId, int ownerKind);
     void clear();                 // everything, including map statics (map unload only)
@@ -184,12 +223,19 @@ public:
     void step(float dt);
     void applyImpulseAt(RigidBody& b, const Vec3& impulse, const Vec3& worldPoint) { applyImpulse(b, impulse, worldPoint); }
     bool raycastStatic(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal) const;
+    // Ray against static triangle meshes only; `material` reports the mesh's surface.
+    bool raycastStaticMeshes(const Vec3& origin, const Vec3& dir, float maxDist, Vec3& hit, Vec3& normal,
+                             int& material) const;
+    // Vertical capsule vs static triangle meshes: writes the smallest push-out vector.
+    bool capsuleVsMeshes(const Vec3& foot, float radius, float height, Vec3& push) const;
     const std::vector<RigidBody>& bodies() const { return bodies_; }
     std::vector<RigidBody>& bodiesMut() { return bodies_; }
     const std::vector<AABB>& statics() const { return staticBoxes_; }
     const std::vector<StaticBox>& staticGeometry() const { return staticGeometry_; }
+    const std::vector<StaticMesh>& staticMeshes() const { return staticMeshes_; }
     size_t bodyCount() const { return bodies_.size(); }
     size_t staticCount() const { return staticBoxes_.size(); }
+    size_t staticMeshCount() const { return staticMeshes_.size(); }
     void setBounds(const Vec3& min, const Vec3& max) { boundsMin_ = min; boundsMax_ = max; hasBounds_ = true; }
     void clearBounds() { hasBounds_ = false; }
     void setTerrain(std::function<float(float, float)> fn) { terrain_ = std::move(fn); }
@@ -205,6 +251,7 @@ private:
     std::vector<AABB> staticBoxes_;
     std::vector<StaticBox> staticGeometry_;
     std::vector<std::string> staticTags_;
+    std::vector<StaticMesh> staticMeshes_;
     std::vector<RigidBody> bodies_;
     Vec3 boundsMin_{-1e9f}, boundsMax_{1e9f};
     bool hasBounds_ = false;
@@ -215,19 +262,29 @@ private:
     Vec3 gridOrigin_{0};
     int gx_ = 0, gy_ = 0, gz_ = 0;
     bool gridBuilt_ = false;
-    std::vector<std::vector<int>> grid_;
+    std::vector<std::vector<int>> grid_;       // static boxes per cell
+    std::vector<std::vector<int>> meshGrid_;   // static mesh instances per cell
     mutable std::vector<int> scratch_;
+    mutable std::vector<int> meshScratch_;
     std::vector<PhysContact> contacts_;
     void buildGrid();
     void gridInsert(int idx, const AABB& box);
     void gridQuery(const AABB& q, std::vector<int>& out) const;
+    void gridQueryMeshes(const AABB& q, std::vector<int>& out) const;
     // --- contact generation (runs once per substep, before the solver) --------------------
     // `collideBodyStatic` tests one body's shape against one static AABB; `collideBodyTerrain`
     // against the heightfield; `collidePair` against another body. All three append to
     // `contacts_` through `addContact` (which also maintains the grounded/contact counters).
     void collideBodyStatic(int bi, const AABB& box);
     void collideBodyTerrain(int bi);
+    void collideBodyStaticMeshes(int bi);
+    // Ray narrowing for box-like mesh bodies against static boxes: the swept ray from the
+    // body's bounding-box core finds which boxes can touch it before any probe work.
+    bool bodyTouchesBox(int bi, const AABB& box) const;
+    void collideBodyMeshInstance(int bi, const StaticMesh& sm);
     void collidePair(int ia, int ib);
+    void collideMeshPair(int ia, int ib);
+    bool pointShapeQuery(const RigidBody& b, const Vec3& p, Vec3& q, Vec3& n, float& sd) const;
     void addContact(int a, int b, const Vec3& point, const Vec3& normal, float depth);
     void prepareContacts(float h);
     void solveContacts();
