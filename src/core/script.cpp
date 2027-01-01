@@ -1,6 +1,7 @@
 #include "script.hpp"
 #include "log.hpp"
 #include "console.hpp"
+#include "globals.hpp"
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -10,8 +11,9 @@
 namespace enc {
 namespace fs = std::filesystem;
 
-static Script* g_script = nullptr;
-static Console* g_console = nullptr;
+// NOTE: g_script and g_console are the shared pointers from globals.hpp (set by Game::init
+// before Script::init), so `register_command` from Lua reaches the real console and hooks
+// land on the live Script instance.
 
 static int lua_print(lua_State* L) {
     int n = lua_gettop(L);
