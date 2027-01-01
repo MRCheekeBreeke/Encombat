@@ -1841,6 +1841,29 @@ def level_proving_ground():
     boxes, props, weapons, spawns, targets = wrap_level(boxes, props, weapons, spawns, targets, bounds, extra_boxes=camp)
     return boxes, props, weapons, spawns, targets
 
+def level_snd_test():
+    """Scripted 3D-sound test room (`snd_test`): one closed concrete box, nothing else.
+
+    Interior 24 x 24 m, floor at y = 0, ceiling at y = 14; the spawn point is the listening
+    position at the centre of the room with the eye at y = 7.  The room is deliberately
+    empty: a 4.5 m sphere around the listener (where the 18 spoken directions are placed)
+    must not touch any geometry, otherwise a downward cue would be occluded by the floor.
+    The four walls are tinted like a compass: front / -Z blue, right / +X red, back / +Z
+    amber, left / -X green.  No props, no decos (so no lamp lights), no weapons, no targets."""
+    half = 12.5
+    h = 14.0
+    boxes = [
+        wall(0.0, -0.5, 0.0, 2 * half, 1.0, 2 * half, 'tex/concrete.etx', (0.34, 0.35, 0.36)),            # floor (top y=0)
+        wall(0.0, h * 0.5, -half + 0.25, 2 * half, h, 0.5, 'tex/concrete.etx', (0.30, 0.42, 0.62)),       # front (-Z, blue)
+        wall(half - 0.25, h * 0.5, 0.0, 0.5, h, 2 * half, 'tex/concrete_panel.etx', (0.62, 0.30, 0.28)),  # right (+X, red)
+        wall(0.0, h * 0.5, half - 0.25, 2 * half, h, 0.5, 'tex/concrete.etx', (0.62, 0.50, 0.26)),        # back (+Z, amber)
+        wall(-half + 0.25, h * 0.5, 0.0, 0.5, h, 2 * half, 'tex/concrete_panel.etx', (0.30, 0.55, 0.34)), # left (-X, green)
+        wall(0.0, h + 0.25, 0.0, 2 * half, 0.5, 2 * half, 'tex/roof_metal.etx', (0.30, 0.32, 0.35)),      # ceiling (bottom y=14)
+    ]
+    spawns = [([0.0, 7.0, 0.0], 0.0)]      # listening position = eye, facing -Z (blue wall)
+    return boxes, [], [], spawns, []
+
+
 def level_night_proving_ground():
     boxes, props, _, spawns, targets = level_proving_ground()
     # darker palette + extra night lighting structures + cover
@@ -2491,6 +2514,17 @@ def main():
             assets['snd/' + k + '.ews'] = make_ews(cat[k]())
     print('sounds built from recordings: %d / %d' % (n_real, len(cat)))
 
+    # 3D-sound test phrases: neural-TTS voice takes (data/snd/tts/*.wav) cut into per-phrase
+    # .ews blobs by tools/sndtest_tts.py, plus the synthesised orbit test tone.
+    try:
+        import sndtest_tts
+        st_blobs, st_info = sndtest_tts.build_blobs()
+        for k, blob in st_blobs.items():
+            assets['snd/' + k + '.ews'] = blob
+        print('sound-test phrases: %d (%.1f s total)' % (len(st_blobs), sum(st_info.values())))
+    except Exception as e:
+        print('sndtest_tts unavailable (%s); sound test will have no phrases' % (e,))
+
     # models (.emd offline-built)
     # 76 weapons: each gets its own mesh (no shared class placeholder) plus per-weapon
     # attachment anchors, so modules sit where they were authored for that gun.
@@ -2552,6 +2586,7 @@ def main():
         'city_block':           dict(sky='tex/sky_dusk.etx',   fog_start=110.0, fog_end=900.0),
         'forest_mountain':      dict(sky='tex/sky_forest.etx', fog_start=55.0, fog_end=430.0),
         'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
+        'snd_test':             dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
     }
     def build_level(fname, name, desc, sky, fog, flags, builder):
         DECOS.clear()
@@ -2587,6 +2622,7 @@ def main():
     build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
     build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
     build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
+    build_level('snd_test','Тест 3D-звука','Скриптовый тестовый уровень: 18 направлений, орбита, Доплер',0x0d1014,0x0d1014,0, level_snd_test)
 
     # pack custom archive .epk
     entries = []

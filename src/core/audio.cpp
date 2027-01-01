@@ -189,6 +189,9 @@ bool AudioEngine::init(const std::string& dataDir) {
 }
 
 bool AudioEngine::load(const std::string& name, bool quiet) {
+    // An empty name would resolve to the data directory itself (ifstream on a directory
+    // throws on some standard libraries), and it can never name a sound anyway.
+    if (name.empty()) return false;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (sounds_.count(name)) return true;
@@ -250,6 +253,14 @@ bool AudioEngine::load(const std::string& name, bool quiet) {
         sounds_[name] = std::move(s);
     }
     return true;
+}
+
+float AudioEngine::soundDuration(const std::string& name) {
+    if (!has(name)) return 0.0f;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = sounds_.find(name);
+    if (it == sounds_.end() || it->second.mono.empty() || it->second.sampleRate == 0) return 0.0f;
+    return float(it->second.mono.size()) / float(it->second.sampleRate);
 }
 
 bool AudioEngine::has(const std::string& name) {
@@ -346,6 +357,12 @@ void AudioEngine::stopVoice(int id) {
     for (auto it = voices_.begin(); it != voices_.end(); ++it) {
         if (it->id == id) { voices_.erase(it); return; }
     }
+}
+
+float AudioEngine::voiceDoppler(int id) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (const auto& v : voices_) if (v.id == id) return v.dopplerCur;
+    return 1.0f;
 }
 
 void AudioEngine::stopAll() {

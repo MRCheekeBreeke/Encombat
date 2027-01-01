@@ -109,6 +109,11 @@ public:
     void update(float dt);
     size_t voiceCount() const { std::lock_guard<std::mutex> lk(mtx_); return voices_.size(); }
     size_t soundCount() const { std::lock_guard<std::mutex> lk(mtx_); return sounds_.size(); }
+    // Diagnostics for tests/console: smoothed Doppler factor of a voice (1 if unknown).
+    float voiceDoppler(int id) const;
+    // Length of a loaded sound in seconds (loads on demand; 0 when the asset is missing).
+    // Used by the scripted sound test to pace its timeline.
+    float soundDuration(const std::string& name);
     const std::string& dataDir() const { return dataDir_; }
     // Mix n frames of stereo int16 (advances the voices; used by the device thread and tests)
     void mix(int16_t* out, int frames);

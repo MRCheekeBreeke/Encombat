@@ -614,9 +614,9 @@ int main(int argc, char** argv) {
         game.startMap("proving_ground");
     }
 
-    // 8. All 5 maps load and render
+    // 8. All 6 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);
-    check(maps.size() == 5, "5 level files present");
+    check(maps.size() == 6, "6 level files present");
     for (auto& m : maps) {
         bool ok = game.startMap(m);
         check(ok, "load map " + m);
@@ -751,6 +751,134 @@ int main(int argc, char** argv) {
     game.input().endFrame();
     check(game.player().pitch < 0.0f && game.player().camera().forward().y < 0.0f,
           "mouse down looks down");
+
+    // 8d. Scripted 3D-sound test level (`snd_test`): a closed room, no weapon, no HUD, no
+    //     ambience; a fixed timeline speaks 18 directions around the listener, orbits a
+    //     loop source (pan sweep + Doppler) and speaks the closing line before leaving
+    //     the level for the menu.
+    {
+        game.showMenu(enc::MenuScreen::SpecOps);
+        check(game.startMap("snd_test") && game.soundTest(), "snd_test starts the scripted sound test");
+        check(game.world().level().boxes.size() == 6 && game.world().level().props.empty() &&
+              game.world().level().decos.empty() && game.world().level().weapons.empty() &&
+              game.world().level().targets.empty(), "snd_test is an empty closed box (6 walls, nothing else)");
+        check(!game.player().active() && !game.player().hasWeapon[0] && !game.player().hasWeapon[1],
+              "sound test issues no weapon");
+        check(!game.hud().visible(), "sound test hides the HUD");
+        check(game.ambSound_.empty() && enc::g_audio->voiceCount() == 0,
+              "sound test has no ambience bed and starts silent");
+        check(game.soundTestCueCount() == 19, "sound test schedules 18 directions + closing line");
+        check(enc::g_audio->load("snd/sndtest_00_front.ews") && enc::g_audio->load("snd/sndtest_orbit.ews") &&
+              enc::g_audio->load("snd/sndtest_18_done.ews"),
+              "sound test phrases + orbit tone decode from the archive");
+        // The listener is pinned to the spawn eye and cannot walk away.
+        game.player().yaw = 0.0f; game.player().pitch = 0.0f;
+        const enc::Vec3 eye = game.world().spawnPos(0);
+        game.input().pressKey(enc::Key::W);
+        for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
+        game.input().releaseKey(enc::Key::W);
+        game.input().endFrame();
+        check(glm::length(game.player().camera().pos - eye) < 0.05f,
+              "sound test listener stays on the spawn point while W is held");
+        // --- direction cues fire in order, each on the sphere in the direction it names ---
+        // Listener space -> world: the spawn faces -Z at yaw 0, so right = +X, forward = -Z.
+        auto expectDir = [&](int cue, enc::Vec3 d) {
+            // advance until the cue is due
+            int guard = 0;
+            while (game.soundTestCue() != cue && guard++ < 4000) game.tick(1.0f / 120.0f);
+            enc::Vec3 rel = game.soundTestSource() - eye;
+            float dist = glm::length(rel);
+            enc::Vec3 want = glm::normalize(enc::Vec3(d.x, d.y, -d.z));
+            return game.soundTestCue() == cue && std::abs(dist - 4.5f) < 0.05f &&
+                   glm::length(rel / dist - want) < 0.01f;
+        };
+        check(expectDir(0, enc::Vec3(0, 0, 1)), "cue 0 'Спереди' plays 4.5 m ahead (-Z)");
+        check(game.soundTestLabel() == "Спереди", "cue 0 caption matches the spoken direction");
+        check(expectDir(1, enc::Vec3(1, 0, 1)), "cue 1 'Справа-спереди' at +X/-Z");
+        check(expectDir(2, enc::Vec3(1, 0, 0)), "cue 2 'Справа' at +X");
+        {
+            // End-to-end: the spoken cue that just fired is a real spatial voice - mix a few
+            // blocks and the right ear must carry clearly more energy than the left one.
+            std::vector<int16_t> blk(1024 * 2);
+            double eL = 0, eR = 0;
+            for (int b = 0; b < 5; ++b) {
+                enc::g_audio->mix(blk.data(), 1024);
+                for (int i = 0; i < 1024; ++i) {
+                    eL += double(blk[i * 2]) * blk[i * 2];
+                    eR += double(blk[i * 2 + 1]) * blk[i * 2 + 1];
+                }
+            }
+            check(eR > 4.0 * eL && eR > 1e5, "the 'Справа' voice is mixed louder in the right ear");
+            game.render();
+            r.screenshot(shotDir + "/snd_test_cue_right.png");
+        }
+        check(expectDir(3, enc::Vec3(1, 1, 0)), "cue 3 'Справа-сверху' up and right");
+        check(expectDir(4, enc::Vec3(1, -1, 0)), "cue 4 'Справа-снизу' down and right");
+        check(expectDir(5, enc::Vec3(1, 0, -1)), "cue 5 'Справа-сзади' at +X/+Z");
+        check(expectDir(6, enc::Vec3(0, 0, -1)), "cue 6 'Сзади' behind (+Z)");
+        check(expectDir(7, enc::Vec3(-1, 0, -1)), "cue 7 'Слева-сзади' at -X/+Z");
+        check(expectDir(8, enc::Vec3(-1, 0, 0)), "cue 8 'Слева' at -X");
+        check(expectDir(12, enc::Vec3(0, 1, 1)), "cue 12 'Спереди-сверху' up and ahead");
+        check(expectDir(16, enc::Vec3(0, 1, 0)), "cue 16 'Сверху' straight up");
+        check(expectDir(17, enc::Vec3(0, -1, 0)), "cue 17 'Снизу' straight down");
+        // The spatial result of a cue: 'right' must pan right with a negative ITD, 'back'
+        // must be duller than 'front', 'left' pan left with a positive ITD.
+        auto probeAt = [&](enc::Vec3 d) { return enc::g_audio->probe3D(eye + d * 4.5f); };
+        auto PL = probeAt(enc::Vec3(-4.5f, 0, 0));
+        auto PR = probeAt(enc::Vec3(4.5f, 0, 0));
+        auto PF = probeAt(enc::Vec3(0, 0, -4.5f));
+        auto PB = probeAt(enc::Vec3(0, 0, 4.5f));
+        check(PR.panR > 0.9f && PR.itdMs < -0.4f && PL.panL > 0.9f && PL.itdMs > 0.4f,
+              "sound test cues land on the correct side (pan + ITD)");
+        check(PB.lpL < PF.lpL && PB.gain < PF.gain, "sound test rear cue is duller/quieter than the front one");
+        // --- orbit phase: a looping voice that sweeps the pan and shifts pitch (Doppler) ---
+        int guard = 0;
+        while (game.soundTestPhase() != 1 && guard++ < 20000) game.tick(1.0f / 120.0f);
+        check(game.soundTestPhase() == 1 && game.soundTestOrbitVoice() != 0,
+              "sound test reaches the orbit phase with a live loop voice");
+        int voice = game.soundTestOrbitVoice();
+        check(enc::g_audio->voiceCount() >= 1, "orbit voice is in the mixer");
+        float dopMin = 9.0f, dopMax = 0.0f, panMin = 9.0f, panMax = -1.0f;
+        float voiceDopMin = 9.0f, voiceDopMax = 0.0f;
+        bool voiceAlive = false;
+        // 1100 ticks at 1/120 s = 9.2 s > 7 laps of the 1.3 s orbit.
+        for (int i = 0; i < 1100 && game.soundTestPhase() == 1; ++i) {
+            game.tick(1.0f / 120.0f);
+            // The voice is only re-evaluated inside mix(): drive the mixer a block per tick
+            // so its smoothed parameters (gain/pan/ITD/Doppler) actually advance.
+            std::vector<int16_t> blk(256 * 2);
+            enc::g_audio->mix(blk.data(), 256);
+            float vd = enc::g_audio->voiceDoppler(voice);
+            if (vd != 1.0f) voiceAlive = true;
+            voiceDopMin = std::min(voiceDopMin, vd); voiceDopMax = std::max(voiceDopMax, vd);
+            auto p = enc::g_audio->probe3D(game.soundTestSource(), game.soundTestSourceVel());
+            dopMin = std::min(dopMin, p.doppler); dopMax = std::max(dopMax, p.doppler);
+            panMin = std::min(panMin, p.panR); panMax = std::max(panMax, p.panR);
+        }
+        check(voiceAlive, "orbit voice handle stays valid while orbiting");
+        check(panMax - panMin > 0.8f, "orbit sweeps the panorama across the full width");
+        check(dopMin < 0.97f && dopMax > 1.03f, "orbit pitch swings with Doppler (closing vs receding)");
+        check(voiceDopMin < 0.98f && voiceDopMax > 1.02f,
+              "the orbiting mixer voice itself carries the Doppler shift");
+        // --- closing line then return to the menu ---
+        guard = 0;
+        while (game.soundTestPhase() == 1 && guard++ < 4000) game.tick(1.0f / 120.0f);
+        check(game.soundTestPhase() == 2 || game.soundTestPhase() == 3, "orbit phase ends at the closing line");
+        game.render();
+        r.screenshot(shotDir + "/snd_test_phase_orbit.png");
+        guard = 0;
+        while (game.inGame() && guard++ < 8000) game.tick(1.0f / 120.0f);
+        check(!game.inGame() && !game.world().loaded(), "sound test leaves the level when it finishes");
+        check(game.menus().screen() == enc::MenuScreen::SpecOps,
+              "sound test returns to the menu it was launched from");
+        check(!game.soundTest() && enc::g_audio->voiceCount() == 0, "sound test state and voices are cleared");
+        // A normal map after the test: HUD is back, the kit is back, ambience plays again.
+        check(game.startMap("proving_ground") && !game.soundTest(), "normal map still starts after the sound test");
+        check(game.hud().visible() && game.player().active() != nullptr,
+              "normal map restores the HUD and the starting kit after the sound test");
+        for (int i = 0; i < 20; ++i) game.tick(1.0f / 60.0f);   // ambTimer_ = 0.2 s
+        check(enc::g_audio->voiceCount() > 0, "normal map ambience resumes after the sound test");
+    }
 
     // 9. Audio
     check(enc::g_audio->soundCount() >= 6 || game.console().execute("dump_audio " + shotDir + "/mix.wav").find("wrote") != std::string::npos,

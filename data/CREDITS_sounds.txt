@@ -43,3 +43,18 @@ All sounds were resampled to 44.1 kHz mono 16-bit, trimmed and level-matched by
 tools/sound_src.py; no oscillator synthesis is used for any shipped sound. The legacy
 DSP generator in tools/make_assets.py remains only as a fallback for names the recording
 catalogue does not cover and is not used for any sound in this build.
+
+----------------------------------------------------------------------------------------
+3D-sound test level (`snd_test`)
+----------------------------------------------------------------------------------------
+
+The 19 spoken phrases of the sound test (18 direction names + "Тест завершён") are
+synthesised speech, not recordings: the neural-TTS voice of the narration tool was
+rendered to data/snd/tts/*.wav (Russian, one file per pair of phrases), the takes were
+cut into single phrases, trimmed, level-matched and packed as .ews by
+tools/sndtest_tts.py.  The orbiting test tone (sndtest_orbit.ews) is a pure synthesiser
+tone built in the same tool (six harmonic partials, seamless 2 s loop, no recording).
+
+  * Phrases: data/snd/tts/p01.wav .. p10.wav -> snd/sndtest_00_front.ews .. 
+    snd/sndtest_18_done.ews (mono, 22.05 kHz, 16-bit PCM, deflate)
+  * Orbit tone: synthesised, mono 22.05 kHz, 16-bit PCM, deflate
