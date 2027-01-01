@@ -4,7 +4,7 @@
 
 Encombat — один исполняемый движок (`src/core/*.cpp` + `*.hpp`, 50 файлов, 20 729 строк; весь `src/` — 22 957) и три
 тонких входа: клиент (`src/app_main.cpp`), сервер (`src/server_main.cpp`), тесты
-(`src/tests.cpp`, 1913 строк). Никаких сторонних SDK: OpenGL 3.3 объявлен руками
+(`src/tests.cpp`, 2248 строк). Никаких сторонних SDK: OpenGL 3.3 объявлен руками
 (`third_party/gl_api.cpp` + `third_party/gl_headless/GL/gl.h` для сборки без GL), Lua 5.4
 (onelua), glm, miniz (deflate), minimp3, stb_image / stb_image_write / stb_truetype — всё
 лежит в `third_party/`.
@@ -14,7 +14,7 @@ src/
   main.cpp, main.hpp        main(): разбор аргументов, runClientApp(), runDedicatedServer()
   app_main.cpp              main() клиента → runClientApp(...)
   server_main.cpp           main() сервера → runDedicatedServer(...)
-  tests.cpp                 автономный набор проверок (398)
+  tests.cpp                 автономный набор проверок (456)
   core/
     common.hpp              Vec3/Mat4/Quat/Color (на glm), clampf/lerpf/randf, split/trim/lower
     globals.hpp/.cpp        «глобальные» указатели подсистем (g_renderer, g_audio, g_physics,

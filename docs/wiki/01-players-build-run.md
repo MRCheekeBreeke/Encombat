@@ -7,7 +7,7 @@
 ```bash
 make -j4                                   # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data    # пересобрать ассеты, уровни, assets.epk (~150 с)
-./build/encombat_tests --data data         # 398 проверок, ~9 с
+./build/encombat_tests --data data         # 456 проверок, ~10 с
 ./build/encombat --data data               # игра
 ```
 

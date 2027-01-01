@@ -102,13 +102,56 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYUP: {
+            // Every key mapped on WM_KEYDOWN must also be released here.  The old table
+            // only knew letters, Shift, Ctrl and Alt, so Space (jump / noclip rise), Enter,
+            // Tab, the arrows, F-keys and the console punctuation stayed "held down" forever
+            // once pressed: after opening the console with ` and typing a command with a
+            // space, the player rose to the ceiling in noclip, could not stop jumping, and
+            // Esc/Enter kept re-triggering menu actions.
             Key k = Key::Unknown;
             switch (wp) {
+                case VK_ESCAPE: k = Key::Escape; break;
+                case VK_RETURN: k = Key::Enter; break;
+                case VK_TAB: k = Key::Tab; break;
+                case VK_BACK: k = Key::Backspace; break;
+                case VK_SPACE: k = Key::Space; break;
+                case VK_RIGHT: k = Key::Right; break;
+                case VK_LEFT: k = Key::Left; break;
+                case VK_DOWN: k = Key::Down; break;
+                case VK_UP: k = Key::Up; break;
+                case VK_HOME: k = Key::Home; break;
+                case VK_END: k = Key::End; break;
+                case VK_DELETE: k = Key::Delete; break;
+                case VK_PRIOR: k = Key::PageUp; break;
+                case VK_NEXT: k = Key::PageDown; break;
+                case VK_F1: k = Key::F1; break; case VK_F2: k = Key::F2; break;
+                case VK_F3: k = Key::F3; break; case VK_F4: k = Key::F4; break;
+                case VK_F5: k = Key::F5; break; case VK_F6: k = Key::F6; break;
+                case VK_F7: k = Key::F7; break; case VK_F8: k = Key::F8; break;
+                case VK_F9: k = Key::F9; break; case VK_F10: k = Key::F10; break;
+                case VK_F11: k = Key::F11; break; case VK_F12: k = Key::F12; break;
                 case VK_SHIFT: k = Key::Shift; break;
                 case VK_LCONTROL: k = Key::CtrlLeft; break;
                 case VK_RCONTROL: k = Key::CtrlRight; break;
                 case VK_CONTROL: k = Key::Ctrl; break;
                 case VK_MENU: k = Key::Alt; break;
+                case VK_OEM_3: k = Key::Grave; break;
+                case VK_OEM_MINUS: k = Key::Minus; break;
+                case VK_OEM_PLUS: k = Key::Equal; break;
+                case VK_OEM_4: k = Key::BracketLeft; break;
+                case VK_OEM_6: k = Key::BracketRight; break;
+                case VK_OEM_5: k = Key::Backslash; break;
+                case VK_OEM_1: k = Key::Semicolon; break;
+                case VK_OEM_7: k = Key::Apostrophe; break;
+                case VK_OEM_COMMA: k = Key::Comma; break;
+                case VK_OEM_PERIOD: k = Key::Period; break;
+                case VK_OEM_2: k = Key::Slash; break;
+                case VK_CAPITAL: k = Key::CapsLock; break;
+                case '1': k = Key::Num1; break; case '2': k = Key::Num2; break;
+                case '3': k = Key::Num3; break; case '4': k = Key::Num4; break;
+                case '5': k = Key::Num5; break; case '6': k = Key::Num6; break;
+                case '7': k = Key::Num7; break; case '8': k = Key::Num8; break;
+                case '9': k = Key::Num9; break; case '0': k = Key::Num0; break;
                 default: if (wp >= 'A' && wp <= 'Z') k = (Key)((int)Key::A + (wp - 'A')); break;
             }
             if (k != Key::Unknown) {
@@ -160,8 +203,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
             // Alt-tab / UAC / other window: drop capture so the cursor is usable again;
-            // the game loop re-captures on the next click inside the viewport.
+            // the game loop re-captures on the next click inside the viewport.  Also release
+            // every held key: the system does not deliver the matching WM_KEYUPs to a window
+            // that lost focus, so a key held at the moment of the switch stayed "down"
+            // forever (Space held -> the player kept rising in noclip and could not stop).
             if (w->mouseCaptured()) w->setMouseCaptured(false);
+            w->input().clear();
             break;
         case WM_SETCURSOR: {
             if (LOWORD(lp) == HTCLIENT) {
@@ -373,6 +420,36 @@ void Window::applyDisplayModeWin32(DisplayMode m) {
 #endif
 }
 
+#if defined(ENCOMBAT_X11)
+// X11 KeySym -> engine Key.  Shared by KeyPress and KeyRelease so both directions of a
+// key map identically (a key that is pressed can always be released).
+static Key mapX11Key(KeySym ks) {
+    if (ks == XK_Escape) return Key::Escape;
+    if (ks == XK_Return) return Key::Enter;
+    if (ks == XK_Tab) return Key::Tab;
+    if (ks == XK_BackSpace) return Key::Backspace;
+    if (ks == XK_space) return Key::Space;
+    if (ks == XK_Right) return Key::Right;
+    if (ks == XK_Left) return Key::Left;
+    if (ks == XK_Down) return Key::Down;
+    if (ks == XK_Up) return Key::Up;
+    if (ks == XK_Shift_L || ks == XK_Shift_R) return Key::Shift;
+    if (ks == XK_Control_L || ks == XK_Control_R) return Key::CtrlLeft;
+    if (ks == XK_Alt_L || ks == XK_Alt_R) return Key::Alt;
+    if (ks == XK_grave) return Key::Grave;
+    if (ks == XK_Delete) return Key::Delete;
+    if (ks == XK_Home) return Key::Home;
+    if (ks == XK_End) return Key::End;
+    if (ks == XK_Insert) return Key::Insert;
+    if (ks == XK_Page_Up) return Key::PageUp;
+    if (ks == XK_Page_Down) return Key::PageDown;
+    if (ks >= XK_0 && ks <= XK_9) return (Key)((int)Key::Num0 + (ks - XK_0));
+    if (ks >= XK_a && ks <= XK_z) return (Key)((int)Key::A + (ks - XK_a));
+    if (ks >= XK_A && ks <= XK_Z) return (Key)((int)Key::A + (ks - XK_A));
+    return Key::Unknown;
+}
+#endif
+
 void Window::applyDisplayModeX11(DisplayMode m) {
 #if defined(ENCOMBAT_X11)
     if (!handle_ || !ctx_) return;
@@ -461,40 +538,13 @@ bool Window::pollEvents() {
             int nch = XLookupString(&ev.xkey, ch, sizeof(ch), nullptr, nullptr);
             if (nch > 0 && (unsigned char)ch[0] >= 32 && (unsigned char)ch[0] < 127)
                 input_.pushText(std::string(ch, nch));
-            KeySym ks = XLookupKeysym(&ev.xkey, 0);
-            Key k = Key::Unknown;
-            if (ks == XK_Escape) k = Key::Escape;
-            else if (ks == XK_Return) k = Key::Enter;
-            else if (ks == XK_Tab) k = Key::Tab;
-            else if (ks == XK_BackSpace) k = Key::Backspace;
-            else if (ks == XK_space) k = Key::Space;
-            else if (ks == XK_Right) k = Key::Right;
-            else if (ks == XK_Left) k = Key::Left;
-            else if (ks == XK_Down) k = Key::Down;
-            else if (ks == XK_Up) k = Key::Up;
-            else if (ks == XK_Shift_L || ks == XK_Shift_R) k = Key::Shift;
-            else if (ks == XK_Control_L || ks == XK_Control_R) k = Key::Ctrl;
-            else if (ks == XK_Alt_L || ks == XK_Alt_R) k = Key::Alt;
-            else if (ks == XK_grave) k = Key::Grave;
-            else if (ks == XK_Delete) k = Key::Delete;
-            else if (ks == XK_Home) k = Key::Home;
-            else if (ks == XK_End) k = Key::End;
-            else if (ks == XK_Insert) k = Key::Insert;
-            else if (ks == XK_Page_Up) k = Key::PageUp;
-            else if (ks == XK_Page_Down) k = Key::PageDown;
-            else if (ks == XK_Left) k = Key::Left;
-            else if (ks == XK_Right) k = Key::Right;
-            else if (ks >= XK_0 && ks <= XK_9) k = (Key)((int)Key::Num0 + (ks - XK_0));
-            else if (ks >= XK_a && ks <= XK_z) k = (Key)((int)Key::A + (ks - XK_a));
-            else if (ks >= XK_A && ks <= XK_Z) k = (Key)((int)Key::A + (ks - XK_A));
+            Key k = mapX11Key(XLookupKeysym(&ev.xkey, 0));
             if (k != Key::Unknown) input_.pressKey(k);
         } else if (ev.type == KeyRelease) {
-            KeySym ks = XLookupKeysym(&ev.xkey, 0);
-            Key k = Key::Unknown;
-            if (ks >= XK_a && ks <= XK_z) k = (Key)((int)Key::A + (ks - XK_a));
-            else if (ks >= XK_A && ks <= XK_Z) k = (Key)((int)Key::A + (ks - XK_A));
-            else if (ks == XK_Shift_L || ks == XK_Shift_R) k = Key::Shift;
-            else if (ks == XK_Control_L || ks == XK_Control_R) k = Key::Ctrl;
+            // The release table must cover everything the press table maps: previously
+            // only letters/Shift/Ctrl were released, so Space stayed held forever after
+            // a console command (noclip then rose on its own) and Enter/Esc/Tab re-fired.
+            Key k = mapX11Key(XLookupKeysym(&ev.xkey, 0));
             if (k != Key::Unknown) input_.releaseKey(k);
         } else if (ev.type == ButtonPress) {
             if (ev.xbutton.button == 1) input_.pressMouse(MouseBtn::Left);
@@ -510,6 +560,12 @@ bool Window::pollEvents() {
             input_.setMouse((float)ev.xmotion.x, (float)ev.xmotion.y);
         } else if (ev.type == ConfigureNotify) {
             onResize(ev.xconfigure.width, ev.xconfigure.height);
+        } else if (ev.type == FocusOut) {
+            // Losing focus (alt-tab, another window): the matching KeyRelease never arrives,
+            // so a key held at that moment would stay down forever.  Drop all held keys -
+            // this is the X11 counterpart of the WM_KILLFOCUS handler above (Space stuck
+            // down kept the player rising in noclip).
+            input_.clear();
         }
     }
     return !close_;

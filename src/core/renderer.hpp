@@ -74,6 +74,10 @@ public:
     // above the ground) that only darkens the pixels it covers (multiplicative blend, no
     // depth write). Two nested hulls give a soft penumbra edge.
     void drawShadowPoly3D(const Vec3* pts, int count, float strength);
+    // Convex ground polygon with a soft penumbra: a solid core at (1-strength) and a
+    // feather ring that fades to full brightness. Per-vertex darkness is interpolated by
+    // both rasterisers, so the edge is a gradient (no shadow map / FBO involved).
+    void pushShadowPoly(const Vec3* pts, int count, float strength, float feather = 0.45f);
     // Soft ground shadow cast by a box under the key light: a screen-space quad strip that
     // darkens pixels inside the projected silhouette (cheap contact shadow, no shadow maps).
     void drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength);
@@ -101,6 +105,11 @@ public:
     void beginShadowBatch();
     void flushShadowBatch();
     bool shadowBatchPending() const;
+    // Diagnostics for tests: number of shadow vertices queued and the darkness gradient
+    // they carry (min/max of the per-vertex shade).  A soft shadow has shade 1.0 on its
+    // feather ring and (1-strength) on the core, so max - min > 0.05.
+    int shadowBatchVertexCount() const { return int(shadowBatchCol_.size() / 3); }
+    void shadowBatchShadeRange(float& lo, float& hi) const;
     // Static geometry batch: while open, drawBox/drawBoxTex/drawBoxRot append their
     // world-space vertices into per-texture buckets instead of issuing a draw per face, and
     // flushGeoBatch() submits one draw per bucket. A city block has ~420 boxes (6 faces
@@ -265,7 +274,7 @@ private:
     const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
     struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
                  lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1,
-                 fogOn=-1, bumpMap=-1;
+                 fogOn=-1, bumpMap=-1, shadow=-1;
                  int lightCount=-1; int lightPos[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1};
                  int lightCol[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1}; } u3d_;
     // Point lights uploaded for the current frame (xyz position, w radius; colour already

@@ -92,7 +92,7 @@
 2027-01-01 11:45:16.453 [INFO] [client] [script] [lua] Encombat Lua 5.4 ready // 2082 protocols loaded
 2027-01-01 11:45:16.455 [INFO] [client] [weapons] arsenal: 76 weapons, 38 attachments
 2027-01-01 11:45:16.464 [INFO] [client] [console] registered 256 commands and 108 cvars
-2027-01-01 11:45:17.014 [INFO] [client] [render] archive loaded: data/assets.epk (328 entries)
+2027-01-01 11:45:17.014 [INFO] [client] [render] archive loaded: data/assets.epk (329 entries)
 2027-01-01 11:45:17.021 [INFO] [client] [audio] HRTF loaded: hrtf/sadie_ku100.ehrf (1982 directions, 48 taps, 13 elevations, norm gain 1.552058)
 2027-01-01 11:45:17.024 [INFO] [client] [render] renderer initialised (software framebuffer 1280x720)
 2027-01-01 11:45:17.161 [INFO] [client] [render] font loaded: data/fonts/russo-one.ttf glyphs=369

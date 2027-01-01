@@ -83,9 +83,9 @@ tools/
     | `snd_test.elvl` | Тест 3D-звука | `sky_day` | 90…760 | — | `snd_test.lua` |
 
     `night_proving_ground` — **оверлей** (флаг 3 = ночь + ПНВ, `depends=['proving_ground']`):
-    собственных боксов у него 112, движок накладывает их на базу (см.
-    [11](11-devs-formats.md), `applyOverlay`). Полигон получает все 76 оружий на стендах
-    (`[-28+col*10, 1.42+(row//4)*0.4, 20+(row%4)*1.4]`, 6 в ряд). `bounds` карты считаются
+    собственных боксов у него 2 (база `proving_ground` — 110), движок накладывает их на базу (см.
+    [11](11-devs-formats.md), `applyOverlay`). Полигон получает все 76 оружий на столах-витринах
+    на шести столах-витринах (`[-28+col*10, 1.9, 20+(row%4)*1.4]`, по 13 на стол; полка стола 3.6×6.6 м на y=1.42). `bounds` карты считаются
     из её боксов (`level_bounds`). Декор леса/базы — в `DECOS` (деревья, камни, машины).
 11. **Упаковка `data/assets.epk`** (`ENCPAK1\0`, см. [11](11-devs-formats.md), §1):
     каждая запись сортируется по имени, `zlib.compress(blob, 9)`; если сжатие не меньше
@@ -103,8 +103,8 @@ tools/
 sounds built from recordings: 58 / 80        # 58 записей + 22 синтезированных шага step_*
 sound-test phrases: 20 (… s total)            # 19 фраз + sndtest_orbit.ews
 HRTF: 1982 directions, 48 taps, norm 1.552 (396458 bytes)   # в архиве: 322321 Б
-packed 328 resources -> …/data/assets.epk 20901855 bytes
-levels: {'proving_ground': (110, 7, 'flat', 1), …}
+packed 329 resources -> …/data/assets.epk 21028397 bytes
+levels: {'proving_ground': (110, 7, 'flat', 526), …}
 ```
 
 Как получается **100 `.ews`** в архиве: `_catalog()` даёт 80 имён (58 с записями +
@@ -220,9 +220,9 @@ KU100, University of York, Apache-2.0). Инструмент: читает ле�
 
 ## 10. Что проверить после правки инструментов
 
-1. `python3 tools/make_assets.py --out data` — должен закончиться `packed 328 resources`,
+1. `python3 tools/make_assets.py --out data` — должен закончиться `packed 329 resources`,
    `weapons defined: 76` (ассерт), без `missing texture source`.
 2. `git status data/` — перегенерированный `assets.epk` ~20.9 МБ и `maps/*.elvl`; если
    менялись только тексты — не перегенерируйте архив зря (см. `git checkout -- data`).
-3. `make test` → `398/398 checks passed` (в частности `load map snd_test`, HRTF, оружие,
+3. `make test` → `456/456 checks passed` (в частности `load map snd_test`, HRTF, оружие,
    модели, уровни — все опираются на содержимое архива).

@@ -999,6 +999,14 @@ RigidBody& PhysicsWorld::addBody(const RigidBody& b) {
     if (r.kind == BodyKind::Static) { r.dynamic = false; r.invMass = 0; r.invInertiaLocal = Mat3(0.0f); r.invInertia = r.invInertiaLocal; }
     else r.updateInertia();
     if (r.shape == BodyShape::Cylinder) r.radius = std::max(r.radius, std::max(r.halfExtents.x, r.halfExtents.z));
+    // Every body gets a unique (ownerKind, ownerId) handle unless the caller already set
+    // one explicitly.  Map props used to leave both at 0, so bodyById(0,0) always returned
+    // the FIRST prop and an impact decal bound to a barrel stuck to the wrong object.
+    if (r.ownerKind == 0 && r.ownerId == 0) {
+        uint32_t id = uint32_t(r.id) + 1u;
+        while (bodyById(id, 0)) ++id;
+        r.ownerId = id;
+    }
     return r;
 }
 
@@ -2048,9 +2056,16 @@ bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height,
     float segMinY = foot.y + r;
     float segMaxY = foot.y + height - r;
     if (segMaxY < segMinY) { float mid = foot.y + height * 0.5f; segMinY = segMaxY = mid; }
+    // The capsule is the axis segment swept by radius r, so its bounding box spans the
+    // WHOLE capsule: [foot.y, foot.y + height] in Y, not just the axis segment
+    // [foot.y + r, foot.y + height - r].  With the segment range as the query box, a
+    // surface under the feet (a car roof at foot.y, a boulder top) was outside the query,
+    // the mesh instance was rejected by its box test, and the capsule fell through the
+    // very thing it was standing on; it only got pushed back once its axis dropped below
+    // the roof, teleporting between "in the roof" and "on the roof" every few frames.
     AABB q;
-    q.min = Vec3(foot.x - r, segMinY, foot.z - r);
-    q.max = Vec3(foot.x + r, segMaxY, foot.z + r);
+    q.min = Vec3(foot.x - r, foot.y, foot.z - r);
+    q.max = Vec3(foot.x + r, foot.y + height, foot.z + r);
     std::vector<int> cand;
     gridQueryMeshes(q, cand);
     bool hitAny = false;
@@ -2075,14 +2090,35 @@ bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height,
             Vec3 cs, ct;
             float d = closestSegmentTriangle(l0, l1, a, b, c, cs, ct);
             if (d >= rLocal || d >= bestD) continue;
-            // push in world space: from the triangle towards the capsule axis point
+            // Push in world space.  The direction must come from the triangle's authored
+            // outward normal, not from "triangle -> capsule axis point": when the axis is
+            // INSIDE a closed mesh (a car cabin, a trunk, a boulder) the closest triangle
+            // can be behind the point, so "away from the triangle" pushed the capsule
+            // deeper inside - the player got stuck in / spat out of the model.  The signed
+            // distance along the outward normal tells which side the capsule is on, and an
+            // interior point is pushed out through the nearest face by (r + d).
+            const Vec3 nL = sm.mesh->triNormals[size_t(ti)];
+            const Mat3 N3 = glm::transpose(glm::inverse(Mat3(sm.xform)));
+            Vec3 nW = N3 * nL;
+            float nl = glm::length(nW);
+            nW = nl > 1e-6f ? nW / nl : Vec3(0, 1, 0);
             Vec3 ws = Vec3(sm.xform * Vec4(cs, 1.0f));
             Vec3 wt = Vec3(sm.xform * Vec4(ct, 1.0f));
-            Vec3 dir = ws - wt;
-            float dl = glm::length(dir);
-            dir = dl > 1e-6f ? dir / dl : Vec3(0, 1, 0);
+            Vec3 delta = ws - wt;
+            float dl = glm::length(delta);
+            const float sd = glm::dot(delta, nW);
+            Vec3 dir;
+            float amount;
+            if (sd < 0.0f) {
+                // The axis is behind the outward face: the capsule is inside the solid.
+                dir = nW;
+                amount = r - d + 2.0f * d;         // r + d: clear the face and the radius
+            } else {
+                dir = dl > 1e-6f ? delta / dl : nW;
+                amount = r - d;
+            }
             bestD = d;
-            push = dir * ((r - d) + 1e-4f);
+            push = dir * (amount + 1e-4f);
             hitAny = true;
         }
     }

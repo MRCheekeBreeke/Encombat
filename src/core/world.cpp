@@ -440,8 +440,14 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
                     if (auto mesh = sharedTriMesh(pr.model))
                         g_physics->addStaticMesh(mesh, pr.pos, 0.0f, 1.0f, "propmesh", pr.material);
                 }
+                // A STATIC prop's collision lives in the static geometry above, so its
+                // proxy body must not collide a second time.  A DYNAMIC prop (barrels,
+                // crates on the proving ground) has no static geometry: its own body IS
+                // the collider.  Clearing collidesBodies for dynamic props dropped them
+                // out of raycastBodies() and out of every body/body pair - the barrels
+                // became intangible (no bullet hit, no push, no collision with the player).
+                rb.collidesBodies = false;
             }
-            rb.collidesBodies = false;      // collision comes from the static geometry above
             g_physics->addBody(rb);
         }
         // Decorative models: trees collide with their trunks, boulders, logs, vehicles,
@@ -609,22 +615,13 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
                   t.hit ? Color(0,0,0) : Color(0.85f, 0.15f, 0.1f));
         (void)i;
     }
-    // Contact shadows: emitted last so they multiply over the floor, buildings and props
-    // already drawn in this pass and never get overdrawn by the geometry they belong to.
+    // Contact shadows for the scenery: trees, bushes, lamps and watchtowers get a soft
+    // blob on the ground at their base.  Solid level boxes are NOT given a box blob here
+    // any more - Game::renderSunShadows() projects their real silhouette along the sun
+    // direction, and drawing both double-darkened every box (a hard slab plus a soft hull
+    // on top of it), which is what made the shadows look like flat black tiles.
     r.beginShadowBatch();
     const float shadowRange = 90.0f;
-    for (auto& b : level_.boxes) {
-        if (!b.visible || !b.solid) continue;
-        if (b.size.y < 1.2f || b.size.y > 60.0f) continue;
-        if (std::max(b.size.x, b.size.z) > 40.0f) continue;
-        float ground = b.pos.y - b.size.y * 0.5f;
-        if (ground > 2.5f || ground < -2.0f) continue;
-        Vec3 toCam = b.pos - cam.pos;
-        if (glm::dot(toCam, toCam) > shadowRange * shadowRange) continue;
-        float area = b.size.x * b.size.z;
-        float k = std::min(0.55f, 0.22f + b.size.y * 0.045f + area * 0.004f);
-        r.drawBoxGroundShadow(b.pos, b.size, b.yaw, k);
-    }
     // Trees, lamps and towers get a soft blob instead of a box shadow. The blob sits on the
     // ground at the object's base (the old code offset it up by half the object height,
     // which floated the shadow in mid-air and let it bleed onto walls and roofs).
@@ -792,6 +789,46 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
                 resolved += push;
                 any = true; collided = true;
             }
+        }
+        // Dynamic bodies (the proving-ground barrels, dropped weapons, crates): the player
+        // is a solid capsule, so he must not walk THROUGH them - he pushes them and they
+        // push him.  There was no player-vs-body code at all: the barrels were reachable by
+        // a bullet (raycastBodies) but the player passed straight through, which is why the
+        // barrels felt intangible.  The light body is shoved away, the capsule is pushed out
+        // by the part of the overlap the body did not absorb (a heavy body acts as a wall,
+        // a light one gives way and the player barely slows).
+        for (auto& rb : g_physics->bodiesMut()) {
+            if (!rb.dynamic) continue;
+            if (!rb.collidesBodies) continue;
+            // Cheap reject by the body's bounding sphere.
+            Vec3 c = rb.com();
+            float rad = rb.supportRadius();
+            float dx = c.x - resolved.x, dz = c.z - resolved.z;
+            if (dx * dx + dz * dz > (rad + radius) * (rad + radius)) continue;
+            if (c.y + rad < resolved.y || c.y - rad > resolved.y + height) continue;
+            AABB bb{c - rb.worldHalfExtents(), c + rb.worldHalfExtents()};
+            Vec3 push;
+            if (!capsuleVsAABB(resolved, radius, height, bb, push)) continue;
+            // Shove the body along the push direction (the player's momentum is implicit:
+            // the contact is resolved every frame, so walking into a barrel keeps applying
+            // the impulse until it rolls/keeps clear).
+            const float pl = glm::length(push);
+            if (pl > 1e-5f && rb.mass > 0.01f) {
+                Vec3 dir = push / pl;
+                // The impulse is capped so a 12 kg barrel does not get launched by a walk:
+                // a heavy body only takes the share of the correction it can carry.
+                const float give = std::min(1.0f, 60.0f / std::max(1.0f, rb.mass));
+                g_physics->applyImpulseAt(rb, dir * (pl * rb.mass * 0.55f * give), c - dir * rad);
+            }
+            // The capsule keeps the remainder of the correction: a 12 kg barrel absorbs most
+            // of it (the player walks on), a static-like heavy body absorbs almost none.
+            const float absorb = std::min(0.85f, 9.0f / std::max(1.0f, rb.mass));
+            resolved += push * absorb;
+            // A sleeping body is solid too: walking into it wakes it instead of passing
+            // through (it used to be skipped entirely, so a barrel that had gone to sleep
+            // could be walked through while an awake one blocked).
+            if (rb.sleeping) { rb.sleeping = false; rb.sleepTimer = 0.0f; }
+            any = true; collided = true;
         }
         // Terrain: the capsule's feet may not sink below the ground. A steep slope pushes
         // the body out along the surface normal's horizontal part so it slides, not sticks.

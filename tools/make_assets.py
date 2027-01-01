@@ -1769,10 +1769,14 @@ def level_proving_ground():
         boxes.append(wall(x, 1.2, -25, 0.5, 2.4, 28, 'tex/concrete.etx', (0.6,0.6,0.6)))
     for x in (-18,-6,6,18):
         boxes.append(wall(x, 1.0, -8, 5, 2.0, 3, 'tex/crate.etx', (0.62,0.60,0.56), top='tex/wood_planks.etx'))
-    # weapon stands area (z=10..30)
+    # weapon display tables (z=19.4..25.8): one steel table per column, 3.4 x 6.4 m with
+    # an open top.  All 76 arsenal guns lie on those six tables in a 4x4 grid (z rows 1.6 m
+    # apart, sub-columns 0.8 m apart); the old layout had a single 1.2 m table at z=20 while
+    # the weapon grid reached z=24.2, so 58 of 76 guns spawned in mid-air, fell, and the
+    # heavy launchers (SPG-9M) then rocked on the floor for 12+ seconds.
     for x in (-28,-18,-8,2,12,22):
-        boxes.append(wall(x, 0.6, 20, 3.0, 1.2, 1.2, 'tex/metal.etx', (0.35,0.38,0.4)))
-        boxes.append(wall(x, 1.3, 20, 0.25, 1.4, 0.25, 'tex/metal.etx', (0.25,0.27,0.28)))
+        boxes.append(wall(x, 0.65, 22.6, 3.4, 1.30, 6.4, 'tex/metal.etx', (0.35,0.38,0.4)))
+        boxes.append(wall(x, 1.36, 22.6, 3.6, 0.12, 6.6, 'tex/metal.etx', (0.46,0.49,0.52)))
     # cover crates & obstacles
     for x,z in [(-30,0),(30,0),(-15,6),(15,6),(0,5),(-6,32),(6,32)]:
         boxes.append(wall(x,0.75,z,3,1.5,3,'tex/crate.etx',(0.75,0.65,0.5)))
@@ -2329,9 +2333,9 @@ def _panorama(out, name, sky, fog, seed=3):
 def make_fx_sprites(src_dir):
     """Offline-authored 2D sprite textures for particles, blood and targets."""
     N = 128
-    def emit(name, fn):
+    def emit(name, fn, force=False):
         p = os.path.join(src_dir, name)
-        if os.path.exists(p): return
+        if os.path.exists(p) and not force: return
         buf = bytearray(N*N*4)
         for y in range(N):
             for x in range(N):
@@ -2361,39 +2365,108 @@ def make_fx_sprites(src_dir):
         return (235,232,220,255)
     emit('target.png', target_fn)
     # Bullet-hole / surface-mark decals (deterministic procedural sprites, no photos needed).
+    # Every decal is a RADIAL sprite: alpha reaches EXACTLY zero well inside the quad (the
+    # old sprites touched the border with alpha ~100, so on a wall the quad's square edge was
+    # visible as a "2D square" patch; a radial falloff lets the quad lie on any surface).
+    def _n2(x, y, s=1.0):
+        # deterministic value noise (no RNG state, reproducible rebuilds)
+        return (math.sin(x * 12.9898 * s + y * 78.233 * s) * 43758.5453) % 1.0
+
     def hole_fn(u, v, x, y):
         d = math.sqrt(u*u + v*v)
         ang = math.atan2(v, u)
-        jag = 1.0 + 0.16*math.sin(ang*5 + 0.7) + 0.09*math.sin(ang*9)
-        edge = 0.78 * jag
-        if d < edge*0.55:
-            return (14, 13, 12, 255)
-        if d < edge:
-            k = (d - edge*0.55) / (edge*0.45)
-            c = 30 + 55*k
-            return (c, c*0.96, c*0.9, 255*(1.0 - 0.25*k))
-        if d < edge + 0.14:
-            k = 1.0 - (d - edge) / 0.14
-            return (120, 118, 112, 130*k)
+        # jagged (chipped) hole edge, with cracks reaching outward
+        jag = 1.0 + 0.13*math.sin(ang*5 + 0.7) + 0.07*math.sin(ang*9 + 0.3) + 0.04*math.sin(ang*17)
+        crack = 0.0
+        for k in range(7):
+            ca = k * 0.8976 + 0.35
+            da = abs(((ang - ca + math.pi) % (2*math.pi)) - math.pi)
+            if da < 0.055:
+                crack = max(crack, (1.0 - da / 0.055) * max(0.0, 1.0 - (d - 0.30) / 0.50))
+        core_edge = 0.27 * jag
+        if d < core_edge:
+            # the puncture itself: near-black with a faint inner lip
+            k = d / max(core_edge, 1e-4)
+            c = 9 + 16*k*k
+            return (c, c*0.96, c*0.90, 255)
+        # crushed / chipped rim, then a dust scuff fading radially to fully transparent
+        rim = 0.27 * jag + 0.22 * jag
+        if d < rim:
+            k = (d - core_edge) / max(rim - core_edge, 1e-4)     # 0 at hole, 1 at rim outer
+            scuff = 0.75 + 0.25 * _n2(x, y, 0.4)
+            c = 34 + 86 * k                                     # dark lip -> pale dust
+            a = 255 * (1.0 - 0.86 * k * k) * (0.70 + 0.30 * scuff)
+            # crack lines stay dark
+            if crack > 0.15:
+                c *= 1.0 - 0.55 * crack
+                a = max(a, 235 * crack)
+            return (c, c*0.97, c*0.92, a)
+        # outer halo: dust + cracks, alpha falls smoothly to 0 by d = 0.93 (quad is 1.0)
+        if d < 0.93:
+            k = 1.0 - (d - rim) / max(0.93 - rim, 1e-4)          # 1 at rim, 0 at the border
+            fade = k * k * (3.0 - 2.0 * k)
+            a = 96.0 * fade
+            c = 140.0 * (0.80 + 0.20 * _n2(x, y, 0.7))
+            if crack > 0.0:
+                a = max(a, 150.0 * crack * fade + 60.0 * crack)
+                c *= 1.0 - 0.5 * crack
+            return (c, c*0.98, c*0.93, a * (0.85 + 0.15 * _n2(x, y, 1.3)))
         return (0, 0, 0, 0)
-    emit('decal_hole.png', hole_fn)
-    def decal_material(base_r, base_g, base_b):
+    emit('decal_hole.png', hole_fn, force=True)
+
+    def decal_material(base_r, base_g, base_b, chip=0, metallic=False):
+        """Surface impact: a small dark pit, a chipped ring in the wall's own colour and a
+        soft radial dust halo (alpha 0 before the quad border)."""
         def fn(u, v, x, y):
             d = math.sqrt(u*u + v*v)
             ang = math.atan2(v, u)
-            jag = 1.0 + 0.14*math.sin(ang*4 + 1.1) + 0.08*math.sin(ang*7)
-            edge = max(0.0, 0.80 * jag - d)
-            if edge <= 0.0:
-                return (0, 0, 0, 0)
-            core = d < 0.30
-            n = 0.86 + 0.14*math.sin(x*0.9)*math.cos(y*0.7)
-            a = 210 * min(1.0, edge / 0.25)
-            if core: return (base_r*0.22, base_g*0.22, base_b*0.22, a)
-            return (base_r*0.55*n, base_g*0.55*n, base_b*0.55*n, a*0.8)
+            jag = 1.0 + 0.07*math.sin(ang*(3 + chip) + 1.1) + 0.035*math.sin(ang*9 + 0.4)
+            pit = 0.20 * jag
+            ring_out = 0.46 * jag
+            n = 0.80 + 0.20 * _n2(x, y, 0.9)
+            if d < pit:
+                k = d / max(pit, 1e-4)
+                c = 14 + 18 * k
+                return (c, c, c * 1.02, 255)
+            if d < ring_out:
+                k = (d - pit) / max(ring_out - pit, 1e-4)        # 0 pit .. 1 outer ring
+                # chipped material: pale at the fresh break, darkening outward, never bright
+                shade = (0.34 + 0.34 * (1.0 - k) ** 1.8) * n
+                r = base_r * shade; g = base_g * shade; b = base_b * shade
+                if metallic:
+                    glint = max(0.0, math.sin(ang * 3.0 + 0.8)) ** 4
+                    r += 56 * glint * (1.0 - k); g += 60 * glint * (1.0 - k); b += 68 * glint * (1.0 - k)
+                a = 226.0 * (1.0 - k * k * 0.78)
+                return (r, g, b, a)
+            if d < 0.92:
+                k = 1.0 - (d - ring_out) / max(0.92 - ring_out, 1e-4)
+                fade = k * k * (3.0 - 2.0 * k)
+                shade = 0.46 + 0.20 * n
+                return (base_r*shade, base_g*shade, base_b*shade, 70.0 * fade)
+            return (0, 0, 0, 0)
         return fn
-    emit('decal_concrete.png', decal_material(205, 202, 192))
-    emit('decal_metal.png', decal_material(190, 196, 204))
-    emit('decal_wood.png', decal_material(170, 130, 88))
+    emit('decal_concrete.png', decal_material(202, 199, 190, chip=0), force=True)
+    emit('decal_metal.png', decal_material(176, 184, 196, chip=2, metallic=True), force=True)
+    emit('decal_wood.png', decal_material(176, 136, 92, chip=5), force=True)
+
+    def scorch_fn(u, v, x, y):
+        """Explosion scorch: a soot blot with radial streaks and a dark core, alpha 0 at
+        the border so the quad never shows its own square edge on the ground."""
+        d = math.sqrt(u*u + v*v)
+        ang = math.atan2(v, u)
+        blot = 0.80 + 0.14*math.sin(ang*3 + 0.6) + 0.07*math.sin(ang*7 + 2.1) + 0.05*math.sin(ang*13)
+        lim = 0.88 * blot
+        if d >= lim:
+            return (0, 0, 0, 0)
+        k = d / max(lim, 1e-4)                                   # 0 core .. 1 edge
+        # streaks: soot thrown radially outwards, strongest in the outer half
+        streak = 0.5 + 0.5 * math.sin(ang * 17.0 + 0.9 * math.sin(ang * 5.0))
+        tex = 0.72 + 0.28 * _n2(x, y, 1.7)
+        a = 235.0 * (1.0 - k) ** 1.15 * (0.70 + 0.30 * streak * k) * tex
+        c = 10.0 + 24.0 * k + 9.0 * streak * k
+        return (c, c*0.97, c*0.93, a)
+    emit('decal_scorch.png', scorch_fn, force=True)
+
 
 # ------------------------------------------------------------------ main build
 def main():
@@ -2429,6 +2502,7 @@ def main():
         'tex/dust.etx':'dust.png', 'tex/dust_atlas.etx':'dust_atlas.png', 'tex/debris.etx':'debris.png',
         'tex/decal_hole.etx':'decal_hole.png', 'tex/decal_concrete.etx':'decal_concrete.png',
         'tex/decal_metal.etx':'decal_metal.png', 'tex/decal_wood.etx':'decal_wood.png',
+        'tex/decal_scorch.etx':'decal_scorch.png',
         'tex/gravel.etx':'gravel.png', 'tex/rust.etx':'rust.png',
         'tex/forest_ground.etx':'forest_ground.png', 'tex/cliff_rock.etx':'cliff_rock.png',
         'tex/snow_ground.etx':'snow_ground.png', 'tex/snow_rock.etx':'snow_rock.png',
@@ -2652,9 +2726,15 @@ def main():
     # populate proving ground with every weapon on the stands & in the range
     boxes, props, _, spawns, targets = level_proving_ground()
     wps = []
+    # 6 display tables (x=-28..22); each holds its guns in a 4x4 grid on the table top
+    # (sub-columns 0.8 m apart in x, depth rows 1.6 m apart in z).  The spawn solve in
+    # Game::spawnGroundWeapons() then rests each model's lowest point (the magazine) on
+    # the table, so nothing floats and nothing is embedded.
     for i, wn in enumerate(wnames):
-        row = i // 6; col = i % 6
-        wps.append(([-28+col*10.0, 1.42+ (row//4)*0.4, 20 + (row%4)*1.4], wn, []))
+        col = i % 6; k = i // 6
+        sx = -1.2 + 0.8 * (k % 4)
+        sz = 20.0 + 1.6 * (k // 4)
+        wps.append(([-28 + col * 10.0 + sx, 1.9, sz], wn, []))
     bmin, bmax = level_bounds(boxes)
     meta = level_meta['proving_ground']
     assets['maps/proving_ground.elvl'] = make_elvl('Полигон','Encombat','76 видов вооружения на стендах + тир с мишенями',0x9aaab8,0x9aaab8,0, boxes, props, wps, spawns, targets,

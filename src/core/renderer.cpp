@@ -133,9 +133,14 @@ uniform vec3 uLightCol[8];   // colour * intensity
 // near-IR-weighted sensor, not a green tint over a colour image. The light term is
 // replaced by a gain-scaled, weighted luminance; a phosphor LUT is applied last.
 uniform float uNightGain;   // 0 = NVG off, 1 = NVG on
+uniform float uShadow;      // 1 = ground-shadow pass (multiply by the interpolated vTint)
 out vec4 frag;
 void main(){
   vec4 c = uTextured ? texture(uTex, vUV) : vec4(1.0);
+  // Ground-shadow pass: the vertex tint carries the shadow darkness (1 = no shadow,
+  // 0.6 = 60% of the light left). Interpolated per pixel, so a soft penumbra is a real
+  // gradient instead of the flat slab the old constant-tint pass produced.
+  if (uShadow > 0.5) { frag = vec4(vTint.rgb, 1.0); return; }
   // Alpha-card mode (foliage, nets): cut the quad to the sprite silhouette.
   if (uCard > 0.5 && c.a < 0.45) discard;
   if (uCard > 0.5) c.a = 1.0;
@@ -409,6 +414,7 @@ void Renderer::resolveUniforms() {
         u3d_.nightGain = glGetUniformLocation(prog3D_, "uNightGain");
         u3d_.fogOn = glGetUniformLocation(prog3D_, "uFogOn");
         u3d_.bumpMap = glGetUniformLocation(prog3D_, "uBumpMap");
+        u3d_.shadow = glGetUniformLocation(prog3D_, "uShadow");
         u3d_.lightCount = glGetUniformLocation(prog3D_, "uLightCount");
         for (int i = 0; i < kMaxPointLights; ++i) {
             std::string pn = "uLightPos[" + std::to_string(i) + "]";
@@ -617,12 +623,24 @@ void Renderer::frustumPlanes(std::vector<Vec4>& planes) const {
     Mat4 vp = cam_.proj(float(w_) / float(std::max(1, h_))) * cam_.view();
     auto row = [&](int r) { return Vec4(vp[0][r], vp[1][r], vp[2][r], vp[3][r]); };
     Vec4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
-    planes.push_back(r3 + r0);  // left
-    planes.push_back(r3 - r0);  // right
-    planes.push_back(r3 + r1);  // bottom
-    planes.push_back(r3 - r1);  // top
-    planes.push_back(r3 + r2);  // near
-    planes.push_back(r3 - r2);  // far
+    // Gribb-Hartmann extraction gives planes whose normals are NOT unit length: the near
+    // plane's normal is 2.0 long and the far plane's 0.00005.  sphereInFrame() compares
+    //   n.p + d < -r
+    // which is only a valid distance test for |n| == 1: an unnormalised plane turns the
+    // radius margin into a different number per side, so a sphere that was clearly on
+    // screen got culled as soon as it crossed the far/near plane (the cars in the city
+    // block disappeared piece by piece as the camera turned).  Normalise every plane.
+    auto add = [&](Vec4 pl) {
+        float l = std::sqrt(pl.x * pl.x + pl.y * pl.y + pl.z * pl.z);
+        if (l > 1e-12f) pl /= l;
+        planes.push_back(pl);
+    };
+    add(r3 + r0);  // left
+    add(r3 - r0);  // right
+    add(r3 + r1);  // bottom
+    add(r3 - r1);  // top
+    add(r3 + r2);  // near
+    add(r3 - r2);  // far
 }
 
 // Night vision post process (software path). A real image intensifier is a monochrome
@@ -938,6 +956,7 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     }
     glUseProgram(prog3D_);
     glUniform1f(u3d_.card, card ? 1.0f : 0.0f);
+    glUniform1f(u3d_.shadow, shadowPass_ ? 1.0f : 0.0f);
     glUniform1f(u3d_.nightGain, nightVision_ ? 1.0f : 0.0f);
     glUniform1f(u3d_.useVC, vc ? 1.0f : 0.0f);
     if (additive) {
@@ -1293,10 +1312,49 @@ void Renderer::flushShadowBatch() {
     shadowBatchPos_.clear(); shadowBatchCol_.clear(); shadowBatchNrm_.clear();
 }
 
+void Renderer::pushShadowPoly(const Vec3* pts, int count, float strength, float feather) {
+    if (!pts || count < 3 || strength <= 0.004f) return;
+    if (!shadowBatchOpen_) beginShadowBatch();
+    const float k = std::max(0.0f, std::min(1.0f, 1.0f - strength));
+    // Centroid: the core fan and the feather ring both radiate from it.
+    Vec3 c(0.0f);
+    for (int i = 0; i < count; ++i) c += pts[i];
+    c /= float(count);
+    auto post = [&](const Vec3& p, float shade) {
+        shadowBatchPos_.push_back(p.x); shadowBatchPos_.push_back(p.y); shadowBatchPos_.push_back(p.z);
+        shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade);
+        shadowBatchNrm_.push_back(0.0f); shadowBatchNrm_.push_back(1.0f); shadowBatchNrm_.push_back(0.0f);
+    };
+    // 1) Solid core: fan from the centroid, every vertex at the same darkness.
+    for (int i = 0; i < count; ++i) {
+        post(c, k); post(pts[i], k); post(pts[(i + 1) % count], k);
+    }
+    // 2) Feather: a ring from the core silhouette to an outward-offset copy whose vertices
+    //    carry shade 1.0 (no shadow).  The rasterisers interpolate the vertex colour, so the
+    //    penumbra is a real gradient; no shadow map, no FBO, works on both paths.
+    if (feather > 0.001f) {
+        auto outer = [&](const Vec3& p) {
+            Vec3 d = p - c;
+            float l = std::sqrt(d.x * d.x + d.z * d.z);
+            if (l < 1e-4f) return p + Vec3(0.0f, 0.0f, feather);
+            float s2 = (l + feather) / l;
+            return Vec3(c.x + d.x * s2, p.y, c.z + d.z * s2);
+        };
+        for (int i = 0; i < count; ++i) {
+            const Vec3& a = pts[i];
+            const Vec3& b = pts[(i + 1) % count];
+            Vec3 ao = outer(a), bo = outer(b);
+            post(a, k); post(b, k); post(bo, 1.0f);
+            post(a, k); post(bo, 1.0f); post(ao, 1.0f);
+        }
+    }
+}
+
 void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength) {
-    // Soft ground shadow for a box standing under the key light: two nested quads on the
-    // floor, each pushed away from the light by an amount proportional to box height (so
-    // tall things throw longer shadows). Quads are batched and submitted once per frame.
+    // Soft ground shadow for a box (or a round blob for trees/lamps) under the key light:
+    // a core footprint pushed away from the light by an amount proportional to the height,
+    // plus a feather ring that fades to full brightness.  The old two nested FLAT quads
+    // read as a hard dark rectangle under everything.
     if (strength <= 0.01f) return;
     if (!shadowBatchOpen_) beginShadowBatch();
     const float hx = size.x * 0.5f, hz = size.z * 0.5f;
@@ -1305,44 +1363,43 @@ void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float y
     const float L = 0.8f;
     const float ox = -0.4f / L, oz = -0.3f / L;
     const float reach = std::min(size.y, 12.0f) * 0.55f;
-    for (int layer = 1; layer <= 2; ++layer) {
-        float grow = 1.0f + layer * 0.22f;
-        float push = reach * (layer == 1 ? 0.45f : 0.95f);
-        float k = strength * (layer == 1 ? 0.62f : 0.34f);
-        float ax = ox * push, az = oz * push;
-        Vec3 q[4];
-        const float sx[4] = {-hx * grow, hx * grow, hx * grow, -hx * grow};
-        const float sz[4] = {-hz * grow, -hz * grow, hz * grow, hz * grow};
-        for (int i = 0; i < 4; ++i)
-            q[i] = Vec3(center.x + sx[i] * cr + sz[i] * sr + ax, groundY,
-                        center.z - sx[i] * sr + sz[i] * cr + az);
-        static const int tri[6] = {0, 1, 2, 0, 2, 3};
-        float shade = 1.0f - k;
-        for (int t = 0; t < 6; ++t) {
-            const Vec3& p = q[tri[t]];
-            shadowBatchPos_.push_back(p.x); shadowBatchPos_.push_back(p.y); shadowBatchPos_.push_back(p.z);
-            shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade); shadowBatchCol_.push_back(shade);
-            shadowBatchNrm_.push_back(0.0f); shadowBatchNrm_.push_back(1.0f); shadowBatchNrm_.push_back(0.0f);
-        }
-    }
+    const float push = reach * 0.62f;
+    const float ax = ox * push, az = oz * push;
+    Vec3 q[4];
+    const float sx[4] = {-hx, hx, hx, -hx};
+    const float sz[4] = {-hz, -hz, hz, hz};
+    for (int i = 0; i < 4; ++i)
+        q[i] = Vec3(center.x + sx[i] * cr + sz[i] * sr + ax, groundY,
+                    center.z - sx[i] * sr + sz[i] * cr + az);
+    // Feather scales with the footprint so a small crate does not bleed a huge halo.
+    const float feather = std::max(0.18f, std::min(1.6f, std::max(size.x, size.z) * 0.30f));
+    pushShadowPoly(q, 4, strength, feather);
 }
 
 bool Renderer::shadowBatchPending() const { return shadowBatchOpen_ && !shadowBatchPos_.empty(); }
 
-void Renderer::drawShadowPoly3D(const Vec3* pts, int count, float strength) {
-    if (!pts || count < 3 || strength <= 0.01f) return;
-    if (!shadowBatchOpen_) beginShadowBatch();
-    float k = std::max(0.0f, 1.0f - strength);
-    for (int i = 1; i + 1 < count; ++i) {
-        const Vec3* tri = &pts[0];
-        const Vec3* tri2 = &pts[i];
-        const Vec3* tri3 = &pts[i + 1];
-        for (const Vec3* p : {tri, tri2, tri3}) {
-            shadowBatchPos_.push_back(p->x); shadowBatchPos_.push_back(p->y); shadowBatchPos_.push_back(p->z);
-            shadowBatchCol_.push_back(k); shadowBatchCol_.push_back(k); shadowBatchCol_.push_back(k);
-            shadowBatchNrm_.push_back(0.0f); shadowBatchNrm_.push_back(1.0f); shadowBatchNrm_.push_back(0.0f);
-        }
+void Renderer::shadowBatchShadeRange(float& lo, float& hi) const {
+    lo = 1.0f; hi = 0.0f;
+    for (size_t i = 0; i + 2 < shadowBatchCol_.size(); i += 3) {
+        lo = std::min(lo, shadowBatchCol_[i]);
+        hi = std::max(hi, shadowBatchCol_[i]);
     }
+    if (shadowBatchCol_.empty()) { lo = hi = 1.0f; }
+}
+
+void Renderer::drawShadowPoly3D(const Vec3* pts, int count, float strength) {
+    // Default feather: a fixed fraction of the polygon's own radius, so every call gets a
+    // soft edge without changing the call sites.
+    if (!pts || count < 3 || strength <= 0.01f) return;
+    Vec3 c(0.0f);
+    for (int i = 0; i < count; ++i) c += pts[i];
+    c /= float(count);
+    float r = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        Vec3 d = pts[i] - c;
+        r = std::max(r, std::sqrt(d.x * d.x + d.z * d.z));
+    }
+    pushShadowPoly(pts, count, strength, std::max(0.35f, r * 0.42f));
 }
 
 void Renderer::drawBoxRot(const Vec3& center, const Vec3& size, float yaw, const Color& color, unsigned texId, bool textured) {
@@ -2019,6 +2076,12 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const float lA = a.light, lB = b.light, lC = c.light;
     const float dLdx = (lA - lC) * dW0dx + (lB - lC) * dW1dx;
     const float dLdy = (lA - lC) * dW0dy + (lB - lC) * dW1dy;
+    // Shadow pass: the darkness factor comes from the per-vertex colour (see flushShadowBatch)
+    // and MUST be interpolated, not taken from v[0], otherwise every ground shadow stays a
+    // flat slab with a hard edge (the old `tint` was constant per triangle).
+    const float sA = a.col.x, sB = b.col.x, sC = c.col.x;
+    const float dSdx = (sA - sC) * dW0dx + (sB - sC) * dW1dx;
+    const float dSdy = (sA - sC) * dW0dy + (sB - sC) * dW1dy;
     const float uA = a.uv.x * a.iw, uB = b.uv.x * b.iw, uC = c.uv.x * c.iw;
     const float vA = a.uv.y * a.iw, vB = b.uv.y * b.iw, vC = c.uv.y * c.iw;
     const float dUdx = (uA - uC) * dW0dx + (uB - uC) * dW1dx;
@@ -2029,6 +2092,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     float zrow = zA * w0row + zB * w1row + zC * (1.0f - w0row - w1row);
     float iwrow = iwA * w0row + iwB * w1row + iwC * (1.0f - w0row - w1row);
     float lrow = lA * w0row + lB * w1row + lC * (1.0f - w0row - w1row);
+    float srow = sA * w0row + sB * w1row + sC * (1.0f - w0row - w1row);
     float urow = uA * w0row + uB * w1row + uC * (1.0f - w0row - w1row);
     float vrow = vA * w0row + vB * w1row + vC * (1.0f - w0row - w1row);
 
@@ -2074,20 +2138,26 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
             float w0 = w0row + dW0dx * span, w1 = w1row + dW1dx * span;
             float z = zrow + dZdx * span, iw = iwrow + dIwdx * span, light = lrow + dLdx * span;
             float uu = urow + dUdx * span, vv = vrow + dVdx * span;
+            float sh = srow + dSdx * span;
             size_t zi = size_t(y) * w_ + xl;
             uint8_t* dst = fb_.data() + zi * 4;
             if (t.shadow) {
-                // Contact-shadow slab: multiply what is already on screen, keep the depth
-                // buffer untouched so nothing is occluded by the shadow volume.
+                // Ground shadow: multiply what is already on screen by the interpolated
+                // darkness (per-vertex colour), keep the depth buffer untouched.  The old
+                // code used the flat tint of the triangle, so a shadow could only ever be a
+                // uniform slab with a hard rectangular edge; the vertex gradient gives a
+                // real penumbra without a shadow map or an FBO.
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     float w2 = 1.0f - w0 - w1;
                     if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
-                        dst[0] = uint8_t(dst[0] * tR);
-                        dst[1] = uint8_t(dst[1] * tG);
-                        dst[2] = uint8_t(dst[2] * tB);
+                        const float dk = sh < 0.0f ? 0.0f : (sh > 1.0f ? 1.0f : sh);
+                        dst[0] = uint8_t(dst[0] * dk);
+                        dst[1] = uint8_t(dst[1] * dk);
+                        dst[2] = uint8_t(dst[2] * dk);
                     }
                     w0 += dW0dx; w1 += dW1dx;
                     z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+                    sh += dSdx;
                 }
             } else if (opaque) {
                 // Fast path: no blending, no alpha fetch, straight opaque store.
@@ -2152,7 +2222,11 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
                     const float w2 = 1.0f - w0 - w1;
                     if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
-                        if (!t.additive) zbuf_[zi] = z;
+                        // NOTE: the depth write moved below the alpha fetch.  It used to
+                        // happen here unconditionally AND the fully transparent texel wrote
+                        // zbuf_[zi] = 1.0f, i.e. a radial decal sprite (alpha 0 around the
+                        // hole) erased the depth of the wall it was lying on: everything
+                        // submitted later punched through the surface around every decal.
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
                         float bump = 0.0f;
                         if (pix) {
@@ -2179,8 +2253,11 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             }
                         }
                         const float al = sa * tA;
-                        if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
+                        if (al <= 0.004f) {
+                            // Fully transparent texel: draw nothing and touch nothing.
+                        }
                         else {
+                            if (!t.additive) zbuf_[zi] = z;
                             const float viewDist = ivIw(1.0f, iw);
                             float fogT = fogOn ? (viewDist - fogStart_) * invFogSpan : 0.0f;
                             if (fogT > 1.0f) fogT = 1.0f;
@@ -2225,6 +2302,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
         }
         w0row += dW0dy; w1row += dW1dy;
         zrow += dZdy; iwrow += dIwdy; lrow += dLdy; urow += dUdy; vrow += dVdy;
+        srow += dSdy;
     }
 }
 

@@ -841,6 +841,23 @@ int main(int argc, char** argv) {
         check(game.console().execute("shadow_toggle").find("shadows") != std::string::npos,
               "shadow_toggle flips projected shadows");
         game.console().execute("shadow_toggle");
+        // Soft penumbra: the ground-shadow batch carries a per-vertex darkness gradient
+        // (core shade < 1, feather ring == 1.0).  The old shadows were TWO nested flat
+        // polygons at a constant shade, i.e. hard dark rectangles; with a shadow map
+        // unavailable in headless GL the gradient has to come from the geometry itself.
+        {
+            enc::Vec3 q[4] = { enc::Vec3(0, 0.02f, 0), enc::Vec3(3, 0.02f, 0),
+                               enc::Vec3(3, 0.02f, 3), enc::Vec3(0, 0.02f, 3) };
+            enc::g_renderer->beginShadowBatch();
+            enc::g_renderer->pushShadowPoly(q, 4, 0.5f, 0.8f);
+            float lo = 1.0f, hi = 1.0f;
+            enc::g_renderer->shadowBatchShadeRange(lo, hi);
+            check(enc::g_renderer->shadowBatchVertexCount() >= 18,
+                  "a soft shadow polygon emits a core fan plus a feather ring");
+            check(hi > 0.99f && lo < 0.60f && hi - lo > 0.30f,
+                  "soft shadow vertices span a darkness gradient (core dark, feather bright)");
+            enc::g_renderer->flushShadowBatch();
+        }
         game.startMap("proving_ground");
     }
 
@@ -875,6 +892,97 @@ int main(int argc, char** argv) {
         check(base.scripts.size() == 1 && base.scripts[0].name == "ambience",
               "ordinary maps carry only a minimal ambience script (no gameplay logic in the engine)");
     }
+    // 8-overlay2. The arsenal sits ON the display tables and every map weapon is a static
+    //     body (no gun spawns in mid-air and falls, no launcher rocks on the floor forever).
+    //     Regression for: 76 weapons on a 1.2 m table at z=20 while the grid reached z=24.2
+    //     -> 58 of 76 fell; SPG-9M (id 82) never slept.
+    {
+        game.startMap("proving_ground");
+        game.tick(1.0f / 60.0f);
+        int onTable = 0, staticBodies = 0, dynamicBodies = 0;
+        for (const auto& gw : game.groundWeapons()) {
+            const enc::RigidBody* rb = enc::g_physics ? enc::g_physics->bodyById(gw.bodyId, 1) : nullptr;
+            if (!rb) continue;
+            if (rb->dynamic) dynamicBodies++; else staticBodies++;
+            // the table top is y=1.42; the gun's anchor is authored 0.48 m above it and
+            // spawnGroundWeapons() snaps the model's lowest point onto the surface
+            if (std::abs(gw.weapon.pos.y - 1.9f) < 0.25f) onTable++;
+        }
+        check(game.groundWeapons().size() == 76, "the proving ground still places all 76 arsenal weapons");
+        check(staticBodies == 76 && dynamicBodies == 0,
+              "every map-placed weapon is a static body (nothing spawns floating and falls)");
+        check(onTable == 76, "every arsenal weapon rests on a display table top");
+        // and the SPG-9M does not move at all: it is supported, not rocking
+        bool foundSpg = false;
+        for (const auto& gw : game.groundWeapons()) {
+            const enc::WeaponDef* d = game.weapons().get(gw.weapon.defName);
+            if (!d || d->name.find("SPG") == std::string::npos) continue;
+            foundSpg = true;
+            enc::Vec3 p0 = gw.weapon.pos;
+            for (int i = 0; i < 180; ++i) game.tick(1.0f / 60.0f);
+            const enc::RigidBody* rb = enc::g_physics ? enc::g_physics->bodyById(gw.bodyId, 1) : nullptr;
+            check(rb && !rb->dynamic, "SPG-9M is a supported static body on its table");
+            check(rb && glm::length(rb->pos - p0) < 0.02f, "SPG-9M does not drift or rock off its table");
+        }
+        check(foundSpg, "SPG-9M is present in the arsenal");
+    }
+
+    // 8-overlay3. Player vs dynamic bodies: barrels are tangible to the player too (walking
+    //     into one shoves it, it does not stay a ghost you pass through), a bullet hole binds
+    //     to the body it hit, and explosion scorch lands ON a surface (never in mid-air).
+    {
+        game.startMap("proving_ground");
+        for (int i = 0; i < 30; ++i) game.tick(1.0f/60.0f);
+        enc::RigidBody* barrel = nullptr;
+        for (auto& b : enc::g_physics->bodiesMut()) {
+            if (b.dynamic && b.model.find("barrel") != std::string::npos) { barrel = &b; break; }
+        }
+        check(barrel != nullptr, "proving ground has a dynamic barrel body");
+        if (barrel) {
+            const enc::Vec3 b0 = barrel->pos;
+            auto& p = game.player();
+            p.pos = enc::Vec3(b0.x, 0.0f, b0.z + 2.4f);
+            p.vel = enc::Vec3(0); p.yaw = 0.0f; p.onGround = true;
+            for (int i = 0; i < 10; ++i) game.tick(1.0f/60.0f);
+            game.input().pressKey(enc::Key::W);
+            for (int i = 0; i < 80; ++i) game.tick(1.0f/60.0f);
+            game.input().releaseKey(enc::Key::W);
+            for (int i = 0; i < 40; ++i) game.tick(1.0f/60.0f);
+            check(glm::length(barrel->pos - b0) > 0.5f,
+                  "the player shoves a barrel by walking into it (barrels are tangible)");
+            check(!game.world().overlapsSolid(p.pos, 0.34f, 1.8f),
+                  "the player is not left standing inside the barrel after pushing it");
+        }
+        // bullet hole binds to the body it hit
+        game.particles().clearDecals();
+        enc::RigidBody* tgt = nullptr;
+        for (auto& b : enc::g_physics->bodiesMut())
+            if (b.dynamic && b.model.find("barrel") != std::string::npos) { tgt = &b; break; }
+        if (tgt) {
+            enc::Vec3 hit, hn; int mat = 0; enc::RigidBody* body = nullptr;
+            bool ok = game.traceSegment(enc::Vec3(tgt->pos.x, 0.9f, tgt->pos.z + 2.0f),
+                                        enc::Vec3(tgt->pos.x, 0.9f, tgt->pos.z - 1.0f), hit, hn, mat, &body);
+            check(ok && body != nullptr, "a trace at barrel height hits the barrel body");
+            if (ok && body) {
+                enc::Mat4 xf = body->transform();
+                game.particles().addDecal(hit, hn, 0.2f, 2, body->ownerKind, body->ownerId, &xf);
+                check(game.particles().decalCount() == 1, "impact decal was added");
+                check(game.particles().decalAt(0).bodyKind >= 0 && game.particles().decalAt(0).bodyId != 0,
+                      "the impact decal is bound to the body it hit (rides a rolling barrel)");
+            }
+        }
+        // explosion scorch lands on the floor, not in mid-air at the blast centre
+        game.particles().clearDecals();
+        game.onExplosion(enc::Vec3(6.0f, 3.0f, 12.0f), 4.0f, 60.0f, false, 0);
+        check(game.particles().decalCount() >= 1, "an explosion leaves a scorch mark");
+        bool onSurface = true;
+        for (size_t i = 0; i < game.particles().decalCount(); ++i) {
+            const enc::Decal& d = game.particles().decalAt(i);
+            if (d.pos.y > 1.0f) onSurface = false;      // an air burst at y=3 must not scorch at y=3
+        }
+        check(onSurface, "explosion scorch is placed on the surface under the blast, not in mid-air");
+    }
+
     // 8a. Loading screen: the level is resident and renders behind the overlay; the screen
     //     holds for the requested time and play starts when it expires.
     {

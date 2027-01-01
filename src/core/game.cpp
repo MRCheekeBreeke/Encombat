@@ -89,6 +89,24 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     g_ballistics->setBounceCallback([this](const Vec3& pos) {
         audio_.playAt("snd/grenade_bounce.ews", 0.8f, randf(0.9f, 1.1f), pos);
     });
+    // Decal surface probes: each bullet hole is a small patch that is snapped onto the
+    // geometry it hit (so a mark on a barrel or a car door bends around the shape instead of
+    // hovering as a flat quad), and marks on dynamic bodies follow the body as it moves.
+    particles_.setSurfaceQuery([this](const Vec3& from, const Vec3& dir, float reach, Vec3& hit, Vec3& nrm) {
+        Vec3 point, n;
+        int mat = 0; RigidBody* body = nullptr;
+        if (!world_.traceSegment(from, from + dir * reach, point, n, mat, &body)) return false;
+        if (mat < 0) return false;                 // invisible boundary: no surface
+        hit = point; nrm = n;
+        return true;
+    });
+    particles_.setBodyTransformQuery([](int kind, uint32_t id, Mat4& out) {
+        if (!g_physics) return false;
+        RigidBody* b = g_physics->bodyById(id, kind);
+        if (!b) return false;
+        out = b->transform();
+        return true;
+    });
     g_textureManager = new TextureManager();
     {
         // fs_assets: archive file name relative to the data directory (or an absolute path).
@@ -727,9 +745,18 @@ void Game::spawnGroundWeapons() {
             const float probe = 0.60f;     // reach below the receiver: the magazine hangs low
             supported = g_physics->raycastStatic(gw.weapon.pos, Vec3(0, -1, 0), probe, hit, nrm);
             if (supported) {
-                // Give up the few cm of authored clearance: a static body sits on the surface.
-                float gap = gw.weapon.pos.y - hit.y;
-                if (gap > 0.02f && gap < probe) gw.weapon.pos.y -= gap - 0.01f;
+                // Rest the LOWEST point of the model on the surface.  The .emd weapons are
+                // modelled with the origin at the receiver: the magazine/grip hang below
+                // (boundsMin.y is -0.13..-0.24), so snapping the ORIGIN to the surface sank
+                // the magazine into the shelf and left the rest of the gun looking like it
+                // hovered a hand's width above it.
+                float low = 0.0f;
+                const WeaponDef* d = weaponLib_.get(gw.weapon.defName);
+                if (g_modelManager && d)
+                    if (const Model* mdl = g_modelManager->load(d->model)) low = mdl->boundsMin.y;
+                float want = hit.y - low + 0.004f;      // 4 mm clearance so it is not embedded
+                float gap = want - gw.weapon.pos.y;
+                if (gap > -0.35f && gap < probe) gw.weapon.pos.y = want;
             }
         }
         spawnGroundWeaponBody(groundWeapons_.back(), !supported);
@@ -920,11 +947,24 @@ void Game::onExplosion(const Vec3& pos, float radius, float damage, bool flash, 
     }
     particles_.spawnExplosion(pos, clampf(r * 0.75f * fxExplosionScale_, 1.2f, 12.0f));
     lights_.explosion(pos, r, clampf(r * 0.16f, 0.8f, 1.6f) * fxExplosionScale_);
-    // Scorch mark on the ground under the blast + debris.
-    Vec3 down = pos - Vec3(0, 0.4f, 0);
-    Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
-    if (world_.traceSegment(pos, down + Vec3(0, -3.0f, 0), hit, nrm, mat, &body) && nrm.y > 0.5f)
-        particles_.addScorch(hit, clampf(r * 0.35f, 0.5f, 2.2f));
+    // Scorch mark: trace from the blast centre down first (the common case), then in the
+    // remaining axis directions so a rocket that went off against a wall or a barrel leaves
+    // its soot on THAT surface.  It is placed only where a trace really hits something - and
+    // ParticleSystem::spawnExplosion() no longer drops a scorch at the blast centre, which
+    // hung in the air whenever the detonation happened above the ground.
+    {
+        static const Vec3 dirs[7] = {
+            Vec3(0, -1, 0), Vec3(0, 1, 0), Vec3(1, 0, 0), Vec3(-1, 0, 0),
+            Vec3(0, 0, 1), Vec3(0, 0, -1), Vec3(0, -1, 0) };
+        Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
+        const float reach = r + 2.0f;
+        for (int di = 0; di < 6; ++di) {
+            if (world_.traceSegment(pos, pos + dirs[di] * reach, hit, nrm, mat, &body) && mat >= 0) {
+                particles_.addScorch(hit, clampf(r * 0.35f, 0.5f, 2.2f), nrm);
+                break;
+            }
+        }
+    }
     for (int i = 0; i < 14; ++i) {
         Vec3 v(randf(-1, 1), randf(0.2f, 1.4f), randf(-1, 1));
         particles_.spawn(ParticleKind::Debris, pos, glm::normalize(v) * randf(4.0f, 12.0f), 0.7f);
@@ -1413,12 +1453,16 @@ void Game::renderSunShadows(Renderer& r) {
     }
     const Camera& cam = r.camera();
     const float range = 120.0f;
+    // The shadow of a convex footprint translated along the light ray is the convex hull of
+    // the base footprint and its translated copy.  Emitting the base polygon AND the swept
+    // quads as separate multiply triangles double-darkened every overlap (base vs swept side
+    // is ~70% overlap for a 1.2 m box) — that is what turned a soft shadow into a dark slab
+    // with a hard rectangular edge.  One hull + the feather ring is both correct and cheap.
     auto hull = [](const Vec2* pts, int n, Vec2* out) -> int {
-        // Convex hull of up to 8 projected corners (Andrew's monotone chain).
-        Vec2 a[8];
+        Vec2 a[16];
         for (int i = 0; i < n; ++i) a[i] = pts[i];
         std::sort(a, a + n, [](const Vec2& p, const Vec2& q) { return p.x < q.x || (p.x == q.x && p.y < q.y); });
-        Vec2 h[16];
+        Vec2 h[32];
         int k = 0;
         for (int i = 0; i < n; ++i) {
             while (k >= 2 && (h[k-1].x - h[k-2].x) * (a[i].y - h[k-2].y) - (h[k-1].y - h[k-2].y) * (a[i].x - h[k-2].x) <= 0.0f) k--;
@@ -1429,9 +1473,10 @@ void Game::renderSunShadows(Renderer& r) {
             h[k++] = a[i];
         }
         int m = std::max(0, k - 1);
-        for (int i = 0; i < m; ++i) out[i] = h[i];
+        for (int i = 0; i < m && i < 16; ++i) out[i] = h[i];
         return m;
     };
+    const float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
     r.beginShadowBatch();
     for (const auto& b : world_.level().boxes) {
         if (!b.visible || !b.solid) continue;
@@ -1440,40 +1485,32 @@ void Game::renderSunShadows(Renderer& r) {
         if (ground > 14.0f || ground < -6.0f) continue;
         Vec3 toCam = b.pos - cam.pos;
         if (glm::dot(toCam, toCam) > range * range) continue;
+        if (!r.sphereInFrame(b.pos, std::max(b.size.x, std::max(b.size.y, b.size.z)) * 0.9f + 2.0f)) continue;
         float hx = b.size.x * 0.5f, hz = b.size.z * 0.5f;
         float cr = std::cos(b.yaw), sr = std::sin(b.yaw);
-        Vec2 corners[8];
-        int cn = 0;
+        const float height = std::min(b.size.y, 40.0f);
+        Vec2 pts[16];
+        int n = 0;
         for (int sx = -1; sx <= 1; sx += 2)
-            for (int sz = -1; sz <= 1; sz += 2)
-                corners[cn++] = Vec2(b.pos.x + sx * hx * cr + sz * hz * sr,
-                                     b.pos.z - sx * hx * sr + sz * hz * cr);
-        Vec2 base[8];
-        int bn = hull(corners, 4, base);
-        if (bn < 3) continue;
-        // How far the silhouette slides per metre of height along the light ray:
-        float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
-        float height = std::min(b.size.y, 40.0f);
-        float y = ground + 0.035f;
-        // Top hull = base hull translated by the shadow offset (the sun's shadow volume).
-        // The shadow is the union: base polygon + swept quads between matching hull points.
-        Vec2 top[8];
-        for (int i = 0; i < bn; ++i) top[i] = Vec2(base[i].x + kx * height, base[i].y + kz * height);
+            for (int sz = -1; sz <= 1; sz += 2) {
+                float x = b.pos.x + sx * hx * cr + sz * hz * sr;
+                float z = b.pos.z - sx * hx * sr + sz * hz * cr;
+                pts[n++] = Vec2(x, z);                                  // base corner
+                pts[n++] = Vec2(x + kx * height, z + kz * height);      // its shadow end
+            }
+        Vec2 hp[16];
+        int hn = hull(pts, n, hp);
+        if (hn < 3) continue;
+        const float y = ground + 0.035f;
+        Vec3 poly[16];
+        for (int i = 0; i < hn; ++i) poly[i] = Vec3(hp[i].x, y, hp[i].y);
         float strength = std::min(0.62f, 0.30f + height * 0.012f);
-        Vec3 poly[8];
-        for (int i = 0; i < bn; ++i) poly[i] = Vec3(base[i].x, y, base[i].y);
-        r.drawShadowPoly3D(poly, bn, strength);
-        // Swept sides: quad (base[i], base[i+1], top[i+1], top[i]) for each hull edge.
-        for (int i = 0; i < bn; ++i) {
-            int j = (i + 1) % bn;
-            Vec3 q[4] = { Vec3(base[i].x, y, base[i].y), Vec3(base[j].x, y, base[j].y),
-                          Vec3(top[j].x, y, top[j].y), Vec3(top[i].x, y, top[i].y) };
-            r.drawShadowPoly3D(q, 4, strength);
-        }
-        for (int i = 0; i < bn; ++i) poly[i] = Vec3(top[i].x, y, top[i].y);
-        r.drawShadowPoly3D(poly, bn, strength);
+        // Higher objects cast a softer (wider relative) penumbra; a kerb-length shadow stays
+        // fairly crisp so the contact still reads.
+        float feather = std::max(0.16f, std::min(1.4f, 0.14f + height * 0.10f));
+        r.pushShadowPoly(poly, hn, strength, feather);
     }
-    // Props and dynamic crates: same silhouette from their world AABB, swept by their height.
+    // Props and dynamic crates/bodies: same hull from their world AABB.
     if (g_physics) {
         for (const auto& rb : g_physics->bodies()) {
             if (!rb.dynamic && rb.kind != BodyKind::Dynamic) continue;
@@ -1482,22 +1519,24 @@ void Game::renderSunShadows(Renderer& r) {
             Vec3 ctr = rb.com();          // collision box centre (offset for weapon bodies)
             float ground = ctr.y - he.y;
             if (ground > 14.0f) continue;
-            Vec2 corners[4] = { Vec2(ctr.x - he.x, ctr.z - he.z), Vec2(ctr.x + he.x, ctr.z - he.z),
-                                Vec2(ctr.x + he.x, ctr.z + he.z), Vec2(ctr.x - he.x, ctr.z + he.z) };
-            float kx = -toSun.x / toSun.y, kz = -toSun.z / toSun.y;
-            float h = std::min(he.y * 2.0f, 20.0f);
-            float y = ground + 0.035f;
-            Vec3 poly[4];
-            for (int i = 0; i < 4; ++i) poly[i] = Vec3(corners[i].x, y, corners[i].y);
-            r.drawShadowPoly3D(poly, 4, 0.40f);
-            Vec3 poly2[4];
-            for (int i = 0; i < 4; ++i) poly2[i] = Vec3(corners[i].x + kx * h, y, corners[i].y + kz * h);
-            r.drawShadowPoly3D(poly2, 4, 0.40f);
-            for (int i = 0; i < 4; ++i) {
-                int j = (i + 1) % 4;
-                Vec3 q[4] = { poly[i], poly[j], poly2[j], poly2[i] };
-                r.drawShadowPoly3D(q, 4, 0.40f);
-            }
+            if (!r.sphereInFrame(ctr, std::max(he.x, std::max(he.y, he.z)) * 2.0f + 2.0f)) continue;
+            const float h = std::min(he.y * 2.0f, 20.0f);
+            Vec2 pts[8];
+            int n = 0;
+            for (int sx = -1; sx <= 1; sx += 2)
+                for (int sz = -1; sz <= 1; sz += 2) {
+                    float x = ctr.x + sx * he.x, z = ctr.z + sz * he.z;
+                    pts[n++] = Vec2(x, z);
+                    pts[n++] = Vec2(x + kx * h, z + kz * h);
+                }
+            Vec2 hp[8];
+            int hn = hull(pts, n, hp);
+            if (hn < 3) continue;
+            const float y = ground + 0.035f;
+            Vec3 poly[8];
+            for (int i = 0; i < hn; ++i) poly[i] = Vec3(hp[i].x, y, hp[i].y);
+            float feather = std::max(0.14f, std::min(1.0f, 0.12f + h * 0.12f));
+            r.pushShadowPoly(poly, hn, 0.40f, feather);
         }
     }
     r.flushShadowBatch();

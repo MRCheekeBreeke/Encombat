@@ -91,7 +91,17 @@ void Ballistics::update(float dt) {
             RigidBody* body = nullptr;
             if (query_ && query_(p.pos, next, hitPos, hitNormal, material, &body)) {
                 if (!ordnance) {
-                    if (g_particles) g_particles->spawnImpact(hitPos, hitNormal, material);
+                    // Bind the bullet hole to the body it hit so it rides a barrel that rolls
+                    // away instead of staying behind in mid-air.
+                    if (g_particles) {
+                        if (body && body->dynamic) {
+                            Mat4 xf = body->transform();
+                            g_particles->spawnImpact(hitPos, hitNormal, material,
+                                                     body->ownerKind, body->ownerId, &xf);
+                        } else {
+                            g_particles->spawnImpact(hitPos, hitNormal, material);
+                        }
+                    }
                     if (onImpact_) onImpact_(hitPos, hitNormal, material, p.ownerId, p.ammo.caliberMM >= 12.0f || p.ammo.damage >= 70.0f);
                     if (body && body->dynamic) {
                         extern class PhysicsWorld* g_physics;

@@ -140,10 +140,11 @@ void ParticleSystem::spawn(ParticleKind kind, const Vec3& pos, const Vec3& vel, 
     }
 }
 
-void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int material) {
+void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int material,
+                               int bodyKind, uint32_t bodyId, const Mat4* bodyXform) {
     // Bullet hole (smaller and bloodless on the target boards) plus a material-specific
     // burst: sparks + a puff of smoke on metal/stone/wood, dust on concrete, blood spray.
-    addDecal(pos, normal, material == 4 ? 0.11f : 0.18f, material);
+    addDecal(pos, normal, material == 4 ? 0.11f : 0.18f, material, bodyKind, bodyId, bodyXform);
     int nSpark = (material == 4) ? 0 : (material == 2 ? 12 : 6);
     for (int i = 0; i < nSpark; ++i) {
         Vec3 v = normal * randf(2.0f, 5.5f) + Vec3(randf(-2.6f, 2.6f), randf(-1.0f, 2.8f), randf(-2.6f, 2.6f));
@@ -173,13 +174,16 @@ void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int materi
     }
 }
 
-void ParticleSystem::addDecal(const Vec3& pos, const Vec3& normal, float size, int material) {
+void ParticleSystem::addDecal(const Vec3& pos, const Vec3& normal, float size, int material,
+                              int bodyKind, uint32_t bodyId, const Mat4* bodyXform) {
     if (material < 0) return;            // invisible boundary walls leave no marks
     Vec3 n = glm::length(normal) > 1e-5f ? glm::normalize(normal) : Vec3(0, 1, 0);
     Decal d;
-    d.pos = pos + n * 0.012f;
+    // Sit just proud of the surface.  The conform pass below pulls each grid vertex back to
+    // the real geometry, so this offset only has to beat the depth buffer's resolution.
+    d.pos = pos + n * 0.006f;
     d.normal = n;
-    // Stable tangent frame for the hole quad.
+    // Stable tangent frame for the patch.
     Vec3 tangent = std::abs(n.y) > 0.9f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
     d.right = glm::normalize(glm::cross(tangent, n));
     d.up = glm::normalize(glm::cross(n, d.right));
@@ -187,12 +191,21 @@ void ParticleSystem::addDecal(const Vec3& pos, const Vec3& normal, float size, i
     d.rot = randf(0.0f, 6.28318f);
     d.life = 0.0f;
     d.material = material;
+    if (bodyXform) {
+        d.bodyKind = bodyKind;
+        d.bodyId = bodyId;
+        d.bodyInv = glm::inverse(*bodyXform);
+        // Carry the anchor into the body's local frame: when the body moves, the decal's
+        // world position is recomputed as bodyXform * bodyInv * pos.
+    }
     decals_.push_back(d);
     if (decals_.size() > kMaxDecals) decals_.erase(decals_.begin(), decals_.begin() + (decals_.size() - kMaxDecals));
 }
 
-void ParticleSystem::addScorch(const Vec3& pos, float size) {
-    addDecal(pos + Vec3(0, 0.02f, 0), Vec3(0, 1, 0), size, 1);
+void ParticleSystem::addScorch(const Vec3& pos, float size, const Vec3& normal) {
+    // Scorch is a decal like any other, but with its own soot sprite.  Material 6 is the
+    // scorch slot in the decal texture table (see renderDecals).
+    addDecal(pos, normal, size, 6);
 }
 
 void ParticleSystem::renderDecals(Renderer& r, const Camera& cam, TextureManager& tex) {
@@ -202,16 +215,90 @@ void ParticleSystem::renderDecals(Renderer& r, const Camera& cam, TextureManager
             case 1: return tex.get("tex/decal_concrete.etx");
             case 2: return tex.get("tex/decal_metal.etx");
             case 3: return tex.get("tex/decal_wood.etx");
-            case 5: return tex.get("tex/decal_concrete.etx");   // dirt/ground hit: dust ring, not a hole
+            case 5: return tex.get("tex/decal_concrete.etx");   // dirt/ground hit: dust ring
+            case 6: return tex.get("tex/decal_scorch.etx");
             default: return tex.get("tex/decal_hole.etx");
         }
     };
-    for (auto& d : decals_) {
+    // Grid patch: 3x3 cells so a decal on a barrel or a car door bends around the shape
+    // instead of floating in front of it as one flat quad.  Each inner vertex is snapped
+    // back onto the geometry by the surface probe; a vertex that misses keeps its planar
+    // position (so the patch never folds through a hole in the surface).
+    const int N = 3;
+    for (size_t di = 0; di < decals_.size(); ) {
+        Decal& d = decals_[di];
+        Vec3 anchor = d.pos;
+        Vec3 nrm = d.normal;
+        if (d.bodyKind >= 0 && bodyQuery_) {
+            Mat4 m;
+            if (!bodyQuery_(d.bodyKind, d.bodyId, m)) {
+                // The body this mark was stuck to is gone (picked up, removed, respawned):
+                // drop the decal instead of leaving it hovering where the object used to be.
+                decals_.erase(decals_.begin() + long(di));
+                continue;
+            }
+            Vec4 loc = d.bodyInv * Vec4(anchor, 1.0f);
+            anchor = Vec3(m * Vec4(loc.x, loc.y, loc.z, 1.0f));
+            Vec4 ln = d.bodyInv * Vec4(d.normal, 0.0f);
+            nrm = glm::normalize(Mat3(m) * Vec3(ln.x, ln.y, ln.z));
+        }
+        ++di;
         float cr = std::cos(d.rot), sr = std::sin(d.rot);
         Vec3 rx = d.right * cr + d.up * sr;
         Vec3 uy = d.up * cr - d.right * sr;
         unsigned tid = decalTex(d.material);
-        r.drawQuad3D(d.pos, rx, uy, d.size, d.size, Color(1, 1, 1, d.alpha), tid);
+        const float half = d.size * 0.5f;
+
+        // Corner-first fast path: no probe -> plain quad, exactly as before.
+        if (!surfaceQuery_) {
+            r.drawQuad3D(anchor, rx, uy, d.size, d.size, Color(1, 1, 1, d.alpha), tid);
+            continue;
+        }
+        struct GV { Vec3 p; Vec2 uv; bool ok; };
+        GV grid[(N + 1) * (N + 1)];
+        for (int gy = 0; gy <= N; ++gy) {
+            for (int gx = 0; gx <= N; ++gx) {
+                const float u = -1.0f + 2.0f * float(gx) / float(N);
+                const float v = -1.0f + 2.0f * float(gy) / float(N);
+                GV& g = grid[gy * (N + 1) + gx];
+                g.uv = Vec2(float(gx) / float(N), float(gy) / float(N));
+                Vec3 planar = anchor + rx * (u * half) + uy * (v * half);
+                Vec3 hit, hn;
+                // Probe a little further than the offset so an edge vertex still lands.
+                if (surfaceQuery_(planar + nrm * 0.06f, -nrm, 0.20f, hit, hn)) {
+                    g.p = hit + hn * 0.006f;
+                    g.ok = true;
+                } else {
+                    g.p = planar;
+                    g.ok = false;
+                }
+            }
+        }
+        // Draw as a triangle list through the mesh path (one call for the whole patch).
+        std::vector<float> verts, uvs, norms;
+        verts.reserve(size_t(N * N * 6 * 3));
+        uvs.reserve(size_t(N * N * 6 * 2));
+        norms.reserve(size_t(N * N * 6 * 3));
+        auto emit = [&](const GV& a, const GV& b, const GV& c) {
+            for (const GV* g : {&a, &b, &c}) {
+                verts.push_back(g->p.x); verts.push_back(g->p.y); verts.push_back(g->p.z);
+                uvs.push_back(g->uv.x); uvs.push_back(g->uv.y);
+                norms.push_back(nrm.x); norms.push_back(nrm.y); norms.push_back(nrm.z);
+            }
+        };
+        for (int gy = 0; gy < N; ++gy) {
+            for (int gx = 0; gx < N; ++gx) {
+                const GV& a = grid[gy * (N + 1) + gx];
+                const GV& b = grid[gy * (N + 1) + gx + 1];
+                const GV& c = grid[(gy + 1) * (N + 1) + gx + 1];
+                const GV& e = grid[(gy + 1) * (N + 1) + gx];
+                emit(a, b, c);
+                emit(a, c, e);
+            }
+        }
+        Mat4 model = glm::identity<Mat4>();
+        r.drawMesh(verts.data(), int(verts.size() / 3), uvs.data(), norms.data(), model,
+                   Color(1, 1, 1, d.alpha), tid, tid != 0);
     }
     (void)cam;
 }
@@ -252,7 +339,10 @@ void ParticleSystem::spawnExplosion(const Vec3& pos, float radius) {
         Vec3 v = dir * randf(1.5f, 3.6f) * k + Vec3(0, randf(0.1f, 0.6f), 0);
         spawn(ParticleKind::Dust, pos + Vec3(0, 0.05f, 0) + dir * 0.25f * k, v, k * randf(0.9f, 1.3f));
     }
-    addScorch(pos, 0.9f + radius * 0.22f);
+    // NOTE: no scorch here.  spawnExplosion() is called with the BLAST CENTRE, which is
+    // often in mid-air (a rocket that detonated on a wall, a grenade that went off at head
+    // height): the scorch decal then hung in the air under it.  Game::onExplosion() traces
+    // down from the blast and calls addScorch() on the real surface it hits.
 }
 
 void ParticleSystem::spawnMuzzleFlash(const Vec3& pos, const Vec3& dir) {

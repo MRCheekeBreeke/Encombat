@@ -56,8 +56,10 @@
 | `drawBoxRot(..., yaw, ...)` | бокс, повёрнутый вокруг Y (деревья/брёвна/камни на террейне) |
 | `drawBoxTex(..., yaw, color, texId, textured, BoxTex{side,top,bottom}, uvScale)` | три материала на грани (стена/верх/низ), `uvScale` по умолчанию 0.5 |
 | `drawBoxModel(localCenter,size,model,color,tex,textured)` | бокс в пространстве модели (модули на оружии следуют за вьюмоделью) |
-| `drawShadowPoly3D(pts, count, strength)` | проекция выпуклого полигона на землю: multiply-бленд без записи глубины |
-| `drawBoxGroundShadow(center,size,yaw,strength)` | дешёвая контактная тень бокса (два вложенных контура → мягкая кромка) |
+| `drawShadowPoly3D(pts, count, strength, feather?)` | проекция выпуклого полигона на землю (через `pushShadowPoly`): multiply-бленд без записи глубины |
+| `drawBoxGroundShadow(center,size,yaw,strength,feather?)` | контактная тень бокса через `pushShadowPoly` (ядро + кольцо пера) |
+| `pushShadowPoly(pts, count, strength, feather=0.45)` | **мягкая тень**: выпуклый полигон разбивается на веер от центроида (вершины цвета `1-strength`) + внешнее кольцо пера (цвет 1.0), вершины сдвинуты наружу на `feather` м; в GL каждый вершина несёт `uShadow`, в софте — множитель `dk` по строке |
+| `shadowBatchVertexCount()` / `shadowBatchShadeRange(lo,hi)` | диагностика батча теней для тестов (число вершин и разброс затемнения) |
 | `drawLine(a,b,color)` | линия (дебаг, лазеры) |
 | `drawQuad3D(center,right,up,w,h,color,tex)` | билборд |
 | `drawQuad3DUV(...,u0,v0,u1,v1,...)` | билборд — подпрямоугольник атласа (варианты дыма/огня) |
@@ -177,6 +179,41 @@
 - Заливка/блендинг: `opaque` — запись с z-тестом; `hasAlpha` — альфа-микс; `twoSided`
   (карточки) — альфа-бленд, мягкое затенение; `additive` — `+=`; `shadow` — multiply без
   z-записи; `wire` — только рёбра.
+
+## 3b. Декали (`ParticleSystem`, `particles.hpp/.cpp`)
+
+Декали — следы пуль и копоть взрывов — рисуются `renderDecals()` в pass 0 (после трассеров,
+перед 3D-частицами) без записи глубины (альфа-бленд).
+
+- **Структура `Decal`**: `pos`, `normal`, `size`, `material`, `age`, `alpha`, `texId`, а также
+  привязка к динамическому телу `bodyKind` / `bodyId` / `bodyInv` (обратная матрица тела на
+  момент попадания). След на бочке/ящике «ездит» вместе с телом: вершины пересчитываются
+  через `bodyInv`, `renderDecals()` умножает их на текущую матрицу тела.
+- **Поверхность**: `renderDecals` строит сетку **3×3** вокруг `pos` и каждую вершину
+  проецирует на геометрию через колбэк `surfaceQuery_` (`Game::init` ставит его на
+  `traceSegment`): декаль **обтекает** цилиндр бочки/угол — это не плоский квадрат.
+  Если вершина не попала в поверхность (луч не нашёл геометрию в пределах 0.20 м), она
+  остаётся в плоскости касания.
+- `addDecal(pos, normal, size, material, bodyKind=-1, bodyId=0, bodyXform=nullptr)` —
+  позиция приподнята на `normal * 0.006`, чтобы не z-файтиться со стеной.
+- `addScorch(pos, size, normal)` — копоть взрыва (материал 6 → `tex/decal_scorch.etx`):
+  мягкое тёмное пятно, генерируемое `make_assets.py` (`scorch_fn`). `Game::onExplosion`
+  трассирует 6 направлений вниз/в стороны и ставит копоть на **первую найденную
+  поверхность** (поэтому наземный и воздушный взрыв одинаково оставляют пятно на полу,
+  а не в воздухе). Старый квадратный `spawnExplosion`-scorch удалён.
+- **Текстуры**: `decalTex(material)` — 1/5 → `tex/decal_concrete.etx`, 2 →
+  `tex/decal_metal.etx`, 3 → `tex/decal_wood.etx`, 6 → `tex/decal_scorch.etx`,
+  по умолчанию → `tex/decal_hole.etx` (все — RGBA с альфа-каналом).
+- **Альфа-глубина (софт)**: в программном растеризаторе альфа-бленд **пишет `zbuf_` только
+  при `alpha > 0.004`** — раньше он писал `z` даже для полностью прозрачных углов декали и
+  «вырезал» квадрат из того, что нарисовано за ним. Это и убирало «квадратные декали».
+- **Привязка к телу**: `Ballistics` при попадании передаёт `body->ownerKind/ownerId` и
+  `body->transform()` в `spawnImpact`; `PhysicsWorld::addBody` авто-выдаёт уникальный
+  `ownerId` (ownerKind 0), если оба поля нулевые — поэтому у каждой бочки/ящика есть
+  стабильный id для привязки декалей.
+- `kMaxDecals = 96`, срок жизни — `decalLife_` (cvar `fx_decal_life`, по умолчанию cvar 30 с,
+  внутренний дефолт 12 с); последние 30% жизни — плавное затухание `alpha`.
+- Тестовые/консольные помощники: `clearDecals()`, `decalCount()`, `decalAt(i)`.
 
 ## 4. Пост-обработка
 
