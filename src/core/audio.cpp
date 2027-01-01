@@ -404,6 +404,7 @@ void AudioEngine::play(const std::string& name, float gain, float pitch, bool lo
     v.gain = gain; v.pitch = pitch; v.loop = loop;
     v.gainCur = gain;
     v.spatial = false;
+    attachVoiceDspLocked(v);
     pushVoiceLocked(std::move(v));
 }
 
@@ -429,6 +430,7 @@ void AudioEngine::playAt(const std::string& name, float gain, float pitch, const
     v.wetCur = sp.wet;
     v.dopplerCur = 1.0f;
     v.delay = sp.delay;
+    attachVoiceDspLocked(v);
     pushVoiceLocked(std::move(v));
 }
 
@@ -453,6 +455,7 @@ int AudioEngine::playAtVel(const std::string& name, float gain, float pitch, con
     v.hpCur = sp.hp; v.itdCur = sp.itd; v.wetCur = sp.wet;
     v.dopplerCur = sp.doppler;
     v.delay = sp.delay;
+    attachVoiceDspLocked(v);
     int id = nextVoiceId_++;
     if (id <= 0) { nextVoiceId_ = 2; id = 1; }
     v.id = id;
@@ -818,12 +821,37 @@ void AudioEngine::mix(int16_t* out, int frames) {
             v.delay = 0.0f;
         }
         const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch * v.dopplerCur) * double(pitchScale_);
+        // ---- Source stage: resample the voice into dspScratch_, then run its DSP insert.
+        // The insert sits after the DC blocker and before the 3D / HRIR stage, so a radio
+        // effect on a voice is still spatialised afterwards (and a per-voice chain can be
+        // changed or removed while the voice keeps playing).
+        if (dspScratch_.size() < size_t(frames)) dspScratch_.resize(size_t(frames));
+        int nGen = 0;
+        bool finished = false;
+        {
+            const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
+            for (int i = 0; i < frames; ++i) {
+                if (v.pos >= double(total)) {
+                    if (v.loop) v.pos = std::fmod(v.pos, double(total));
+                    else { finished = true; break; }
+                }
+                size_t i0 = size_t(v.pos);
+                size_t i1 = std::min(total - 1, i0 + 1);
+                float frac = float(v.pos - double(i0));
+                float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
+                float hpOut = hpk * (v.hpState + smp - v.hpPrev);
+                v.hpPrev = smp; v.hpState = hpOut;
+                dspScratch_[size_t(nGen++)] = hpOut;
+                v.pos += step;
+            }
+        }
+        if (nGen > 0 && dspOn_ && !v.dsp.empty()) v.dsp.process(dspScratch_.data(), nGen, 1);
+        if (nGen == 0) { if (finished) it = voices_.erase(it); else ++it; continue; }
         if (useHrtf) {
             // ---- Binaural render: the mono voice through a measured HRIR pair ----------
             const int T = hrtf_.taps;
             const float normGain = hrtf_.normGain;
             const float gBin = v.gainCur * normGain * mg * sfxGain_;
-            const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
             const float lpMono = clampf(v.lpMonoCur, 0.002f, 1.0f);
             const float wet = v.wetCur;
             const uint32_t mask = uint32_t(ActiveVoice::kRing - 1);
@@ -836,18 +864,8 @@ void AudioEngine::mix(int16_t* out, int frames) {
             const float pLd = v.hDelayLPrev, pRd = v.hDelayRPrev;
             const int pLi = int(std::floor(pLd)), pRi = int(std::floor(pRd));
             const float pfL = pLd - float(pLi), pfR = pRd - float(pRi);
-            bool finished = false;
-            for (int i = 0; i < frames; ++i) {
-                if (v.pos >= double(total)) {
-                    if (v.loop) v.pos = std::fmod(v.pos, double(total));
-                    else { finished = true; break; }
-                }
-                size_t i0 = size_t(v.pos);
-                size_t i1 = std::min(total - 1, i0 + 1);
-                float frac = float(v.pos - double(i0));
-                float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
-                float hpOut = hpk * (v.hpState + smp - v.hpPrev);
-                v.hpPrev = smp; v.hpState = hpOut;
+            for (int i = 0; i < nGen; ++i) {
+                float hpOut = dspScratch_[size_t(i)];
                 // Air absorption + occlusion low-pass on the mono stream.
                 v.lpMonoState += lpMono * (hpOut - v.lpMonoState);
                 const uint32_t w = v.hPos & mask;
@@ -888,7 +906,6 @@ void AudioEngine::mix(int16_t* out, int frames) {
                 if (wet > 0.0001f)
                     sendAcc_[size_t(i)] += 0.5f * (yL + yR) * gBin * wet / std::max(normGain, 0.001f);
                 v.hPos++;
-                v.pos += step;
             }
             if (finished) it = voices_.erase(it);
             else ++it;
@@ -898,23 +915,10 @@ void AudioEngine::mix(int16_t* out, int frames) {
         const float gR = v.gainCur * v.panRCur * mg * sfxGain_;
         const float lpL = clampf(v.lpLCur, 0.002f, 1.0f);
         const float lpR = clampf(v.lpRCur, 0.002f, 1.0f);
-        const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
         const float itd = v.itdCur;
         const float wet = v.wetCur;
-        bool finished = false;
-        for (int i = 0; i < frames; ++i) {
-            if (v.pos >= double(total)) {
-                if (v.loop) v.pos = std::fmod(v.pos, double(total));
-                else { finished = true; break; }
-            }
-            size_t i0 = size_t(v.pos);
-            size_t i1 = std::min(total - 1, i0 + 1);
-            float frac = float(v.pos - double(i0));
-            float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
-            // DC blocker / slight high-pass.
-            float hpOut = hpk * (v.hpState + smp - v.hpPrev);
-            v.hpPrev = smp;
-            v.hpState = hpOut;
+        for (int i = 0; i < nGen; ++i) {
+            float hpOut = dspScratch_[size_t(i)];
             // ITD ring buffer: write the current sample, read the delayed copy for the far ear.
             v.itdBuf[v.itdIdx & 63] = hpOut;
             float delayed = itdRead(v.itdBuf, v.itdIdx & 63, std::fabs(itd));
@@ -931,7 +935,6 @@ void AudioEngine::mix(int16_t* out, int frames) {
             acc[o + 1] += v.lpRState * gR;
             // Reverb send: only spatial voices feed the bus, scaled by distance/behind.
             if (wet > 0.0001f) sendAcc_[size_t(i)] += 0.5f * (v.lpLState + v.lpRState) * wet;
-            v.pos += step;
         }
         if (finished) it = voices_.erase(it);
         else ++it;
@@ -956,6 +959,9 @@ void AudioEngine::mix(int16_t* out, int frames) {
     // ---- Music bed (2D, bypasses the spatial path and the reverb) ----
     mixMusicLocked(acc, frames);
 
+    // ---- Master DSP: stereo chain on the whole mix (voices + reverb bus + music) ----
+    if (dspOn_ && !masterChain_.empty()) masterChain_.process(acc, frames, 2);
+
     // ---- Soft limiter + conversion ----
     for (int i = 0; i < frames * 2; ++i) {
         float s = acc[size_t(i)];
@@ -963,6 +969,277 @@ void AudioEngine::mix(int16_t* out, int frames) {
         else if (s < -0.75f) s = -0.75f - 0.25f * std::tanh((-s - 0.75f) * 4.0f);
         out[i] = pcmFromFloat(s);
     }
+}
+
+// =====================================================================================
+// Runtime DSP chains (see audio.hpp / dsp.hpp).  Everything below runs on the caller's
+// thread (game / console): the graph is parsed, its delay buffers are allocated and the
+// running voices are re-attached here, so the audio thread only ever multiplies samples.
+// =====================================================================================
+static bool buildChainFrom(const std::string& presetOrSpec, DspChain& out, std::string& err) {
+    std::string s = trim(presetOrSpec);
+    if (s.empty()) { out.clear(); return true; }
+    DspChain c;
+    if (dsp::buildPreset(lower(s), c)) { out = std::move(c); return true; }
+    if (dsp::parseChainSpec(s, c, err)) { out = std::move(c); return true; }
+    return false;
+}
+
+void AudioEngine::prepareChain(DspChain& c) {
+    for (auto& n : c.nodes()) n.prepare();
+}
+
+void AudioEngine::attachVoiceDspLocked(ActiveVoice& v) {
+    if (v.dspExplicit) return;
+    auto it = soundChains_.find(v.name);
+    if (it != soundChains_.end()) {
+        v.dsp = it->second.clone();
+        prepareChain(v.dsp);
+        v.tracksGlobal = false;
+        return;
+    }
+    if (!globalChain_.empty()) {
+        v.dsp = globalChain_.clone();
+        prepareChain(v.dsp);
+        v.tracksGlobal = true;
+        return;
+    }
+    v.dsp.clear();
+    v.tracksGlobal = false;
+}
+
+bool AudioEngine::setMasterChain(const std::string& presetOrSpec, std::string* err) {
+    DspChain c;
+    std::string e;
+    if (!buildChainFrom(presetOrSpec, c, e)) { if (err) *err = e; return false; }
+    prepareChain(c);
+    std::lock_guard<std::mutex> lk(mtx_);
+    masterChain_ = std::move(c);
+    masterName_ = trim(presetOrSpec);
+    return true;
+}
+
+void AudioEngine::clearMasterChain() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    masterChain_.clear();
+    masterName_.clear();
+}
+
+bool AudioEngine::setGlobalChain(const std::string& presetOrSpec, std::string* err) {
+    DspChain c;
+    std::string e;
+    if (!buildChainFrom(presetOrSpec, c, e)) { if (err) *err = e; return false; }
+    prepareChain(c);
+    std::lock_guard<std::mutex> lk(mtx_);
+    globalChain_ = std::move(c);
+    globalName_ = trim(presetOrSpec);
+    // Live voices follow the new global chain unless they carry a chain of their own
+    // (an explicit setVoiceChain or a per-sound rule).
+    for (auto& v : voices_) {
+        if (v.dspExplicit) continue;
+        bool hasRule = soundChains_.count(v.name) != 0;
+        if (hasRule) continue;
+        v.dsp = globalChain_.clone();
+        prepareChain(v.dsp);
+        v.tracksGlobal = !globalChain_.empty();
+    }
+    return true;
+}
+
+void AudioEngine::clearGlobalChain() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    globalChain_.clear();
+    globalName_.clear();
+    for (auto& v : voices_) {
+        if (v.dspExplicit || !v.tracksGlobal) continue;
+        attachVoiceDspLocked(v);
+    }
+}
+
+bool AudioEngine::setVoiceChain(int voiceId, const std::string& presetOrSpec, std::string* err) {
+    DspChain c;
+    std::string e;
+    if (!buildChainFrom(presetOrSpec, c, e)) { if (err) *err = e; return false; }
+    prepareChain(c);
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto& v : voices_) {
+        if (v.id != voiceId) continue;
+        v.dsp = std::move(c);
+        v.dspExplicit = true;
+        v.tracksGlobal = false;
+        return true;
+    }
+    if (err) *err = "no such voice: " + std::to_string(voiceId);
+    return false;
+}
+
+bool AudioEngine::clearVoiceChain(int voiceId) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto& v : voices_) {
+        if (v.id != voiceId) continue;
+        v.dspExplicit = false;
+        v.dsp.clear();
+        v.tracksGlobal = false;
+        attachVoiceDspLocked(v);
+        return true;
+    }
+    return false;
+}
+
+bool AudioEngine::setSoundChain(const std::string& sound, const std::string& presetOrSpec, std::string* err) {
+    DspChain c;
+    std::string e;
+    if (!buildChainFrom(presetOrSpec, c, e)) { if (err) *err = e; return false; }
+    prepareChain(c);
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (c.empty()) {
+        soundChains_.erase(sound);
+        soundChainNames_.erase(sound);
+    } else {
+        soundChains_[sound] = c;
+        soundChainNames_[sound] = trim(presetOrSpec);
+    }
+    // Live voices of that sound (without an explicit chain) pick the rule up immediately.
+    for (auto& v : voices_) {
+        if (v.name != sound || v.dspExplicit) continue;
+        v.tracksGlobal = false;
+        attachVoiceDspLocked(v);
+    }
+    return true;
+}
+
+bool AudioEngine::clearSoundChain(const std::string& sound) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    soundChains_.erase(sound);
+    soundChainNames_.erase(sound);
+    for (auto& v : voices_) {
+        if (v.name != sound || v.dspExplicit) continue;
+        v.tracksGlobal = false;
+        attachVoiceDspLocked(v);
+    }
+    return true;
+}
+
+bool AudioEngine::setChain(const std::string& target, const std::string& presetOrSpec, std::string* err) {
+    std::string t = lower(trim(target));
+    if (t == "master" || t == "mix" || t == "bus") return setMasterChain(presetOrSpec, err);
+    if (t == "global" || t == "voices" || t == "all") return setGlobalChain(presetOrSpec, err);
+    if (t.rfind("voice:", 0) == 0) {
+        int id = 0;
+        try { id = std::stoi(t.substr(6)); } catch (...) { if (err) *err = "bad voice id"; return false; }
+        return setVoiceChain(id, presetOrSpec, err);
+    }
+    if (t.rfind("sound:", 0) == 0) return setSoundChain(target.substr(6), presetOrSpec, err);
+    if (err) *err = "unknown target '" + target + "' (master | global | voice:<id> | sound:<name>)";
+    return false;
+}
+
+bool AudioEngine::clearChain(const std::string& target) {
+    std::string t = lower(trim(target));
+    if (t == "master" || t == "mix" || t == "bus") { clearMasterChain(); return true; }
+    if (t == "global" || t == "voices" || t == "all") { clearGlobalChain(); return true; }
+    if (t == "level") { clearLevelDsp(); return true; }
+    if (t.rfind("voice:", 0) == 0) {
+        try { return clearVoiceChain(std::stoi(t.substr(6))); } catch (...) { return false; }
+    }
+    if (t.rfind("sound:", 0) == 0) return clearSoundChain(target.substr(6));
+    return false;
+}
+
+std::string AudioEngine::describeChain(const std::string& target) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::string t = lower(trim(target));
+    if (t == "master" || t == "mix" || t == "bus") {
+        if (masterChain_.empty()) return "master: none";
+        return "master: [" + masterName_ + "] " + masterChain_.describe();
+    }
+    if (t == "global" || t == "voices" || t == "all") {
+        if (globalChain_.empty()) return "global: none";
+        return "global: [" + globalName_ + "] " + globalChain_.describe();
+    }
+    if (t.rfind("sound:", 0) == 0) {
+        std::string name = target.substr(6);
+        auto it = soundChainNames_.find(name);
+        if (it == soundChainNames_.end()) return "sound:" + name + ": none";
+        auto cit = soundChains_.find(name);
+        return "sound:" + name + ": [" + it->second + "] " + (cit == soundChains_.end() ? std::string("?") : cit->second.describe());
+    }
+    if (t.rfind("voice:", 0) == 0) {
+        int id = 0;
+        try { id = std::stoi(t.substr(6)); } catch (...) { return "bad voice id"; }
+        for (const auto& v : voices_) {
+            if (v.id != id) continue;
+            if (v.dsp.empty()) return "voice:" + std::to_string(id) + ": none";
+            return "voice:" + std::to_string(id) + ": " + v.dsp.describe();
+        }
+        return "no such voice: " + std::to_string(id);
+    }
+    return "unknown target '" + target + "'";
+}
+
+std::vector<std::string> AudioEngine::soundChainRules() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<std::string> out;
+    for (const auto& kv : soundChainNames_) out.push_back(kv.first + " = " + kv.second);
+    return out;
+}
+
+void AudioEngine::resetDsp() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    masterChain_.clear();
+    globalChain_.clear();
+    masterName_.clear();
+    globalName_.clear();
+    soundChains_.clear();
+    soundChainNames_.clear();
+    for (auto& v : voices_) {
+        v.dsp.clear();
+        v.dspExplicit = false;
+        v.tracksGlobal = false;
+    }
+}
+
+void AudioEngine::clearLevelDsp() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    soundChains_.clear();
+    soundChainNames_.clear();
+    for (auto& v : voices_) {
+        if (!v.dspExplicit) continue;
+        v.dsp.clear();
+        v.dspExplicit = false;
+        v.tracksGlobal = false;
+        attachVoiceDspLocked(v);
+    }
+}
+
+size_t AudioEngine::dspMemoryBytes() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    size_t n = masterChain_.bufferBytes() + globalChain_.bufferBytes();
+    for (const auto& kv : soundChains_) n += kv.second.bufferBytes();
+    for (const auto& v : voices_) n += v.dsp.bufferBytes();
+    return n;
+}
+
+size_t AudioEngine::dspChainCount() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    size_t n = masterChain_.empty() ? 0 : 1;
+    n += globalChain_.empty() ? 0 : 1;
+    n += soundChains_.size();
+    for (const auto& v : voices_) if (!v.dsp.empty()) ++n;
+    return n;
+}
+
+std::string AudioEngine::dspSummary() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::string s = "dsp=";
+    s += dspOn_ ? "on" : "off";
+    s += " master=" + (masterChain_.empty() ? std::string("dry") : masterName_ + "(" + std::to_string(masterChain_.size()) + ")");
+    s += " global=" + (globalChain_.empty() ? std::string("dry") : globalName_ + "(" + std::to_string(globalChain_.size()) + ")");
+    s += " rules=" + std::to_string(soundChains_.size());
+    int chained = 0;
+    for (const auto& v : voices_) if (!v.dsp.empty()) ++chained;
+    s += " voices_with_fx=" + std::to_string(chained) + "/" + std::to_string(voices_.size());
+    return s;
 }
 
 // ---- music ------------------------------------------------------------------------
@@ -974,8 +1251,19 @@ struct AudioEngine::MusicDec {
     size_t cursor = 0;
     mp3dec_t dec{};
     int rate = 44100;
-    std::vector<int16_t> ring;      // decoded mono PCM (unconsumed tail)
+    std::vector<int16_t> ring;      // decoded mono PCM; [head, size()) is the unconsumed tail
+    size_t head = 0;                // index of the first unconsumed sample (was erase(begin))
     double resamplePos = 0.0;       // fractional source sample for non-44.1 kHz tracks
+    size_t size() const { return ring.size() - head; }
+    // Drop `n` consumed samples without shifting the whole ring on every audio block:
+    // the head simply advances and the buffer is compacted only when it is mostly dead.
+    void drop(size_t n) {
+        head += std::min(n, size());
+        if (head >= 4096 && head * 2 >= ring.size()) {
+            ring.erase(ring.begin(), ring.begin() + std::ptrdiff_t(head));
+            head = 0;
+        }
+    }
 };
 
 bool AudioEngine::openMusic(const std::string& name) {
@@ -1042,7 +1330,7 @@ void AudioEngine::pumpMusicLocked(size_t wantSamples) {
     mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
     mp3dec_frame_info_t info{};
     int guard = 0;
-    while (md.ring.size() < wantSamples && guard++ < 64) {
+    while (md.size() < wantSamples && guard++ < 64) {
         if (md.cursor >= md.data.size()) {
             // Loop: rewind to the start of the stream (decoder state reset).
             md.cursor = 0;
@@ -1052,7 +1340,7 @@ void AudioEngine::pumpMusicLocked(size_t wantSamples) {
                 md.cursor = std::min(md.data.size(), size_t(10) + tagSize);
             }
             mp3dec_init(&md.dec);
-            if (md.ring.size() > size_t(md.rate) * 2) break;    // already have ~2 s buffered
+            if (md.size() > size_t(md.rate) * 2) break;         // already have ~2 s buffered
             continue;
         }
         int samples = mp3dec_decode_frame(&md.dec, md.data.data() + md.cursor,
@@ -1074,27 +1362,26 @@ void AudioEngine::mixMusicLocked(float* acc, int frames) {
     MusicDec& md = *musicDec_;
     const double step = double(md.rate) / 44100.0;
     pumpMusicLocked(size_t(double(frames) * step) + 2048);
-    if (md.ring.size() < 2) return;
+    const size_t avail = md.size();
+    if (avail < 2) return;
     const float base = musicFade_ * musicGain_ * masterGain_;
     const double startPos = md.resamplePos;
+    const int16_t* ring = md.ring.data() + md.head;
     for (int i = 0; i < frames; ++i) {
         double t = startPos + double(i) * step;
         size_t i0 = size_t(t);
-        if (i0 + 1 >= md.ring.size()) break;             // underrun: silence for the tail
+        if (i0 + 1 >= avail) break;                      // underrun: silence for the tail
         float fr = float(t - double(i0));
-        float smp = float(md.ring[i0]) + (float(md.ring[i0 + 1]) - float(md.ring[i0])) * fr;
+        float smp = float(ring[i0]) + (float(ring[i0 + 1]) - float(ring[i0])) * fr;
         float g = smp / 32768.0f * base;
         size_t o = size_t(i) * 2;
         acc[o] += g;
         acc[o + 1] += g;
     }
     md.resamplePos += double(frames) * step;
-    // Drop consumed samples from the front of the ring so it never grows without bound.
-    size_t drop = std::min(md.ring.size() - 1, size_t(md.resamplePos));
-    if (drop > 0) {
-        md.ring.erase(md.ring.begin(), md.ring.begin() + std::ptrdiff_t(drop));
-        md.resamplePos -= double(drop);
-    }
+    // Advance the read head past the consumed prefix (no O(n) shift per block).
+    size_t drop = std::min(avail - 1, size_t(md.resamplePos));
+    if (drop > 0) { md.drop(drop); md.resamplePos -= double(drop); }
 }
 
 void AudioEngine::playMusic(const std::string& name) {
@@ -1138,6 +1425,7 @@ std::string AudioEngine::statusLine() const {
     if (hrtf_.loaded) s += (binauralOn_ ? "on " : "off ") + hrtf_.name + "(" + std::to_string(hrtf_.total) + "dir/" + std::to_string(hrtf_.taps) + "tap)";
     else s += "none";
     s += " music=" + (music_.empty() ? std::string("none") : music_);
+    s += " " + dspSummary();
     return s;
 }
 

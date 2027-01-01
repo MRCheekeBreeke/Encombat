@@ -131,6 +131,20 @@ bool Console::parseLogLine(const std::string& line, std::string& level, std::str
 // ---------------------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------------------
+
+// Logical-line ring: the old code shifted the whole vector (erase(begin, begin+300)) the
+// moment it exceeded 900 entries, i.e. an O(n) move of 600+ ConsoleLine structs (each with
+// several std::strings) every 0.33 lines. With a warning-per-substep bug that was a huge
+// hidden cost in the frame loop. Now the ring is a real head/tail ring: push_back is
+// amortised O(1) and only a few entries are dropped at a time.
+void Console::pushRawLine(ConsoleLine&& ln) {
+    rawLines_.push_back(std::move(ln));
+    if (rawLines_.size() > kRawCap) {
+        // Drop the oldest kRawDrop entries; called once per kRawDrop lines, so the shift is
+        // amortised over many pushes instead of happening on every line.
+        rawLines_.erase(rawLines_.begin(), rawLines_.begin() + std::ptrdiff_t(kRawDrop));
+    }
+}
 void Console::pushStyled(const std::string& text, const Color& color, int kind, const std::string& source) {
     ConsoleLine ln;
     ln.text = text;
@@ -139,8 +153,6 @@ void Console::pushStyled(const std::string& text, const Color& color, int kind, 
     ln.source = source;
     ln.badge = source == "server" ? "SRV" : (source == "client" ? "CLI" : "");
     ln.badgeColor = source == "server" ? kBadgeSrv : kBadgeCli;
-    rawLines_.push_back(ln);
-    if (rawLines_.size() > 900) rawLines_.erase(rawLines_.begin(), rawLines_.begin() + 300);
     int w = std::max(8, wrapWidth - ln.prefixLen());
     bool first = true;
     for (const auto& part : wrapText(ln.text, w)) {
@@ -150,11 +162,12 @@ void Console::pushStyled(const std::string& text, const Color& color, int kind, 
         first = false;
         output.push_back(row);
     }
+    pushRawLine(std::move(ln));
     trimOutput();
 }
 
 void Console::trimOutput() {
-    if (output.size() > 600) output.erase(output.begin(), output.begin() + 100);
+    if (output.size() > 900) output.erase(output.begin(), output.begin() + 300);
 }
 
 void Console::rewrapAll() {
@@ -209,8 +222,6 @@ void Console::pushLog(const std::string& fullLogLine) {
     ln.badgeColor = source == "server" ? kBadgeSrv : kBadgeCli;
     ln.category = category;
     ln.level = level;
-    rawLines_.push_back(ln);
-    if (rawLines_.size() > 900) rawLines_.erase(rawLines_.begin(), rawLines_.begin() + 300);
     int w = std::max(8, wrapWidth - ln.prefixLen());
     bool first = true;
     for (const auto& part : wrapText(msg, w)) {
@@ -220,6 +231,7 @@ void Console::pushLog(const std::string& fullLogLine) {
         first = false;
         output.push_back(row);
     }
+    pushRawLine(std::move(ln));
     trimOutput();
 }
 

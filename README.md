@@ -9,7 +9,7 @@
 ```bash
 make -j2              # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data   # пересобрать ассеты, уровни и assets.epk
-./build/encombat_tests --data data        # 198 проверок
+./build/encombat_tests --data data        # 398 проверок
 ```
 
 ## Кросс-сборка под Windows x64 (zig)
@@ -142,6 +142,15 @@ idle (цикл) → inspect → draw → reload → fire → melee. Крупны
 `phys_substeps` (0 = авто, 1..8 — жёстко), `phys_timescale` — все читаются в `step()` /
 `Player::update()`. Диагностика — `physinfo`, `phys_dump`, `phys_box/phys_sphere/phys_cyl/
 phys_cone/phys_rain`.
+
+Долгая сессия: широкофазный запрос к сетке (`gridQuery`) сам сбрасывает выходной
+буфер, поэтому переиспользуемый `scratch_` не растёт от шага к шагу (раньше тик
+дорожал тем сильнее, чем дольше шла игра). Пары тел пропускаются, если **ни одно**
+из них не может двигаться (static/sleeping), а проснуться тело может только от
+настоящего импульса (вспомогательный контактный импульс опоры ~`g·h` его не будит).
+Покой определяется и по отсутствию контакта на подшаге (солвер отталкивает тело на
+`depth + 0.0005`), иначе таймер сна сбрасывался каждый второй подшаг и стволы,
+лежащие на полу, никогда не засыпали.
 
 ### Освещение и тени
 
@@ -294,6 +303,10 @@ lan/allowconsole`, `coop`, `cl_teamchat`, `net_interp`, `net_compress`, `testmod
 - звук: `play_at(name, gain, pitch, x, y, z, loop)`, `play_at_vel(name, gain, pitch, x, y, z, vx, vy, vz, loop) -> id`,
   `update_voice(id, x, y, z, vx, vy, vz)`, `stop_voice(id)`, `sound_duration(name)`,
   `play_2d(name, gain, pitch, loop)`;
+- DSP в рантайме: `dsp_set(target, preset_or_spec) -> ok, err`, `dsp_clear(target | "all")`,
+  `dsp_describe(target)`, `dsp_presets()`, `dsp_types()`, `dsp_preset_help(name)`,
+  `dsp_reset()` (target = `master | global | voice:<id> | sound:<name>`; `dsp_clear("level")`
+  снимает только правила и голосовые цепочки карты);
 - слушатель/игрок: `listener() -> x, y, z, yaw, pitch`, `player_pos() -> x, y, z`,
   `set_player_pos(x, y, z)`, `freeze_player(on)`;
 - подача: `set_caption(text)`, `set_caption_sub(text)`, `set_hud_visible(on)`,
@@ -326,9 +339,14 @@ API уровня (`freeze_player`, `set_hud_visible(false)`, `set_viewmodel_visi
    высоте) с периодом 1.3 с в течение 10 с: панорама ездит от края до края, ITD меняет
    знак, тень головы переключает уши, а Допплер даёт ±~4.7 % тона (источник то
    приближается с 4.5 до 1.6 м, то удаляется). Голос двигается через
-   `AudioEngine::updateVoice()` каждый кадр.
-3. **«Тест завершён»** — финальная фраза спереди, после неё — `leaveToMenu()` в то меню,
-   откуда уровень запущен.
+   `AudioEngine::updateVoice()` каждый кадр. Скрипт **из Lua** вешает на этот живой
+   голос DSP-цепочку (`dsp_set("voice:" .. id, "ringmod freq=52 ... | pitchshift ...")`):
+   тот же тон звучит «роботизированно», оставаясь пространственным (цепочка — до HRTF).
+3. **«Тест завершён»** — финальная фраза спереди (тот же файл, что и в п.1, но через
+   отслеживаемый голос `play_at_vel(..., 0,0,0, false)`), и скрипт накладывает на неё
+   `dsp_set("voice:" .. id, "radio")` — полоса 300–3400 Гц, клип, шум, компрессия;
+   затем `leaveToMenu()` в то меню, откуда уровень запущен. На выходе скрипт вызывает
+   `dsp_clear("level")`, так что эффекты карты не переезжают в следующую.
 
 `Esc` (или консольная команда `map <другая>`) прерывает тест и уводит в меню. Проверки
 сценария — в `src/tests.cpp` (блок 8d): встроенный скрипт и его состояние (`snd_state()`),
@@ -382,8 +400,93 @@ API уровня (`freeze_player`, `set_hud_visible(false)`, `set_viewmodel_visi
 Задержка/окклюзия — поблочные (≈23 мс), реверб — простая шина, без трассировки отражений.
 Данные HRTF — SADIE II (Apache-2.0), сжатие/ресемпл — `tools/hrtf_pack.py` (см. CREDITS).
 
+## DSP: эффекты в рантайме
+
+Звук можно менять **не трогая файлы**: DSP-цепочки обрабатывают сэмплы в момент
+воспроизведения (и на голосах, и на итоговом миксе). Одну и ту же озвучку можно
+проиграть «сухой», по рации, через телефон, из собора или «под водой» — без
+перегенерации `.ews`.
+
+**Где живёт цепочка (target):**
+
+| target | что обрабатывает | канал |
+|---|---|---|
+| `master` | итоговый микс: все голоса + шина реверба + музыка, до soft-limiter | стерео |
+| `global` | все голоса, у которых нет своей цепочки (копия на каждый голос) | моно |
+| `sound:<имя>` | правило: каждый голос данного звука (напр. `snd/tts_radio.ews`) | моно |
+| `voice:<id>` | один живой голос (id из `play_at_vel`/Lua) | моно |
+
+**Голосовые цепочки (mono) стоят ПОСЛЕ DC-фильтра и ДО 3D/HRTF-этапа** — то есть
+рация/телефон на голосе всё равно пространственно позиционируется (бинаурально),
+а не превращается в плоский 2D-звук. Цепочка `master` — уже после HRTF/панорамы и реверба.
+
+**Типы эффектов (23, `dsp_types`):** `gain`, `biquad` (LP/HP/BP/notch/peak/shelf),
+`distortion` (soft/hard/tube/fold/fuzz), `compressor`, `limiter`, `gate`,
+`bitcrush`, `ringmod`, `tremolo`, `delay` (ping-pong, tone), `reverb`
+(Schroeder: 4 комба + 2 оллпаса на канал), `chorus`, `flanger`, `phaser` (2–8
+стадий), `vibrato`, `pitchshift`, `formant`, `noise` (white/pink/brown),
+`autowah`, `comb`, `stereowidth`, `haas`, `crossfeed` (три последних — только
+стерео-цепи; на моно-голосе пропускаются).
+
+**Пресеты (38, `dsp_presets`):** `none, radio, walkie, telephone, megaphone,
+pa_system, helmet, lofi, vinyl, tape, vhs, underwater, muffled, small_room, room,
+hall, cave, canyon, warehouse, cathedral, radio_room, robot, alien, chorus_wide,
+flange_jet, phaser_sweep, tremolo_deep, bit_arcade, dist_metal, overdrive,
+autowah_funk, ambient_swell, voice_comm, master_punch, master_loud, master_tape,
+master_wide, master_radio`. `dsp_preset_help <имя>` показывает описание и
+раскладку цепочки; `dsp_preset <имя> [target]` применяет.
+
+**Синтаксис spec** (одна строка, узлы через `|` или `\n`; `!`/`-` перед именем
+выключает узел; `key=value`; enum-значения — `kind=hp`, `mode=hard`, `shape=sine`,
+`type=pink`):
+
+```
+dsp master "biquad kind=hp freq=300 q=0.9 | distortion mode=hard drive=6 mix=0.55 | compressor threshold=-20 ratio=5 makeup=4 | limiter threshold=-1"
+dsp sound snd/tts_p01.ews radio_room
+dsp global "biquad kind=lp freq=4000 q=0.7"
+dsp_global "biquad kind=lp freq=4000 q=0.7"   (то же, короткой командой)
+dsp_clear master | dsp_clear all
+```
+
+**Команды консоли:** `dsp <target> [spec|preset]` (пусто — показать), `dsp_master`,
+`dsp_global`, `dsp_voice <id>`, `dsp_sound <sound>`, `dsp_preset <name> [target]`,
+`dsp_clear [target|all]`, `dsp_presets`, `dsp_preset_help <name>`, `dsp_types`,
+`dsp_rules` (правила `sound:*` + память буферов), `dsp_status`.
+
+**CVar-ы:** `snd_dsp` (1 — DSP включён; 0 — байпас всех цепочек, сами цепочки
+сохраняются), `snd_dsp_master`, `snd_dsp_global` — строка пресета или spec (пусто —
+нет). Цепочки `master`/`global`/`sound:*` сохраняются в `config.ini` (секция
+`[audio]`, ключи `dsp_master`, `dsp_global`, `dsp_sound.<имя>`) и восстанавливаются
+при старте; при смене карты сбрасываются только правила и голосовые цепочки
+(`dsp_clear`/`dsp_reset` в скрипте — полностью), чтобы эффекты уровня не
+«протекали» в следующую карту.
+
+**Lua (скрипты уровня, без изменения exe):** `dsp_set(target, preset_or_spec)` →
+`true, nil` или `false, err`; `dsp_clear(target | "all")`; `dsp_describe(target)`;
+`dsp_presets()`; `dsp_types()`; `dsp_preset_help(name)`; `dsp_reset()`.
+Скрипт карты может, например, на прологе включить `dsp_sound` для переговоров и
+выключить при выходе; `voice:<id>` — эффект на конкретном живом голосе
+(`play_at_vel` возвращает id).
+
+**Ограничения (честно):**
+- вся обработка — **44.1 кГц**, без оверсэмплинга вокруг нелинейностей (драйв на
+  высоких `drive` может давать алиасинг);
+- питч-шифт (`pitchshift`) и форманты (`formant`) — **гранулярные** (задержка с
+  окном), без фазового вокодера: на больших интервалах «плавают», независимого
+  сохранения питча с формантами нет (форманты — 3 резонансных биквада);
+- реверб — **Schroeder** (4 комба + 2 оллпаса на канал), без ранних отражений и
+  без свёртки с измеренным импульсным откликом; параметр `width` реверба
+  огрубляет стерео-ширину всего узла (не только wet);
+- лимитер — без look-ahead (поблочный, ~23 мс как весь микшер);
+- голосовые DSP-цепочки моно (стерео-эффекты `stereowidth`/`haas`/`crossfeed` на
+  них пропускаются) — стерео доступно только на `master`;
+- обработка идёт по блокам 1024 сэмпла (~23 мс), как и весь микшер;
+- буферы задержек аллоцируются при установке цепочки (не в аудио-потоке);
+  `dsp_rules`/`dsp_status` показывают суммарный объём.
+
 Переключатели: `snd_3d`, `snd_hrtf`, `snd_doppler`, `snd_occlusion`, `snd_speed_of_sound`,
-`snd_channels`, `snd_volume`, `snd_musicvolume`. Диагностика в консоли:
+`snd_channels`, `snd_volume`, `snd_musicvolume`, `snd_dsp` (+ `snd_dsp_master`,
+`snd_dsp_global`). Диагностика в консоли:
 `audio_status` (звуки/голоса/флаги/HRTF-набор/трек/вывод), `audio_probe <x y z>` (громкость,
 панорама, ITD, ФНЧ, допплер, задержка + для HRTF: баланс ушей, ITD, задержки ушей,
 яркость и энергия HRIR), `sound_at <name> <x y z>` — проиграть звук в точке мира,

@@ -55,6 +55,17 @@ public:
     static std::string levelName(Level l);
     static int sessionErrors() { return sessionErrors_; }
     static int sessionWarnings() { return sessionWarnings_; }
+    // Long-session log hygiene: identical warnings/errors are collapsed into one line per
+    // category+message with a "(xN)" counter (a per-frame physics warning used to write
+    // ~2500 lines a second, flushing the file every line). Returns the number of lines the
+    // last such group suppressed (0 when the line was written normally) and the suppressed
+    // total so far, for the session summary.
+    static int suppressedLines() { return suppressed_; }
+    // Log file size cap in bytes (0 = unlimited). When the active log exceeds it, it is
+    // rotated to <path>.previous and a fresh file is opened with a "- rotated" note.
+    static void setMaxFileBytes(size_t n) { maxFileBytes_ = n; }
+    static size_t maxFileBytes() { return maxFileBytes_; }
+    static size_t fileBytes();
     // Counts across the in-memory ring (not just the session counters) for `log_stats`.
     static int countLevel(Level l);
 
@@ -68,6 +79,13 @@ private:
     static int sessionErrors_;
     static int sessionWarnings_;
     static std::string source_;
+    static int suppressed_;
+    static size_t maxFileBytes_;
+    // Dedup state: last warning/error key and repeat count.
+    static std::string lastWarnKey_;
+    static int lastWarnCount_;
+    static double lastWarnTime_;
+    static void rotateFileLocked(const std::string& note);
 };
 
 } // namespace enc

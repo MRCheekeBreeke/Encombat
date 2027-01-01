@@ -259,6 +259,12 @@ bool ModelManager::loadBinary(const std::string& name, Model& m) {
     return true;
 }
 
+extern Renderer* g_renderer;
+void ModelManager::clearAll() {
+    models_.clear();
+    if (g_renderer) g_renderer->clearMeshCache();
+}
+
 const Model* ModelManager::load(const std::string& name) {
     auto it = models_.find(name);
     if (it != models_.end()) return &it->second;
@@ -345,12 +351,14 @@ void ModelManager::drawPose(const Model* m, const std::vector<Mat4>& boneWorld, 
             }
         }
         // dynamic path: vertices change every frame (no cache entry for the temp buffers)
+        if (g_renderer) g_renderer->setDynamicVertexSource(skinPos_.data(), sm.hasVC ? sm.fCol.data() : nullptr);
         if (sm.hasVC)
             g_renderer->drawMeshVC(skinPos_.data(), n, textured ? sm.fUV.data() : nullptr, skinNrm_.data(),
                                    sm.fCol.data(), model, c, tex, textured);
         else
             g_renderer->drawMesh(skinPos_.data(), n, textured ? sm.fUV.data() : nullptr, skinNrm_.data(),
                                  model, c, tex, textured);
+        if (g_renderer) g_renderer->setDynamicVertexSource(nullptr, nullptr);
     }
 }
 

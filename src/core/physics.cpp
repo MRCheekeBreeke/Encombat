@@ -141,6 +141,13 @@ void PhysicsWorld::gridInsert(int idx, const AABB& box) {
 }
 
 void PhysicsWorld::gridQuery(const AABB& q, std::vector<int>& out) const {
+    // The output is a fresh result set: callers reuse one scratch vector across calls
+    // without clearing it (PhysicsWorld::step does), so the query itself must reset it.
+    // Without this the vector grew by one body's worth of cells on EVERY substep and
+    // every body paid for the whole ever-growing list (hundreds of ms per tick after a
+    // long session and it never stopped growing - the "gets laggier the longer you play"
+    // bug).
+    out.clear();
     if (!gridBuilt_ || grid_.empty()) return;
     int x0 = std::max(0, int((q.min.x - gridOrigin_.x) / gridCell_));
     int y0 = std::max(0, int((q.min.y - gridOrigin_.y) / gridCell_));
@@ -200,8 +207,18 @@ void PhysicsWorld::applyImpulse(RigidBody& b, const Vec3& impulse, const Vec3& w
     Vec3 r = worldPoint - b.pos;
     b.linVel += impulse * b.invMass;
     b.angVel += b.invInertia * glm::cross(r, impulse);
-    b.sleeping = false;
-    b.sleepTimer = 0;
+    // Only a real kick wakes a body. The contact solver pushes every resting body out of the
+    // floor with a tiny supporting impulse on each substep; resetting the sleep timer there
+    // meant a settled body never accumulated the 0.45 s it needs to fall asleep - the sleep
+    // code below was effectively dead and every resting gun stayed awake forever (60 of
+    // them -> 100+ ms per tick after a long session).
+    // The supporting impulse of a resting contact is about g*h (~0.05 m/s per substep), so
+    // the wake threshold has to sit clearly above that: a real bullet hit or blast is 10x+.
+    float dv = glm::length(impulse) * b.invMass;
+    if (dv > 0.25f) {
+        b.sleeping = false;
+        b.sleepTimer = 0;
+    }
 }
 
 void PhysicsWorld::clampToBounds(RigidBody& b) {
@@ -211,13 +228,35 @@ void PhysicsWorld::clampToBounds(RigidBody& b) {
     if (b.pos.x < boundsMin_.x || b.pos.x > boundsMax_.x) escaped = true;
     if (b.pos.z < boundsMin_.z || b.pos.z > boundsMax_.z) escaped = true;
     if (!escaped) return;
-    b.pos = b.homePos;
+    // A body whose HOME position is itself outside the box can never be "restored": it would
+    // be clamped again on the very next substep (this is what produced thousands of
+    // "left the level, restored to spawn" warnings a second on a mis-sized map). Such a
+    // body is parked at the closest point inside the box instead and counted once.
+    auto inside = [&](const Vec3& p) {
+        return p.y >= boundsMin_.y && p.x >= boundsMin_.x && p.x <= boundsMax_.x &&
+               p.z >= boundsMin_.z && p.z <= boundsMax_.z;
+    };
+    Vec3 target = b.homePos;
+    if (!inside(target)) {
+        target.x = clampf(target.x, boundsMin_.x, boundsMax_.x);
+        target.z = clampf(target.z, boundsMin_.z, boundsMax_.z);
+        target.y = std::max(target.y, boundsMin_.y);
+        // Re-home so later respawns do not repeat the work; only warn once per body.
+        b.homePos = target;
+        if (!b.boundsWarned) {
+            b.boundsWarned = true;
+            LOGW_C("physics", "body " + std::to_string(b.id) +
+                              " spawned outside the level bounds, clamped to the border");
+        }
+    } else {
+        LOGW_C("physics", "body " + std::to_string(b.id) + " left the level, restored to spawn");
+    }
+    b.pos = target;
     b.orient = Quat(1, 0, 0, 0);
     b.linVel = Vec3(0); b.angVel = Vec3(0);
     b.sleeping = false; b.sleepTimer = 0;
     b.invInertia = b.invInertiaLocal;
     respawnCount_++;
-    LOGW_C("physics", "body " + std::to_string(b.id) + " left the level, restored to spawn");
 }
 
 // Exact surface contact for a sphere against a box: the closest point on the box to the
@@ -554,18 +593,37 @@ void PhysicsWorld::step(float dt) {
             }
             clampToBounds(b);
         }
-        // Body/body contacts (N is small: props and pickups only).
-        for (size_t i = 0; i < bodies_.size(); ++i)
+        // Body/body contacts. The world can hold hundreds of bodies (map props + every dropped
+        // weapon), so the pair loop is O(n^2): skip a pair outright when NEITHER side can move.
+        // Two sleeping bodies cannot touch each other into motion; a static/sleeping pair only
+        // wakes the sleeping one if the static body moved, which never happens here.
+        for (size_t i = 0; i < bodies_.size(); ++i) {
+            RigidBody& ai = bodies_[i];
+            bool iCanMove = ai.dynamic && !ai.sleeping;
             for (size_t j = i + 1; j < bodies_.size(); ++j) {
-                if (bodies_[i].kind == BodyKind::Static && bodies_[j].kind == BodyKind::Static) continue;
-                if (!bodies_[i].dynamic && !bodies_[j].dynamic) continue;
+                RigidBody& bj = bodies_[j];
+                bool jCanMove = bj.dynamic && !bj.sleeping;
+                // Neither side can move: static-static, static-sleeping, sleeping-sleeping.
+                // A sleeping body is re-checked against the statics by the support test above,
+                // and a wake-up (impulse, contact with a moving body) resets its timer.
+                if (!iCanMove && !jCanMove) continue;
                 stats_.pairTests++;
-                resolvePair(bodies_[i], bodies_[j]);
+                resolvePair(ai, bj);
             }
+        }
         for (auto& b : bodies_) {
             if (b.kind == BodyKind::Static || !b.dynamic || b.sleeping) continue;
             bool still = glm::length(b.linVel) < 0.08f && glm::length(b.angVel) < 0.35f;
-            if (still && (b.contacts > 0 || b.grounded)) {
+            // The support test has to survive the contact solver's separation epsilon: a body
+            // resting on a floor is pushed out by `depth + 0.0005` every substep, so on the
+            // next substep it is 0.5 mm clear of the surface and reports contacts == 0 (the
+            // bookkeeping is reset per substep).  The old `contacts > 0` gate therefore broke
+            // on every other substep and the sleep timer never reached its threshold - settled
+            // guns stayed awake forever, and 60 of them made every later tick cost 100+ ms.
+            // A body that is not falling and has not moved from sleepPos is at rest even on a
+            // substep where the solver does not touch it.
+            bool supported = b.contacts > 0 || b.grounded || (std::abs(b.linVel.y) < 0.08f);
+            if (still && supported) {
                 b.sleepTimer += h;
                 if (b.sleepTimer > 0.45f) {
                     b.sleeping = true;

@@ -183,6 +183,9 @@ private:
     std::vector<std::string> tabMatches_;
     int tabIndex_ = 0;
     std::vector<ConsoleLine> rawLines_;  // logical (unwrapped) lines, re-wrapped on resize
+    static constexpr size_t kRawCap = 900;    // logical-line ring cap
+    static constexpr size_t kRawDrop = 300;   // entries dropped in one go when the cap is hit
+    void pushRawLine(ConsoleLine&& ln);
     float inputOriginX_ = 12.0f;         // screen x of input byte 0 in the last render
     std::vector<int> shown_;             // output index shown on each visible row
     int selAnchor_ = -1;                 // caret anchor while a selection is active

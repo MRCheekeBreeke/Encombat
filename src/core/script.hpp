@@ -21,6 +21,17 @@ public:
         void (*stopVoice)(int id) = nullptr;
         float (*soundDuration)(const std::string& sound) = nullptr;
         void (*play2D)(const std::string& sound, float gain, float pitch, bool loop) = nullptr;
+        // --- runtime DSP chains (audio.hpp / dsp.hpp): target = "master" | "global" |
+        // "voice:<id>" | "sound:<name>", value = preset name or chain spec.  A level script
+        // can build any chain it wants while the level runs; sound rules and voice chains
+        // are dropped when the level unloads.
+        bool (*dspSet)(const std::string& target, const std::string& presetOrSpec, std::string* err) = nullptr;
+        bool (*dspClear)(const std::string& target) = nullptr;
+        std::string (*dspDescribe)(const std::string& target) = nullptr;
+        std::string (*dspPresetList)() = nullptr;
+        std::string (*dspTypeList)() = nullptr;
+        std::string (*dspPresetHelp)(const std::string& preset) = nullptr;
+        void (*dspReset)() = nullptr;
         // --- listener / player ---
         void (*getListener)(float* pos3, float* yaw, float* pitch) = nullptr;   // camera eye + angles
         void (*getPlayerPos)(float* out3) = nullptr;                             // feet position

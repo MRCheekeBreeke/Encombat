@@ -30,7 +30,7 @@ struct GroundWeapon {
 
 class Game {
 public:
-    bool init(const std::string& dataDir, bool dedicated = false, bool softwareRenderer = false);
+    bool init(const std::string& dataDir, bool dedicated = false, bool softwareRenderer = false, bool readOnlyConfig = false);
     void shutdown();
     void tick(float dt);
     void render();
@@ -210,6 +210,9 @@ private:
     float fxMuzzleLight_ = 1.0f;
     bool fxTracers_ = true;              // fx_tracer
     bool inDev_ = true;                  // in_developer
+    // Batched mouse diagnostics (in_developer): accumulated delta, event count and timer.
+    float mouseLogX_ = 0.0f, mouseLogY_ = 0.0f, mouseLogT_ = 0.25f;
+    int mouseLogN_ = 0;
     int netRate_ = 30;                   // net_rate (server state broadcast Hz)
     float netTimer_ = 0.0f;
     // ---- demo record / playback state ----
@@ -231,6 +234,10 @@ private:
     void applyDemoPose(const DemoFrame& f);
     void updateDemoPlayback(float dt);
     void saveSettings();
+    // Writes the active DSP chains into config.ini ([audio] dsp_master / dsp_global /
+    // dsp_sound.<name>) so a chain built in the console or by a level script survives a
+    // restart.  Called after every chain change.
+    void persistDsp();
     void applyWindowSettings();
     void handleConsoleInput(Input& input);
     void updateConsoleFromLog(enc::Log::Level lvl, const std::string& line);
@@ -247,6 +254,11 @@ public:
     void updateAmbience(float dt);
     std::string ambSound_;
     float ambTimer_ = 4.0f;
+    // Automated runs (the headless test suite, benchmarks) must neither rewrite nor read
+    // back the user's config.ini: DSP commands call persistDsp()/saveSettings(), so a test
+    // run would otherwise mutate the local configuration AND depend on whatever chains the
+    // developer had saved there.  true for the player, false for Game::init(..., readOnlyConfig=true).
+    bool persistConfig_ = true;
     void updatePickup();
     void interactPickup();
     bool traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const;

@@ -28,6 +28,11 @@ Log::SinkFn Log::sink_;
 int Log::sessionErrors_ = 0;
 int Log::sessionWarnings_ = 0;
 std::string Log::source_ = "client";
+int Log::suppressed_ = 0;
+size_t Log::maxFileBytes_ = 16u * 1024u * 1024u;      // 16 MiB per session log
+std::string Log::lastWarnKey_;
+int Log::lastWarnCount_ = 0;
+double Log::lastWarnTime_ = -1e9;
 
 namespace {
 std::mutex g_logMutex;
@@ -175,6 +180,10 @@ void Log::init(const std::string& path, const std::string& header) {
         lines_.clear();
         sessionErrors_ = 0;
         sessionWarnings_ = 0;
+        suppressed_ = 0;
+        lastWarnKey_.clear();
+        lastWarnCount_ = 0;
+        lastWarnTime_ = -1e9;
     }
     attachStdoutIfPossible();
     enableCrashHandlers();
@@ -219,6 +228,7 @@ void Log::shutdown() {
     if (g_logFile) {
         std::string summary = "session finished: " + std::to_string(sessionErrors_) + " errors, " +
                               std::to_string(sessionWarnings_) + " warnings";
+        if (suppressed_ > 0) summary += " (" + std::to_string(suppressed_) + " repeated warnings collapsed)";
         std::fprintf(g_logFile, "[session] %s\n", summary.c_str());
         std::fclose(g_logFile);
         g_logFile = nullptr;
@@ -243,6 +253,37 @@ static std::string nowStamp() {
     return buf;
 }
 
+size_t Log::fileBytes() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (!g_logFile || path_.empty()) return 0;
+    struct stat st{};
+    if (::stat(path_.c_str(), &st) != 0) return 0;
+    return size_t(st.st_size);
+}
+
+// Rotate the live log file once it grows past maxFileBytes_: the previous content is kept
+// as <path>.previous (single generation, so disk use is bounded) and a new file is opened.
+// Long sessions with a noisy subsystem therefore never produce a multi-gigabyte log.
+void Log::rotateFileLocked(const std::string& note) {
+    if (!g_logFile) return;
+    std::fclose(g_logFile);
+    g_logFile = nullptr;
+    std::string prev = path_ + ".previous";
+    std::remove(prev.c_str());
+    std::rename(path_.c_str(), prev.c_str());
+    g_logFile = std::fopen(path_.c_str(), "wb");
+    if (g_logFile) {
+        std::time_t t = std::time(nullptr);
+        char ts[64] = {};
+        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+        std::fprintf(g_logFile, "============================================================\n");
+        std::fprintf(g_logFile, " ENCOMBAT // 2082 - session log (rotated %s)\n", ts);
+        std::fprintf(g_logFile, " %s\n", note.c_str());
+        std::fprintf(g_logFile, "============================================================\n");
+        std::fflush(g_logFile);
+    }
+}
+
 void Log::write(Level lvl, const std::string& category, const std::string& msg,
                 const char* source, bool toSink) {
     if (int(lvl) < int(level_)) return;
@@ -252,6 +293,40 @@ void Log::write(Level lvl, const std::string& category, const std::string& msg,
         std::lock_guard<std::mutex> lock(g_logMutex);
         if (lvl == Level::Error) sessionErrors_++;
         else if (lvl == Level::Warn) sessionWarnings_++;
+        // Collapse identical warnings/errors (physics clamp spam, repeated asset misses):
+        // the first occurrence is written in full, repeats of the same category+message
+        // within a 10 s window are counted and only summarised once the message changes or
+        // the window expires. Without this a bug that fires every physics substep wrote
+        // thousands of lines a second (and an fflush per line).
+        if (lvl == Level::Warn || lvl == Level::Error) {
+            std::string key = category + "|" + msg;
+            double nowS = double(std::time(nullptr));
+            if (key == lastWarnKey_ && nowS - lastWarnTime_ < 10.0) {
+                lastWarnCount_++;
+                suppressed_++;
+                return;                       // counted, not written
+            }
+            if (!lastWarnKey_.empty() && lastWarnCount_ > 0) {
+                std::string recap = nowStamp() + " [" + levelName(lvl) + "] [" + src + "] [" + category +
+                                    "] (previous message repeated " + std::to_string(lastWarnCount_) + " more time(s))";
+                lines_.push_back(recap);
+                if (echo_ && g_stdoutConsole) std::fprintf(stdout, "%s\n", recap.c_str());
+                if (fileEnabled_ && g_logFile) std::fprintf(g_logFile, "%s\n", recap.c_str());
+            }
+            lastWarnKey_ = key;
+            lastWarnCount_ = 0;
+            lastWarnTime_ = nowS;
+        } else if (!lastWarnKey_.empty() && lastWarnCount_ > 0) {
+            // A normal line closes a repeat run: flush its summary before the new line.
+            std::string recap = nowStamp() + " [INFO] [" + src + "] [" + category + "] (previous message repeated " +
+                                std::to_string(lastWarnCount_) + " more time(s))";
+            lines_.push_back(recap);
+            if (echo_ && g_stdoutConsole) std::fprintf(stdout, "%s\n", recap.c_str());
+            if (fileEnabled_ && g_logFile) std::fprintf(g_logFile, "%s\n", recap.c_str());
+            lastWarnKey_.clear();
+            lastWarnCount_ = 0;
+        }
+        if (lvl != Level::Warn && lvl != Level::Error) { /* dedup bookkeeping only */ }
         lines_.push_back(line);
         if (lines_.size() > 4000) lines_.erase(lines_.begin(), lines_.begin() + 1000);
         if (echo_ && g_stdoutConsole) {
@@ -261,6 +336,16 @@ void Log::write(Level lvl, const std::string& category, const std::string& msg,
         if (fileEnabled_ && g_logFile) {
             std::fprintf(g_logFile, "%s\n", line.c_str());
             std::fflush(g_logFile);
+            if (maxFileBytes_ > 0) {
+                static double lastCheck = 0.0;
+                double nowS = double(std::time(nullptr));
+                if (nowS != lastCheck) {
+                    lastCheck = nowS;
+                    struct stat st{};
+                    if (!path_.empty() && ::stat(path_.c_str(), &st) == 0 && size_t(st.st_size) > maxFileBytes_)
+                        rotateFileLocked("log file reached its size cap; earlier lines are in " + path_ + ".previous");
+                }
+            }
         }
     }
     if (toSink && sink_) sink_(lvl, line);

@@ -292,8 +292,67 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         level_.layers.push_back(chain[i].first);
     }
     mapName_ = chain.back().first;
-    // Playable bounds come from the level file (v2). For v1 levels fall back to the footprint
-    // of the visible solid geometry.
+    // Playable bounds can come from the level file (v2) or be derived from the footprint of
+    // the visible solid geometry.  The derived box is ALSO used to widen an authored box
+    // that does not cover the level: `level_bounds(boxes)` only looks at visible solids and
+    // skips distant aprons, so a terrain map with a couple of small bunkers produced a box
+    // of 49 x 28 m while its spawn point and props sat tens of metres outside it - every
+    // prop then failed the physics clamp on the first tick and got teleported to its home
+    // position ~86 times a second, spamming the log and burning substeps on dead bodies.
+    {
+        bool anyVis = false;
+        Vec3 mn(1e9f), mx(-1e9f);
+        for (auto& b : level_.boxes) {
+            if (!b.solid || !b.visible) continue;
+            if (b.size.y > 24.0f) continue;
+            Vec3 lo = b.pos - b.size * 0.5f, hi = b.pos + b.size * 0.5f;
+            mn = glm::min(mn, Vec3(lo.x, lo.y, lo.z));
+            mx = glm::max(mx, Vec3(hi.x, hi.y, hi.z));
+            anyVis = true;
+        }
+        if (anyVis) {
+            const float pad = 8.0f;
+            // Special case: a map built on a heightfield with almost no solid architecture
+            // (forest valley, snow fields) has a footprint that does not describe the
+            // playable area; the boundary walls of the map do.  Use the invisible walls'
+            // extent when the visible solids are a tiny island in the middle of them.
+            Vec3 wmn(1e9f), wmx(-1e9f);
+            bool anyWall = false;
+            for (auto& b : level_.boxes) {
+                if (b.visible || !b.solid) continue;
+                Vec3 lo = b.pos - b.size * 0.5f, hi = b.pos + b.size * 0.5f;
+                wmn = glm::min(wmn, lo); wmx = glm::max(wmx, hi);
+                anyWall = true;
+            }
+            bool tiny = (mx.x - mn.x) < 80.0f || (mx.z - mn.z) < 80.0f;
+            bool wallCovers = level_.terrain.present && anyWall && tiny &&
+                              wmx.x - wmn.x > (mx.x - mn.x) * 1.5f && wmx.z - wmn.z > (mx.z - mn.z) * 1.5f;
+            if (wallCovers) {
+                mn = Vec3(std::min(mn.x, wmn.x), mn.y, std::min(mn.z, wmn.z));
+                mx = Vec3(std::max(mx.x, wmx.x), mx.y, std::max(mx.z, wmx.z));
+            }
+            Vec3 dmin(mn.x - pad, -50.0f, mn.z - pad);
+            Vec3 dmax(mx.x + pad, std::max(400.0f, mx.y), mx.z + pad);
+            if (!level_.hasBounds) {
+                level_.boundsMin = dmin;
+                level_.boundsMax = dmax;
+                level_.hasBounds = true;
+            } else {
+                // Never shrink an authored box; grow it so the spawn points, props and the
+                // player's feet distance always sit inside.
+                Vec3 emin = glm::min(level_.boundsMin, dmin);
+                Vec3 emax = glm::max(level_.boundsMax, dmax);
+                if (emin.x != level_.boundsMin.x || emin.z != level_.boundsMin.z ||
+                    emax.x != level_.boundsMax.x || emax.z != level_.boundsMax.z) {
+                    LOGW_C("world", "level bounds widened to cover the map: " +
+                           std::to_string(emin.x) + ".." + std::to_string(emax.x) + " x " +
+                           std::to_string(emin.z) + ".." + std::to_string(emax.z));
+                    level_.boundsMin = emin;
+                    level_.boundsMax = emax;
+                }
+            }
+        }
+    }
     if (!level_.hasBounds) {
         bool any = false;
         Vec3 mn(1e9f), mx(-1e9f);

@@ -142,6 +142,47 @@ static int lua_level_play_2d(lua_State* L) {
     if (api().play2D) api().play2D(snd, gain, pitch, loop);
     return 0;
 }
+static int lua_level_dsp_set(lua_State* L) {
+    const char* target = luaL_checkstring(L, 1);
+    const char* spec = luaL_optstring(L, 2, "");
+    std::string err;
+    bool ok = api().dspSet ? api().dspSet(target, spec, &err) : false;
+    lua_pushboolean(L, ok ? 1 : 0);
+    if (!ok) lua_pushstring(L, api().dspSet ? err.c_str() : "no dsp api"); else lua_pushnil(L);
+    return 2;
+}
+static int lua_level_dsp_clear(lua_State* L) {
+    const char* target = luaL_optstring(L, 1, "all");
+    bool ok = api().dspClear ? api().dspClear(target) : false;
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+static int lua_level_dsp_describe(lua_State* L) {
+    const char* target = luaL_optstring(L, 1, "master");
+    std::string d = api().dspDescribe ? api().dspDescribe(target) : std::string();
+    lua_pushstring(L, d.c_str());
+    return 1;
+}
+static int lua_level_dsp_presets(lua_State* L) {
+    std::string d = api().dspPresetList ? api().dspPresetList() : std::string();
+    lua_pushstring(L, d.c_str());
+    return 1;
+}
+static int lua_level_dsp_types(lua_State* L) {
+    std::string d = api().dspTypeList ? api().dspTypeList() : std::string();
+    lua_pushstring(L, d.c_str());
+    return 1;
+}
+static int lua_level_dsp_preset_help(lua_State* L) {
+    const char* p = luaL_checkstring(L, 1);
+    std::string d = api().dspPresetHelp ? api().dspPresetHelp(p) : std::string();
+    lua_pushstring(L, d.c_str());
+    return 1;
+}
+static int lua_level_dsp_reset(lua_State* L) {
+    if (api().dspReset) api().dspReset();
+    return 0;
+}
 static int lua_level_listener(lua_State* L) {
     float p[3] = {0, 0, 0}, yaw = 0, pitch = 0;
     if (api().getListener) api().getListener(p, &yaw, &pitch);
@@ -223,6 +264,13 @@ void Script::installLevelApi() {
         {"stop_voice", lua_level_stop_voice},
         {"sound_duration", lua_level_sound_duration},
         {"play_2d", lua_level_play_2d},
+        {"dsp_set", lua_level_dsp_set},
+        {"dsp_clear", lua_level_dsp_clear},
+        {"dsp_describe", lua_level_dsp_describe},
+        {"dsp_presets", lua_level_dsp_presets},
+        {"dsp_types", lua_level_dsp_types},
+        {"dsp_preset_help", lua_level_dsp_preset_help},
+        {"dsp_reset", lua_level_dsp_reset},
         {"listener", lua_level_listener},
         {"player_pos", lua_level_player_pos},
         {"set_player_pos", lua_level_set_player_pos},

@@ -495,6 +495,113 @@ void Game::registerCommands() {
     C("audio_status", "audio_status — состояние звукового движка", [&](auto&) -> std::string {
         return audio_.statusLine() + (audioOutputActive() ? " output=active" : " output=silent");
     });
+    C("dsp_status", "dsp_status — состояние DSP-цепочек (master/global/правила/голоса)", [&](auto&) -> std::string {
+        return audio_.dspSummary();
+    });
+    C("dsp_types", "dsp_types — список типов эффектов с параметрами (имя по умолчанию мин..макс)",
+      [&](auto&) -> std::string { return dspTypeList(); });
+    C("dsp_presets", "dsp_presets — список встроенных DSP-пресетов", [&](auto&) -> std::string {
+        auto names = dsp::presetNames();
+        std::string s = "presets(" + std::to_string(names.size()) + "):";
+        for (auto& n : names) s += " " + n;
+        return s;
+    });
+    C("dsp_preset_help", "dsp_preset_help <preset> — из чего собран пресет (spec и описание)", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: dsp_preset_help <preset>";
+        std::string n = lower(a[0]);
+        std::string spec = dsp::presetSpec(n);
+        if (spec.empty()) return "no such preset: " + n + " (see dsp_presets)";
+        const char* h = dsp::presetHelp(n);
+        return n + ": " + (h ? h : "") + "\n" + spec;
+    });
+    // ---- DSP chain control -------------------------------------------------------------
+    // dsp <target> <preset|spec> sets a chain; `dsp <target>` prints it; `dsp clear <target>`
+    // drops it.  A spec with spaces must be quoted: dsp master "compressor thr=-18 ratio=4".
+    // NB: the command lambdas are stored for the whole session, so they must not capture a
+    // local lambda (like the old dspSet helper) by reference - the body is inlined instead.
+    C("dsp", "dsp <target> <preset|spec> — задать DSP-цепочку (target: master | global | voice:<id> | sound:<name>); без значения — показать", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: dsp <target> [preset|spec]  (target: master | global | voice:<id> | sound:<name>)";
+        if (lower(a[0]) == "clear") {
+            if (a.size() < 2) return "usage: dsp clear <target>";
+            if (!audio_.clearChain(a[1])) return "unknown target " + a[1];
+            persistDsp();
+            return "cleared " + a[1];
+        }
+        if (a.size() < 2) {
+            if (lower(a[0]) == "status") return audio_.dspSummary();
+            if (lower(a[0]) == "reset") { audio_.resetDsp(); persistDsp(); return "dsp reset (all chains cleared)"; }
+            if (lower(a[0]) == "on") { audio_.setDspEnabled(true); return "dsp ON"; }
+            if (lower(a[0]) == "off") { audio_.setDspEnabled(false); return "dsp OFF"; }
+            return audio_.describeChain(a[0]);
+        }
+        std::string err;
+        if (!audio_.setChain(a[0], joinArgs(a, 1), &err))
+            return "dsp: " + (err.empty() ? std::string("failed") : err);
+        persistDsp();
+        return audio_.describeChain(a[0]);
+    });
+    C("dsp_master", "dsp_master [preset|spec|off] — DSP-цепочка на мастере (весь микс)", [&](auto& a) -> std::string {
+        if (a.empty()) return audio_.describeChain("master");
+        if (lower(a[0]) == "off" || lower(a[0]) == "none") { audio_.clearMasterChain(); return "master: none"; }
+        std::string err;
+        if (!audio_.setMasterChain(joinArgs(a), &err)) return "dsp_master: " + err;
+        persistDsp();
+        return audio_.describeChain("master");
+    });
+    C("dsp_global", "dsp_global [preset|spec|off] — DSP-цепочка, копируемая каждому голосу без своей", [&](auto& a) -> std::string {
+        if (a.empty()) return audio_.describeChain("global");
+        if (lower(a[0]) == "off" || lower(a[0]) == "none") { audio_.clearGlobalChain(); return "global: none"; }
+        std::string err;
+        if (!audio_.setGlobalChain(joinArgs(a), &err)) return "dsp_global: " + err;
+        persistDsp();
+        return audio_.describeChain("global");
+    });
+    C("dsp_voice", "dsp_voice <id> [preset|spec|off] — DSP-цепочка на конкретном голосе", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: dsp_voice <voiceId> [preset|spec|off]";
+        int id = argI(a, 0, 0);
+        if (a.size() < 2) return audio_.describeChain("voice:" + std::to_string(id));
+        if (lower(a[1]) == "off" || lower(a[1]) == "none") {
+            return audio_.clearVoiceChain(id) ? "voice:" + std::to_string(id) + ": none" : "no such voice";
+        }
+        std::string err;
+        if (!audio_.setVoiceChain(id, joinArgs(a, 1), &err)) return "dsp_voice: " + err;
+        return audio_.describeChain("voice:" + std::to_string(id));
+    });
+    C("dsp_sound", "dsp_sound <sound> [preset|spec|off] — правило: все голоса звука получают цепочку при старте", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: dsp_sound <sound> [preset|spec|off]";
+        if (a.size() < 2) return audio_.describeChain("sound:" + a[0]);
+        if (lower(a[1]) == "off" || lower(a[1]) == "none") {
+            audio_.clearSoundChain(a[0]);
+            persistDsp();
+            return "sound:" + a[0] + ": none";
+        }
+        std::string err;
+        if (!audio_.setSoundChain(a[0], joinArgs(a, 1), &err)) return "dsp_sound: " + err;
+        persistDsp();
+        return audio_.describeChain("sound:" + a[0]);
+    });
+    C("dsp_preset", "dsp_preset <preset> [target] — применить встроенный пресет (target по умолчанию master)", [&](auto& a) -> std::string {
+        if (a.empty()) return "usage: dsp_preset <preset> [master|global|voice:<id>|sound:<name>]  (see dsp_presets)";
+        std::string target = a.size() > 1 ? a[1] : std::string("master");
+        if (lower(target) == "off" || lower(target) == "none") { audio_.clearChain(target); return target + ": none"; }
+        std::string err;
+        if (!audio_.setChain(target, lower(a[0]), &err)) return "dsp_preset: " + err;
+        persistDsp();
+        return audio_.describeChain(target);
+    });
+    C("dsp_clear", "dsp_clear [target|all] — снять DSP-цепочку (без аргумента — все)", [&](auto& a) -> std::string {
+        if (a.empty() || lower(a[0]) == "all") { audio_.resetDsp(); persistDsp(); return "all DSP chains cleared"; }
+        if (!audio_.clearChain(a[0])) return "unknown target " + a[0];
+        persistDsp();
+        return "cleared " + a[0];
+    });
+    C("dsp_rules", "dsp_rules — правила sound:* и память DSP-буферов", [&](auto&) -> std::string {
+        auto rules = audio_.soundChainRules();
+        std::string s = "rules(" + std::to_string(rules.size()) + "):";
+        for (auto& r : rules) s += "\n  " + r;
+        s += "\ndsp memory: " + std::to_string(audio_.dspMemoryBytes()) + " bytes";
+        return s;
+    });
     C("audio_probe", "audio_probe <x> <y> <z> — показать 3D-параметры (громкость/панорама/ITD/допплер/задержка) для точки", [&](const std::vector<std::string>& a) -> std::string {
         if (a.size() < 3) return "usage: audio_probe <x> <y> <z>";
         Vec3 p(std::stof(a[0]), std::stof(a[1]), std::stof(a[2]));
@@ -599,6 +706,9 @@ void Game::registerCommands() {
           if (a.empty()) return "renderer = " + cur + " (config [video] renderer)";
           std::string n = lower(a[0]);
           if (n != "auto" && n != "gl" && n != "software") return "usage: renderer [auto|gl|software]";
+          // A read-only config (headless test runs, benchmarks) must stay untouched: only
+          // report what would have been written.
+          if (!persistConfig_) return "renderer set to " + n + " (config not saved: read-only session)";
           Config cfg; cfg.load(dataDir_ + "/config.ini");
           cfg.set("video", "renderer", n);
           if (!cfg.save(dataDir_ + "/config.ini")) return "could not save config.ini";
@@ -826,7 +936,7 @@ void Game::registerCommands() {
         console_.registerCommand(name, [this, cmd](const std::vector<std::string>& args) {
             std::string line = cmd;
             for (size_t i = 0; i < args.size(); ++i) {
-                std::string ph = "\$" + std::to_string(i + 1);
+                std::string ph = "$" + std::to_string(i + 1);
                 size_t pos = 0;
                 while ((pos = line.find(ph, pos)) != std::string::npos) { line.replace(pos, ph.size(), args[i]); pos += args[i].size(); }
             }
@@ -1042,6 +1152,9 @@ void Game::registerCommands() {
     CV("snd_doppler", "1", "эффект Доплера (0/1)", 0, 1, true);
     CV("snd_occlusion", "1", "окклюзия звука стенами (0/1)", 0, 1, true);
     CV("snd_speed_of_sound", "1", "задержка звука на скорости 343 м/с (0/1)", 0, 1, true);
+    CV("snd_dsp", "1", "обработка звука DSP-цепочками (0/1)", 0, 1, true);
+    CV("snd_dsp_master", "", "DSP-цепочка мастера (пресет или spec; пусто = сухой микс)");
+    CV("snd_dsp_global", "", "DSP-цепочка всех голосов (пресет или spec; пусто = нет)");
     // Debug
     CV("developer", "1", "режим разработчика (0/1)", 0, 1, true);
     CV("debug", "0", "отладка (0/1)", 0, 1, true);
@@ -1073,6 +1186,19 @@ void Game::registerCommands() {
             inCvarChange = false;
         }
         if (name == "snd_mute" && value != "0") audio_.stopAll();
+        // DSP cvars: snd_dsp gates the whole DSP stage; snd_dsp_master / snd_dsp_global carry a
+        // preset name or a chain spec (quoted in config.ini / the console when it has spaces).
+        if (name == "snd_dsp") audio_.setDspEnabled(value != "0");
+        if (name == "snd_dsp_master") {
+            if (trim(value).empty() || lower(trim(value)) == "off" || lower(trim(value)) == "none") audio_.clearMasterChain();
+            else { std::string e; if (!audio_.setMasterChain(value, &e)) LOGW_C("audio", "snd_dsp_master: " + e); }
+            persistDsp();
+        }
+        if (name == "snd_dsp_global") {
+            if (trim(value).empty() || lower(trim(value)) == "off" || lower(trim(value)) == "none") audio_.clearGlobalChain();
+            else { std::string e; if (!audio_.setGlobalChain(value, &e)) LOGW_C("audio", "snd_dsp_global: " + e); }
+            persistDsp();
+        }
         if (name == "r_nightvision") player_.nightVision = value != "0";
         if (name == "cl_consolecolor") console_.colorByLevel = value != "0";
         // r_shadows drives the projected sun shadow pass.

@@ -1019,6 +1019,20 @@ void Renderer::drawMesh(const float* verts, int vertCount, const float* uvs, con
     }
 }
 
+void Renderer::clearMeshCache() {
+    if (!software_) {
+        for (auto& kv : meshCache_) {
+            CachedMesh& cm = kv.second;
+            if (cm.vao) glDeleteVertexArrays(1, &cm.vao);
+            if (cm.vbo) glDeleteBuffers(1, &cm.vbo);
+            if (cm.uvb) glDeleteBuffers(1, &cm.uvb);
+            if (cm.nb) glDeleteBuffers(1, &cm.nb);
+            if (cm.cb) glDeleteBuffers(1, &cm.cb);
+        }
+    }
+    meshCache_.clear();
+}
+
 const Renderer::CachedMesh& Renderer::cachedMesh(const float* verts, int vertCount, const float* uvs,
                                                  const float* normals, const float* cols) {
     auto it = meshCache_.find((const void*)verts);
@@ -1075,6 +1089,14 @@ void Renderer::drawMeshCached(const float* verts, int vertCount, const float* uv
     // non-card model (vehicles, lamps, mountains, guns) fell back to the generic path and
     // re-uploaded its vertex arrays with glBufferData(GL_DYNAMIC_DRAW) on every draw, every
     // frame: thousands of buffer uploads per frame in dense maps.
+    // Skinned meshes are rebuilt into ModelManager's scratch buffers every frame, so the
+    // vertex pointer is the SAME address while its contents change.  Caching by address
+    // would freeze the first pose on the GPU (and the cache lookup is pointless work);
+    // those draws take the streaming path below instead.
+    if (cols == dynamicVertsCols_ && dynamicVerts_ != nullptr && verts == dynamicVerts_) {
+        drawMesh(verts, vertCount, uvs, normals, model, tint, texId, textured);
+        return;
+    }
     const CachedMesh& cm = cachedMesh(verts, vertCount, uvs, normals, cols);
     glUseProgram(prog3D_);
     glUniform1f(u3d_.card, card ? 1.0f : 0.0f);

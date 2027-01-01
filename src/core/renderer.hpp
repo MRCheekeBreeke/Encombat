@@ -55,6 +55,9 @@ public:
     // Cached variants: the caller guarantees the vertex arrays stay alive and unchanged
     // (ModelManager pre-bakes them once). On the GL path the buffers are uploaded once per
     // mesh and reused every frame, instead of 4 glBufferData calls per draw per submesh.
+    // Marks `verts`/`cols` as a per-frame scratch buffer: draws that pass it bypass the
+    // GPU mesh cache (the contents change every frame even though the address does not).
+    void setDynamicVertexSource(const float* verts, const float* cols) { dynamicVerts_ = verts; dynamicVertsCols_ = cols; }
     void drawMeshCached(const float* verts, int vertCount, const float* uvs, const float* normals,
                         const float* cols, const Mat4& model, const Color& tint, unsigned texId,
                         bool textured, bool card);
@@ -145,6 +148,10 @@ public:
     // r_nvg_gain: brightness multiplier for night vision (1 = default phosphor gain).
     void setNightVisionGain(float g) { nvgGain_ = std::max(0.1f, std::min(4.0f, g)); }
     float nightVisionGain() const { return nvgGain_; }
+    // Drops every cached GL mesh (VAO/VBO) - call when the model set is rebuilt or the map
+    // is unloaded so the address-keyed cache never grows during a long session.
+    void clearMeshCache();
+    size_t meshCacheSize() const { return meshCache_.size(); }
     // r_models: when off, ModelManager draws nothing (still returns cached pointers).
     void setModelsVisible(bool on) { modelsVisible_ = on; }
     bool modelsVisible() const { return modelsVisible_; }
@@ -245,7 +252,16 @@ private:
     bool appendBatch2D(const float* verts, int count, const Color& color, unsigned texId, bool textured, int kind = 0);
     void appendQuad2D(float x, float y, float w, float h, float u0, float v0, float u1, float v1,
                       const Color& color, unsigned texId, bool textured, int kind);
+    // GL vertex-buffer cache for model submeshes, keyed by the vertex array address. The
+    // key is only valid while the owning Model stays in ModelManager::models_ (a std::map,
+    // so existing Model objects never move when a new one is inserted). When the model set
+    // is cleared or rebuilt (map unload/reload in the same session), the stale pointers are
+    // dropped with Renderer::clearMeshCache() so the cache cannot grow without bound across
+    // a long login session that loads many maps.
     std::map<const void*, CachedMesh> meshCache_;
+    // Address of the per-frame scratch buffer used for skinned meshes (never cached).
+    const float* dynamicVerts_ = nullptr;
+    const float* dynamicVertsCols_ = nullptr;
     const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
     struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
                  lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1,

@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "dsp.hpp"
 #include <mutex>
 #include <atomic>
 
@@ -85,6 +86,14 @@ struct ActiveVoice {
     float hDelayLPrev = 0.0f, hDelayRPrev = 0.0f;
     float hIn[kRing2]{}, hDelL[kRing2]{}, hDelR[kRing2]{};
     uint32_t hPos = 0;                  // write position in the ring (0..kRing-1)
+    // ---- DSP insert (mono, applied to the voice BEFORE the 3D / HRIR stage) ----
+    // Every voice may carry its own effect chain (from a per-sound rule or setVoiceChain);
+    // a voice without one follows the global chain when it is set.  The chain runs on the
+    // resampled mono signal, so a radio/telephone effect on a spoken line is still placed in
+    // space by the HRTF stage afterwards.
+    DspChain dsp;
+    bool dspExplicit = false;           // set by setVoiceChain(): the chain belongs to this voice
+    bool tracksGlobal = false;          // currently a clone of the global chain (follows changes)
 };
 
 // Real-time 3D mixer.
@@ -205,6 +214,49 @@ public:
     };
     Probe probe3D(const Vec3& pos, const Vec3& vel = Vec3(0), float baseGain = 1.0f) const;
     static constexpr float kSpeedOfSound = 343.0f;
+
+    // =================================================================================
+    // Runtime DSP (snd_dsp).  Chains are independent of the sound files: they process the
+    // samples while they play.  A chain can be given as a preset name ("radio", "hall",
+    // "master_punch", ...) or as a spec string ("biquad kind=hp freq=300 | distortion drive=6").
+    //   master  - stereo chain on the final mix (all voices + music + reverb bus)
+    //   global  - mono chain cloned for every voice that has no chain of its own
+    //   voice:N - chain for one live voice handle (from playAtVel / Lua)
+    //   sound:X - rule: every voice of sound X gets this chain, every time it plays
+    // Every setter takes the engine mutex, builds the graph and pre-allocates its buffers
+    // here (never on the audio thread).  Unknown preset/spec text leaves the chain untouched
+    // and returns false with `err` filled in.
+    // =================================================================================
+    void setDspEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); dspOn_ = on; }
+    bool dspEnabled() const { std::lock_guard<std::mutex> lk(mtx_); return dspOn_; }
+    bool setMasterChain(const std::string& presetOrSpec, std::string* err = nullptr);
+    void clearMasterChain();
+    bool setGlobalChain(const std::string& presetOrSpec, std::string* err = nullptr);
+    void clearGlobalChain();
+    bool setVoiceChain(int voiceId, const std::string& presetOrSpec, std::string* err = nullptr);
+    bool clearVoiceChain(int voiceId);
+    bool setSoundChain(const std::string& sound, const std::string& presetOrSpec, std::string* err = nullptr);
+    bool clearSoundChain(const std::string& sound);
+    // Uniform entry: target = "master" | "global" | "voice:<id>" | "sound:<name>".
+    // clearChain() additionally accepts "level" (everything a level can set: sound rules
+    // and per-voice chains) and "all" (that plus master and global).
+    bool setChain(const std::string& target, const std::string& presetOrSpec, std::string* err = nullptr);
+    bool clearChain(const std::string& target);
+    std::string describeChain(const std::string& target) const;
+    // Requested names/specs ("" = none) for the console and config persistence.
+    std::string masterChainName() const { std::lock_guard<std::mutex> lk(mtx_); return masterName_; }
+    std::string globalChainName() const { std::lock_guard<std::mutex> lk(mtx_); return globalName_; }
+    std::vector<std::string> soundChainRules() const;
+    // Drops every chain and its state.
+    void resetDsp();
+    // Drops only what a level can set (sound:* rules and per-voice chains); the master and
+    // global chains are session settings and survive a map change.
+    void clearLevelDsp();
+    // Heap held by every DSP delay buffer in the engine (voices + master + global + rules).
+    size_t dspMemoryBytes() const;
+    // Number of chains the engine owns right now (master + global + sound rules + voices).
+    size_t dspChainCount() const;
+    std::string dspSummary() const;
 private:
     struct Spatial {
         float gain = 0, panL = 0.7071f, panR = 0.7071f;
@@ -251,7 +303,15 @@ private:
     // Reverb bus (fed only by the spatial send, never by the dry mix).
     std::vector<float> revL_, revR_;
     size_t revIdx_ = 0;
-    std::vector<float> mixAcc_, sendAcc_;
+    std::vector<float> mixAcc_, sendAcc_, dspScratch_;
+    // ---- DSP state (see the API block above) ----
+    bool dspOn_ = true;
+    DspChain masterChain_, globalChain_;
+    std::string masterName_, globalName_;     // what was requested last (for change detection)
+    std::map<std::string, DspChain> soundChains_;
+    std::map<std::string, std::string> soundChainNames_;
+    void attachVoiceDspLocked(ActiveVoice& v);
+    void prepareChain(DspChain& c);
     void computeSpatial(const Vec3& pos, const Vec3& srcVel, float baseGain, float occ,
                         bool enabled, Spatial& out) const;
     void pushVoiceLocked(ActiveVoice&& v);

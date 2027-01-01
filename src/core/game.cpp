@@ -30,8 +30,9 @@ void Game::updateConsoleFromLog(Log::Level lvl, const std::string& line) {
     console_.pushLog(line);
 }
 
-bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRenderer) {
+bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRenderer, bool readOnlyConfig) {
     dataDir_ = dataDir;
+    persistConfig_ = !readOnlyConfig;
     dedicated_ = dedicated;
     g_game = this;
     g_console = &console_;
@@ -118,6 +119,29 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     // an engine nobody was listening to.)
     g_audio = &audio_;
     audio_.init(dataDir_);
+    // Persisted DSP chains ([audio] dsp_master / dsp_global / dsp_sound.<name>) come back
+    // before the first map starts, so a saved sound design is active from the menu on.
+    if (persistConfig_) {
+        std::string m = cfg.get("audio", "dsp_master", "");
+        if (!m.empty()) {
+            std::string e;
+            if (!audio_.setMasterChain(m, &e)) LOGW_C("audio", "config [audio] dsp_master: " + e);
+        }
+        std::string g = cfg.get("audio", "dsp_global", "");
+        if (!g.empty()) {
+            std::string e;
+            if (!audio_.setGlobalChain(g, &e)) LOGW_C("audio", "config [audio] dsp_global: " + e);
+        }
+        for (auto& k : cfg.keys("audio")) {
+            if (k.rfind("dsp_sound.", 0) != 0) continue;
+            std::string spec = cfg.get("audio", k, "");
+            if (spec.empty()) continue;
+            std::string e;
+            if (!audio_.setSoundChain(k.substr(10), spec, &e)) LOGW_C("audio", "config [audio] " + k + ": " + e);
+        }
+        if (!audio_.masterChainName().empty() || !audio_.globalChainName().empty() || !audio_.soundChainRules().empty())
+            LOGI_C("audio", "DSP chains restored from config: " + audio_.dspSummary());
+    }
     g_grenades = &grenades_;
     g_groundWeapons = &groundWeapons_;
 
@@ -195,6 +219,7 @@ void Game::applyCvars() {
     audio_.setDopplerEnabled(getI("snd_doppler", 1) != 0);
     audio_.setOcclusionEnabled(getI("snd_occlusion", 1) != 0);
     audio_.setSpeedOfSoundDelay(getI("snd_speed_of_sound", 1) != 0);
+    audio_.setDspEnabled(getI("snd_dsp", 1) != 0);
     settings_.sensitivity = clampf(getF("sensitivity", 1.0f), 0.1f, 5.0f);
     player_.sensScale = settings_.sensitivity;
     if (g_renderer) {
@@ -286,12 +311,27 @@ void Game::shutdown() {
 }
 
 void Game::saveSettings() {
-    if (configPath_.empty()) return;
+    if (configPath_.empty() || !persistConfig_) return;
     Config cfg; cfg.load(configPath_);
     cfg.setFloat("input", "sensitivity", settings_.sensitivity);
     cfg.set("video", "mode", settings_.fullscreen ? "fullscreen" : "windowed");
     if (!cfg.save(configPath_)) LOGW_C("config", "could not save " + configPath_);
     else LOGI_C("config", "settings saved to " + configPath_);
+}
+
+void Game::persistDsp() {
+    if (configPath_.empty() || !persistConfig_) return;
+    Config cfg; cfg.load(configPath_);
+    cfg.set("audio", "dsp_master", audio_.masterChainName());
+    cfg.set("audio", "dsp_global", audio_.globalChainName());
+    for (auto& k : cfg.keys("audio"))
+        if (k.rfind("dsp_sound.", 0) == 0) cfg.set("audio", k, "");
+    for (auto& r : audio_.soundChainRules()) {
+        auto eq = r.find(" = ");
+        if (eq == std::string::npos) continue;
+        cfg.set("audio", "dsp_sound." + lower(trim(r.substr(0, eq))), r.substr(eq + 3));
+    }
+    if (!cfg.save(configPath_)) LOGW_C("config", "could not save " + configPath_);
 }
 
 void Game::applyWindowSettings() {
@@ -444,6 +484,34 @@ void Game::installScriptApi() {
     a.play2D = [](const std::string& snd, float gain, float pitch, bool loop) {
         if (g_audio) g_audio->play(snd, gain, pitch, loop);
     };
+    a.dspSet = [](const std::string& target, const std::string& presetOrSpec, std::string* err) -> bool {
+        if (!g_audio) return false;
+        if (lower(trim(target)) == "reset") { g_audio->resetDsp(); return true; }
+        return g_audio->setChain(target, presetOrSpec, err);
+    };
+    a.dspClear = [](const std::string& target) -> bool {
+        if (!g_audio) return false;
+        if (lower(trim(target)) == "all") { g_audio->resetDsp(); return true; }
+        if (lower(trim(target)) == "level") { g_audio->clearLevelDsp(); return true; }
+        return g_audio->clearChain(target);
+    };
+    a.dspDescribe = [](const std::string& target) -> std::string {
+        return g_audio ? g_audio->describeChain(target) : std::string();
+    };
+    a.dspPresetList = []() -> std::string {
+        auto names = dsp::presetNames();
+        std::string s;
+        for (size_t i = 0; i < names.size(); ++i) { if (i) s += " "; s += names[i]; }
+        return s;
+    };
+    a.dspTypeList = []() -> std::string { return dspTypeList(); };
+    a.dspPresetHelp = [](const std::string& preset) -> std::string {
+        std::string spec = dsp::presetSpec(lower(preset));
+        if (spec.empty()) return std::string();
+        const char* h = dsp::presetHelp(lower(preset));
+        return std::string(h ? h : "") + " | " + spec;
+    };
+    a.dspReset = []() { if (g_audio) g_audio->resetDsp(); };
     a.getListener = [](float* p3, float* yaw, float* pitch) {
         if (!g_game) return;
         Camera c = g_game->player_.camera();
@@ -562,11 +630,15 @@ void Game::endMapSession() {
     world_.unload();
     ambTimer_ = 999.0f;
     audio_.stopAll();            // ambience + every looping gameplay voice
+    // on_level_end runs BEFORE the per-level DSP chains are dropped, so a level script can
+    // still stop voices / clear its own chains (dsp_clear("level"); dsp_clear("all") would
+    // wipe the session's master/global chains too, so we drop ours AFTER the hook).
     if (mapScripted_) {
         script_.callHook("on_level_end");
         script_.dropHooksFrom(hookMark_);
         hookMark_ = script_.hookMark();
     }
+    audio_.clearLevelDsp();      // sound:* rules + voice chains a level set never leak out
     mapScripted_ = false;
     levelFreePlayer_ = false;
     viewModelVisible_ = true;
@@ -707,7 +779,10 @@ size_t Game::dropWeapon(const WeaponInstance& w, const Vec3& pos, const Vec3& ve
     gw.active = true;
     gw.bob = 0;
     groundWeapons_.push_back(gw);
-    spawnGroundWeaponBody(groundWeapons_.back());
+    // A dropped weapon is a DYNAMIC body (it falls, tumbles and settles); the default
+    // argument was static, which made every dropped gun a fixed obstacle at the drop
+    // point.  Callers that want a static prop pass false explicitly.
+    spawnGroundWeaponBody(groundWeapons_.back(), true);
     LOGC_I("game", "dropped " + gw.weapon.defName + " as body #" + std::to_string(gw.bodyId));
     return groundWeapons_.size() - 1;
 }
@@ -1837,11 +1912,24 @@ void Game::handleConsoleInput(Input& input) {
 
 void Game::handleInput(Input& input) {
     if (dedicated_) return;
-    // in_developer: log the raw mouse look deltas before anything consumes them.
+    // in_developer: log the raw mouse look deltas before anything consumes them. The
+    // mouse moves on almost every frame while the player plays, so writing a line per
+    // event drowned the session log (thousands of DEBUG lines a second, an fflush each) and
+    // grew the console mirror with it. Diagnostics keep the data but batch it: one line per
+    // 250 ms with the accumulated travel and the number of events.
     if (inDev_) {
         float dx = input.peekMouseDX(), dy = input.peekMouseDY();
         if (std::abs(dx) > 0.0f || std::abs(dy) > 0.0f) {
-            LOGD_C("input", "mouse dx=" + std::to_string(dx) + " dy=" + std::to_string(dy));
+            mouseLogX_ += dx; mouseLogY_ += dy; mouseLogN_++;
+        }
+        mouseLogT_ -= 1.0f / 60.0f;
+        if (mouseLogT_ <= 0.0f) {
+            mouseLogT_ = 0.25f;
+            if (mouseLogN_ > 0) {
+                LOGD_C("input", "mouse dx=" + std::to_string(mouseLogX_) + " dy=" + std::to_string(mouseLogY_) +
+                                " events=" + std::to_string(mouseLogN_));
+                mouseLogX_ = mouseLogY_ = 0.0f; mouseLogN_ = 0;
+            }
         }
     }
     // The console swallows all game input while it is open (movement, fire, menu keys).

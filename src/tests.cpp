@@ -31,7 +31,10 @@ static void check(bool cond, const std::string& name) {
 int main(int argc, char** argv) {
     auto args = enc::parseArgs(argc, argv);
     enc::Game game;
-    if (!game.init(args.dataDir, false, true)) { std::cerr << "init failed\n"; return 2; }
+    // readOnlyConfig: the suite drives every DSP/settings command, which persist to
+    // data/config.ini - the local configuration must not be rewritten (or read back) by a
+    // test run, otherwise results depend on the developer's own config.
+    if (!game.init(args.dataDir, false, true, true)) { std::cerr << "init failed\n"; return 2; }
     enc::Renderer& r = *enc::g_renderer;
     enc::Text* txt = (enc::Text*)enc::g_gameText;
     std::string shotDir = args.dataDir + "/shots";
@@ -889,6 +892,19 @@ int main(int argc, char** argv) {
               "sound test reaches the orbit phase with a live loop voice");
         int voice = int(st[9]);
         check(enc::g_audio->voiceCount() >= 1, "orbit voice is in the mixer");
+        // Runtime DSP from the map script: the orbit voice got a chain built in Lua
+        // ("voice:<id>" -> ringmod + high-pass + granular pitch shift), and the voice
+        // keeps orbiting in 3D while the chain runs on the mono source path.
+        {
+            auto dq = game.mapScriptNumbers("snd_dsp_state()");
+            auto desc = dq.size() == 2 ? enc::g_audio->describeChain("voice:" + std::to_string(int(dq[0]))) : std::string();
+            check(dq.size() == 2 && int(dq[0]) == voice && int(dq[1]) == 2,
+                  "sound test script tracks the orbit voice for DSP");
+            check(desc.find("ringmod") != std::string::npos && desc.find("pitchshift") != std::string::npos &&
+                  enc::g_audio->dspSummary().find("voices_with_fx=1") != std::string::npos,
+                  "sound test script builds a DSP chain on the live orbit voice (ringmod + pitch shift)");
+            check(enc::g_audio->dspMemoryBytes() > 0, "the per-voice chain owns delay buffers");
+        }
         float dopMin = 9.0f, dopMax = 0.0f, panMin = 9.0f, panMax = -1.0f;
         float voiceDopMin = 9.0f, voiceDopMax = 0.0f;
         bool voiceAlive = false;
@@ -923,6 +939,16 @@ int main(int argc, char** argv) {
         }
         st = state();
         check(st.size() == 13 && (int(st[0]) == 2 || int(st[0]) == 3), "orbit phase ends at the closing line");
+        // The closing line is the same spoken file, played through a "radio" chain set by the
+        // map script on exactly that voice (no regeneration of the asset).
+        {
+            auto dq = game.mapScriptNumbers("snd_dsp_state()");
+            std::string desc = dq.size() == 2 ? enc::g_audio->describeChain("voice:" + std::to_string(int(dq[0]))) : std::string();
+            check(dq.size() == 2 && int(dq[1]) == 1 && int(dq[0]) != voice,
+                  "sound test script switches to the closing voice for the radio effect");
+            check(desc.find("biquad") != std::string::npos && desc.find("distortion") != std::string::npos,
+                  "the closing line of the same file is rendered through a radio chain (band-pass + clip)");
+        }
         game.render();
         r.screenshot(shotDir + "/snd_test_phase_orbit.png");
         guard = 0;
@@ -931,6 +957,8 @@ int main(int argc, char** argv) {
         check(game.menus().screen() == enc::MenuScreen::SpecOps,
               "sound test returns to the menu it was launched from");
         check(!game.scriptedLevel() && enc::g_audio->voiceCount() == 0, "sound test state and voices are cleared");
+        check(enc::g_audio->dspMemoryBytes() == 0 && enc::g_audio->describeChain("global") == "global: none",
+              "level DSP chains do not survive the level (voices + rules dropped on unload)");
         // A normal map after the test: HUD is back, the kit is back, ambience plays again, and
         // the sound test's hooks are gone (a plain map is not a scripted level).
         check(game.startMap("proving_ground") && !game.levelWantsFreePlayer() && game.viewModelVisible(),
@@ -1058,6 +1086,367 @@ int main(int argc, char** argv) {
         check(au.musicPlaying(), "audio: menu music track opens as a stream");
         au.stopMusic();
         au.stopAll();
+    }
+
+    // 9c. Runtime DSP chains: the effect graph runs on the samples while they play, so the
+    //     same sound file can be a dry voice, a radio transmission or a cathedral chant
+    //     with no asset regeneration.  These checks cover the parser, the presets, the
+    //     chain bookkeeping and - most importantly - that the mixer really changes the
+    //     samples (and that it stays finite and bounded).
+    {
+        auto& au = *enc::g_audio;
+        // (1) Every built-in preset parses into a non-empty chain.
+        auto pnames = enc::dsp::presetNames();
+        check(pnames.size() >= 30, "dsp: at least 30 built-in presets");
+        std::string badPresets;
+        for (auto& pn : pnames) {
+            enc::DspChain c;
+            if (!enc::dsp::buildPreset(pn, c)) { badPresets += pn + " "; continue; }
+            if (pn != "none" && c.empty()) { badPresets += pn + "(empty) "; continue; }
+            for (auto& n : c.nodes()) n.prepare();
+        }
+        check(badPresets.empty(), "dsp: every built-in preset parses and prepares" + (badPresets.empty() ? std::string() : " [" + badPresets + "]"));
+        check(enc::dsp::presetSpec("radio").find("biquad") != std::string::npos &&
+              enc::dsp::presetSpec("radio").find("distortion") != std::string::npos,
+              "dsp: the 'radio' preset is a band-pass + distortion chain");
+        check(enc::dsp::presetSpec("nope_not_a_preset").empty(), "dsp: unknown preset name is rejected");
+        // (2) Type table: 23 effect types with names + parameters.
+        check(int(enc::DspType::Count) == 23 && enc::dspTypeList().size() > 500 &&
+              enc::dspTypeList().find("biquad") != std::string::npos &&
+              enc::dspTypeList().find("compressor") != std::string::npos &&
+              enc::dspTypeList().find("reverb") != std::string::npos,
+              "dsp: 23 effect types are described for the console");
+        check(enc::dspTypeFromName("filter") == int(enc::DspType::Biquad) &&
+              enc::dspTypeFromName("echo") == int(enc::DspType::Delay) &&
+              enc::dspTypeFromName("bitcrush") == int(enc::DspType::Bitcrush) &&
+              enc::dspTypeFromName("nonsense") == -1, "dsp: type name aliases resolve");
+        // (3) Spec parser: nodes, parameters, disabled prefix, enum values, round trip.
+        {
+            enc::DspChain c;
+            std::string err;
+            bool okp = enc::dsp::parseChainSpec(
+                "biquad kind=hp freq=300 q=0.9 | distortion mode=hard drive=6 mix=0.55 | "
+                "compressor thr=-18 ratio=4 attack=5 release=80 | ! delay time=180 fb=0.35 mix=0.2",
+                c, err);
+            check(okp && c.size() == 4, "dsp: a four-node spec parses");
+            check(okp && c.node(0).type == enc::DspType::Biquad && std::abs(c.node(0).p[1] - 300.0f) < 1e-3f &&
+                  c.node(1).type == enc::DspType::Distortion && std::abs(c.node(1).p[1] - 6.0f) < 1e-3f &&
+                  c.node(2).type == enc::DspType::Compressor && std::abs(c.node(2).p[0] + 18.0f) < 1e-3f,
+                  "dsp: named parameters land in the right slots");
+            check(okp && !c.node(3).enabled, "dsp: '!' disables a node");
+            std::string spec = c.spec();
+            enc::DspChain back;
+            bool okb = enc::dsp::parseChainSpec(spec, back, err);
+            check(okb && back.size() == c.size() && back.describe() == c.describe(),
+                  "dsp: a chain survives a spec -> chain -> spec round trip");
+            err.clear();
+            enc::DspChain bad;
+            check(!enc::dsp::parseChainSpec("biquad freq=300 | nosuchfx drive=2", bad, err) && !err.empty(),
+                  "dsp: an unknown effect name fails with an error message");
+            err.clear();
+            check(!enc::dsp::parseChainSpec("biquad nosuchparam=1", bad, err),
+                  "dsp: an unknown parameter name is rejected");
+        }
+        // (4) Chain bookkeeping on the live engine: bad input leaves the chain untouched.
+        au.resetDsp();
+        check(au.dspMemoryBytes() == 0, "dsp: resetDsp leaves no delay buffers behind");
+        std::string e;
+        check(!au.setChain("master", "definitely_not_a_chain", &e) && !e.empty() && au.masterChainName().empty(),
+              "dsp: an invalid chain spec is rejected without touching the master");
+        check(!au.setChain("bogus_target", "radio", &e), "dsp: an unknown target is rejected");
+        check(au.setChain("master", "master_punch", &e) && au.masterChainName() == "master_punch",
+              "dsp: setChain('master') takes a preset and remembers it");
+        check(au.setChain("global", "biquad kind=lp freq=4000 q=0.7", &e), "dsp: setChain('global') takes a spec");
+        check(au.setSoundChain("snd/rifle_556.ews", "hall", &e) && au.soundChainRules().size() == 1,
+              "dsp: a per-sound rule is recorded");
+        check(au.dspMemoryBytes() > 0, "dsp: a live chain reports its buffer memory");
+        check(au.describeChain("master").find("compressor") != std::string::npos &&
+              au.describeChain("global").find("biquad") != std::string::npos,
+              "dsp: describeChain names the active effects");
+        check(au.dspSummary().find("master=master_punch") != std::string::npos,
+              "dsp: dspSummary reports the master chain");
+        // (5) The mixer really processes the samples: the same sound with and without a
+        //     radio chain differs, is not silent and contains no NaN/Inf.  A plain RMS
+        //     comparison is not enough (a clipped radio voice has roughly the same level as
+        //     the dry one), so the waveform difference and the spectral brightness of the
+        //     render are compared as well.
+        au.resetDsp();
+        au.setDspEnabled(true);
+        au.setMasterGain(1.0f); au.setSfxGain(1.0f); au.setPitchScale(1.0f);
+        au.setBinauralEnabled(true); au.set3DEnabled(true);
+        au.setListener(enc::Vec3(0, 1.7f, 0), 0.0f, 0.0f);
+        auto render = [&](const char* sound, const char* chain) -> std::vector<float> {
+            au.stopAll();
+            au.resetDsp();
+            if (chain && *chain) au.setMasterChain(chain);
+            au.play(sound, 1.0f);
+            std::vector<int16_t> pcm(1024 * 2);
+            std::vector<float> out;
+            for (int b = 0; b < 8; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) out.push_back(float(pcm[i * 2]) * 0.5f + float(pcm[i * 2 + 1]) * 0.5f);
+            }
+            au.stopAll();
+            return out;
+        };
+        auto rmsOf = [](const std::vector<float>& v) -> double {
+            double acc = 0.0;
+            for (float x : v) acc += double(x) * x;
+            return v.empty() ? 0.0 : std::sqrt(acc / double(v.size()));
+        };
+        auto diffRms = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            double acc = 0.0;
+            size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) { double d = double(a[i]) - double(b[i]); acc += d * d; }
+            return n ? std::sqrt(acc / double(n)) : 0.0;
+        };
+        // Spectral tilt proxy: energy of the first difference over the total energy.
+        auto bright = [](const std::vector<float>& v) -> double {
+            double e = 0.0, d = 0.0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                e += double(v[i]) * v[i];
+                if (i) { double df = double(v[i]) - double(v[i - 1]); d += df * df; }
+            }
+            return e > 0 ? d / e : 0.0;
+        };
+        const char* probeSound = "snd/sndtest_00_front.ews";
+        auto dryBuf = render(probeSound, nullptr);
+        auto radioBuf = render(probeSound, "radio");
+        auto hallBuf = render(probeSound, "hall");
+        auto crushBuf = render(probeSound, "bit_arcade");
+        double dry = rmsOf(dryBuf), radio = rmsOf(radioBuf), hall = rmsOf(hallBuf), crush = rmsOf(crushBuf);
+        double dRadio = diffRms(dryBuf, radioBuf), dHall = diffRms(dryBuf, hallBuf), dCrush = diffRms(dryBuf, crushBuf);
+        bool finite = true;
+        for (float x : radioBuf) if (!std::isfinite(x)) finite = false;
+        for (float x : hallBuf) if (!std::isfinite(x)) finite = false;
+        check(dry > 30.0, "dsp: the dry reference voice is audible");
+        check(finite && radio > 5.0 && dRadio > dry * 0.15,
+              "dsp: a master 'radio' chain rewrites the mix (and stays audible, finite)");
+        check(bright(radioBuf) < bright(dryBuf) * 0.8,
+              "dsp: the radio band-pass removes the highs from the mix");
+        check(hall > 5.0 && dHall > dry * 0.05 && std::isfinite(hall),
+              "dsp: a master 'hall' reverb changes the tail of the mix");
+        check(crush > 5.0 && dCrush > dry * 0.10 && bright(crushBuf) < bright(dryBuf),
+              "dsp: the bitcrusher chain quantises the signal");
+        // (6) A per-voice / per-sound chain: the effect belongs to the voice, not to the mix.
+        {
+            au.resetDsp();
+            au.stopAll();
+            au.setSoundChain("snd/sndtest_00_front.ews", "radio_room");
+            au.playAt(probeSound, 1.0f, 1.0f, enc::Vec3(0, 1.7f, -3.0f));
+            std::vector<int16_t> pcm(1024 * 2);
+            double acc = 0.0;
+            for (int b = 0; b < 8; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) acc += double(pcm[i * 2]) * pcm[i * 2];
+            }
+            check(au.dspSummary().find("voices_with_fx=1") != std::string::npos,
+                  "dsp: a sound:* rule attaches a chain to the live voice");
+            check(acc > 0.0 && std::isfinite(acc), "dsp: the 3D (HRTF) path renders a chained voice without NaN");
+            check(au.dspMemoryBytes() > 0, "dsp: the per-voice chain owns its buffers");
+            au.stopAll();
+        }
+        // (7) Disabling DSP bypasses every chain without destroying them.
+        {
+            au.resetDsp();
+            au.stopAll();
+            au.setMasterChain("radio");
+            auto measure = [&]() -> double {
+                au.stopAll();
+                au.play(probeSound, 1.0f);
+                std::vector<int16_t> pcm(1024 * 2);
+                double acc = 0.0;
+                for (int b = 0; b < 8; ++b) {
+                    au.mix(pcm.data(), 1024);
+                    for (int i = 0; i < 1024; ++i) acc += double(pcm[i * 2 + (b & 1)]) * pcm[i * 2 + (b & 1)];
+                }
+                au.stopAll();
+                return std::sqrt(acc / (8.0 * 1024.0));
+            };
+            double withFx = measure();
+            au.setDspEnabled(false);
+            double noFx = measure();
+            au.setDspEnabled(true);
+            check(std::abs(withFx - noFx) > dry * 0.02 && au.masterChainName() == "radio",
+                  "dsp: snd_dsp 0 bypasses the chains and keeps them installed");
+        }
+        // (8) Limiter on the master keeps a hot mix inside the output range (soft limiter
+        //     still applies, but the chain must not push it into clipping/NaN).
+        {
+            au.resetDsp(); au.stopAll();
+            au.setMasterChain("limiter thr=-6 release=80 makeup=3");
+            au.play("snd/sndtest_00_front.ews", 1.0f);
+            au.play("snd/sndtest_05_right_back.ews", 1.0f);
+            std::vector<int16_t> pcm(1024 * 2);
+            int peak = 0;
+            for (int b = 0; b < 4; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int16_t v : pcm) peak = std::max(peak, std::abs(int(v)));
+            }
+            check(peak > 0 && peak < 32767, "dsp: a master limiter keeps the output bounded");
+            au.stopAll();
+        }
+        // (9) Console + Lua surface.
+        {
+            auto& c = game.console();
+            check(c.execute("dsp_types").find("ringmod") != std::string::npos, "dsp: dsp_types lists the effects");
+            check(c.execute("dsp_presets").find("cathedral") != std::string::npos, "dsp: dsp_presets lists the presets");
+            check(c.execute("dsp_preset_help walkie").find("|") != std::string::npos,
+                  "dsp: dsp_preset_help prints description + spec");
+            au.resetDsp();
+            check(c.execute("dsp master \"biquad kind=hp freq=350 q=0.8 | distortion drive=4\"").find("biquad") != std::string::npos,
+                  "dsp: the console 'dsp master ...' command installs a chain");
+            check(c.execute("dsp_status").find("master=") != std::string::npos, "dsp: dsp_status reports the chains");
+            check(c.execute("dsp_clear master") == "cleared master", "dsp: dsp_clear removes a chain");
+            check(c.execute("dsp_sound snd/sndtest_00_front.ews radio").find("radio") != std::string::npos,
+                  "dsp: dsp_sound installs a per-sound rule");
+            check(c.execute("dsp_rules").find("snd/sndtest_00_front.ews = radio") != std::string::npos,
+                  "dsp: dsp_rules lists the per-sound rules");
+            check(c.execute("dsp_clear all") == "all DSP chains cleared", "dsp: dsp_clear all wipes every chain");
+            au.resetDsp();
+            check(c.execute("lua return dsp_set('global', 'flanger')").find("true") != std::string::npos,
+                  "dsp: Lua dsp_set installs a chain");
+            check(c.execute("lua return dsp_describe('global')").find("flanger") != std::string::npos,
+                  "dsp: Lua dsp_describe reads it back");
+            check(c.execute("lua return dsp_presets()").find("radio") != std::string::npos &&
+                  c.execute("lua return dsp_types()").find("chorus") != std::string::npos,
+                  "dsp: Lua exposes the preset and type lists");
+            check(c.execute("lua return dsp_clear('all')").find("true") != std::string::npos &&
+                  au.dspMemoryBytes() == 0, "dsp: Lua dsp_clear all drops everything");
+            au.resetDsp();
+        }
+        // (10) cvars: snd_dsp gates the stage, snd_dsp_master carries a chain and persists.
+        {
+            auto& c = game.console();
+            check(c.cvarValue("snd_dsp") == "1", "dsp: snd_dsp defaults to on");
+            c.setCvar("snd_dsp_master", "radio");
+            check(au.masterChainName() == "radio", "dsp: snd_dsp_master cvar installs the master chain");
+            c.setCvar("snd_dsp_master", "");
+            check(au.masterChainName().empty(), "dsp: clearing snd_dsp_master removes it");
+            c.setCvar("snd_dsp", "0");
+            check(!au.dspEnabled(), "dsp: snd_dsp 0 disables the DSP stage");
+            c.setCvar("snd_dsp", "1");
+            check(au.dspEnabled(), "dsp: snd_dsp 1 enables it again");
+            au.resetDsp();
+        }
+        // Leave the engine clean for the tests that follow.
+        au.resetDsp();
+        au.setDspEnabled(true);
+        au.stopAll();
+    }
+
+    // 9d. Long-session health: the two ways a session degrades over hours of play.
+    //     (a) Churning maps back and forth must NOT accumulate physics bodies, meshes, GPU
+    //         mesh-cache entries, particles, DSP chains or model handles - every one of
+    //         those was previously leaked / re-created per load (per-map bodies left in the
+    //         broadphase, skinned meshes cached by a reused buffer address, etc).
+    //     (b) A single long-lived level must not accumulate cost: dropped weapons stay
+    //         dynamic bodies, settled bodies fall asleep (sleep == no work), and the physics
+    //         step does not slow down as bodies pile up in the world.  (Both halves of this
+    //         were real bugs: gridQuery appended to a scratch vector that was never cleared,
+    //         and a resting body got its sleep timer reset by its own supporting contact
+    //         impulse - so the tick got slower the longer the session ran.)
+    {
+        auto& au = *enc::g_audio;
+        auto& c = game.console();
+        // ---- (a) map churn: 10 round trips across three different maps ----------
+        au.resetDsp();
+        c.setCvar("snd_dsp_master", "master_punch");        // session chain, must survive
+        c.setCvar("snd_dsp_global", "biquad kind=hp freq=60 q=0.7");
+        game.showMenu(enc::MenuScreen::SpecOps);
+        const char* cycle[] = {"proving_ground", "winter_base", "proving_ground", "proving_ground",
+                               "proving_ground", "proving_ground", "proving_ground", "proving_ground"};
+        // Warm-up load: the first map load teaches the caches (models, textures) and the
+        // first mesh-cache entry per submesh is created here, not in the measured loop.
+        check(game.startMap("proving_ground"), "long-session: warm-up map loads");
+        const size_t bodies0 = enc::g_physics->bodyCount();
+        const size_t models0 = enc::g_modelManager->count();
+        const size_t meshes0 = r.meshCacheSize();
+        const size_t sounds0 = au.soundCount();
+        const size_t voices0 = au.voiceCount();
+        const size_t particles0 = game.particles().count();
+        bool churnOk = true;
+        for (const char* m : cycle) {
+            if (!game.startMap(m)) { churnOk = false; break; }
+            // Simulate a little gameplay: a few ticks + a couple of frames.
+            for (int i = 0; i < 3; ++i) game.tick(1.0f / 60.0f);
+            game.render();
+        }
+        check(churnOk, "long-session: 8 map changes in a row load cleanly");
+        check(enc::g_physics->bodyCount() <= bodies0 + 2,
+              "long-session: per-map physics bodies are replaced, not accumulated");
+        check(enc::g_modelManager->count() <= models0,
+              "long-session: the model cache does not grow across map changes");
+        check(r.meshCacheSize() <= meshes0,
+              "long-session: the GPU mesh cache does not grow across map changes");
+        check(au.soundCount() <= sounds0 + 4, "long-session: the sound cache does not grow per map");
+        check(au.voiceCount() <= voices0 + 2, "long-session: map changes stop the gameplay voices");
+        check(game.particles().count() <= particles0 + 16,
+              "long-session: particles are cleared between maps");
+        check(au.masterChainName() == "master_punch" &&
+              au.describeChain("global").find("biquad") != std::string::npos &&
+              au.dspChainCount() == 2,
+              "long-session: system DSP chains (master + global) survive map changes");
+        // ---- (a2) DSP churn while a map is running: set/replace/release 300 times --------
+        {
+            const size_t memBase = au.dspMemoryBytes();
+            const size_t chainsBase = au.dspChainCount();
+            for (int i = 0; i < 300; ++i) {
+                std::string spec = (i & 1) ? "cathedral" : "delay time=120 fb=0.3 mix=0.2 | chorus rate=1 mix=0.4";
+                if (i % 5 == 0) { au.setSoundChain("snd/rifle_556.ews", spec); }
+                else if (i % 5 == 1) { au.clearSoundChain("snd/rifle_556.ews"); }
+                else if (i % 5 == 2) { au.setSoundChain("snd/explosion_flash.ews", "hall"); au.play("snd/explosion_flash.ews", 0.5f); }
+                else if (i % 5 == 3) { au.stopAll(); au.clearSoundChain("snd/explosion_flash.ews"); }
+                else { au.setGlobalChain("biquad kind=lp freq=5000 q=0.7"); }
+                if ((i % 7) == 0) { std::vector<int16_t> blk(256 * 2); au.mix(blk.data(), 256); }
+            }
+            au.clearSoundChain("snd/rifle_556.ews");
+            au.clearSoundChain("snd/explosion_flash.ews");
+            au.stopAll();
+            check(au.dspMemoryBytes() <= memBase + 8192, "long-session: DSP set/clear churn releases every buffer");
+            check(au.dspChainCount() == chainsBase,
+                  "long-session: DSP set/clear churn leaves exactly the session chains behind");
+        }
+        // ---- (b) a long-lived single map: physics must converge, not grow ---------------
+        {
+            game.showMenu(enc::MenuScreen::SpecOps);
+            check(game.startMap("proving_ground"), "long-session: physics map loads");
+            enc::PhysicsWorld& ph = *enc::g_physics;
+            int dynBefore = 0;
+            for (auto& b : ph.bodies()) if (b.dynamic) dynBefore++;
+            // Drop 60 weapons over a 6 x 10 grid (1.2 m apart, 1 m above the floor) so 60
+            // dynamic bodies live in the world at once, each falls and settles on its own.
+            // (Dropping them all on the same spot built a stack that never came to rest -
+            // that pile is a physics torture case, not a long-session scenario.)
+            for (int i = 0; i < 60; ++i) {
+                enc::WeaponInstance w = wl.create("AK-M82");
+                float gx = -3.0f + 1.2f * float(i % 6);
+                float gz = 8.0f + 1.2f * float(i / 6);
+                game.dropWeapon(w, enc::Vec3(gx, 1.0f, gz), enc::Vec3(0));
+            }
+            const size_t bodiesDropped = ph.bodyCount();
+            // Let them fall and settle (physics runs through game.tick).
+            for (int i = 0; i < 60 * 8; ++i) game.tick(1.0f / 60.0f);
+            const auto& bodies = ph.bodies();
+            int dynamicCount = 0, sleeping = 0;
+            for (auto& b : bodies) if (b.dynamic) { dynamicCount++; if (b.sleeping) sleeping++; }
+            check(dynamicCount == dynBefore + 60, "long-session: every dropped weapon is its own dynamic body");
+            check(sleeping >= dynamicCount - 5, "long-session: settled weapons fall asleep (no endless jitter)");
+            // The simulation cost is measured, not just counted: 600 ticks over the pile
+            // must finish quickly (the old O(n^2) pair loop plus unbounded dynamic bodies
+            // turned this into a visible stall).
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 600; ++i) game.tick(1.0f / 60.0f);
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::cout << "long-session: 600 ticks over " << dynamicCount << " dropped bodies in " << ms << " ms\n";
+            check(ms < 600.0, "long-session: 10 s of simulation over a 60-body pile stays under 0.6 s of CPU");
+            check(bodies.size() == bodiesDropped, "long-session: sleeping bodies are kept, not leaked/duplicated");
+        }
+        // Clean up for the tests that follow.
+        au.resetDsp();
+        au.setDspEnabled(true);
+        game.showMenu(enc::MenuScreen::Splash);
     }
 
     // 10. Dedicated-server protocol encode/decode

@@ -51,6 +51,8 @@ local slot = -1            -- index of the last cue started
 local cueAt = {}           -- start time of each direction
 local orbitAt, closingAt, endAt = 0, 0, 0
 local orbitVoice = 0
+local lastVoice = 0        -- handle of the last play_at_vel voice (orbit / closing demo)
+local dspMode = 0          -- 0 dry, 1 radio on the closing line, 2 robot on the orbit tone
 local eye = { 0, 0, 0 }
 local src = { 0, 0, 0 }      -- world position of the active source
 local vel = { 0, 0, 0 }      -- its velocity (Doppler)
@@ -61,6 +63,13 @@ local vel = { 0, 0, 0 }      -- its velocity (Doppler)
 function snd_state()
     return phase, slot, t, src[1], src[2], src[3], vel[1], vel[2], vel[3],
            orbitVoice, orbitAt, closingAt, endAt
+end
+
+-- DSP snapshot (separate from snd_state so the timeline layout stays 13 numbers):
+-- lastVoice = handle of the last tracked voice, dspMode = 0 dry / 1 radio on the closing
+-- line / 2 robot chain on the orbit tone.
+function snd_dsp_state()
+    return lastVoice, dspMode
 end
 
 -- unit direction -> offset on the R sphere (listener space)
@@ -145,6 +154,16 @@ hook("on_level_tick", function(dt)
         if orbitVoice == 0 and slot ~= 18 then
             slot = 18
             orbitVoice = play_at_vel("snd/sndtest_orbit.ews", 1.0, 1.0, x, y, z, wx, wy, wz, true)
+            lastVoice = orbitVoice
+            -- Runtime DSP on a live voice: the orbiting tone gets a robot chain built
+            -- here, in the map script (the engine knows nothing about it).  The chain is
+            -- mono and runs before the HRTF stage, so the orbit is still spatial.
+            if orbitVoice ~= 0 then
+                local ok = dsp_set("voice:" .. orbitVoice,
+                    "ringmod freq=52 depth=0.8 mix=0.6 | biquad kind=hp freq=120 q=0.7 | pitchshift semitones=-5 window=30")
+                if ok then dspMode = 2 end
+                script_log("sound test: orbit DSP " .. (ok and "on" or "off") .. " (" .. dsp_describe("voice:" .. orbitVoice) .. ")")
+            end
         end
         if orbitVoice ~= 0 then update_voice(orbitVoice, x, y, z, wx, wy, wz) end
         if t >= closingAt then
@@ -162,7 +181,12 @@ hook("on_level_tick", function(dt)
             local x, y, z = toWorld({ 0.0, 0.0, 3.6 })
             src[1], src[2], src[3] = x, y, z
             vel[1], vel[2], vel[3] = 0.0, 0.0, 0.0
-            play_at(DONE.snd, 1.25, 1.0, x, y, z, false)
+            -- The closing line is played as a tracked voice so the script can put a radio
+            -- chain on exactly that voice: same file, dry in the cue phase, broadcast-quality
+            -- here.  play_at_vel with zero velocity is the same 3D path as play_at.
+            lastVoice = play_at_vel(DONE.snd, 1.25, 1.0, x, y, z, 0.0, 0.0, 0.0, false)
+            if lastVoice ~= 0 and dsp_set("voice:" .. lastVoice, "radio") then dspMode = 1 end
+            script_log("sound test: closing line DSP " .. dsp_describe("voice:" .. lastVoice))
         end
         if t >= endAt then
             phase = 3
@@ -175,6 +199,11 @@ end)
 hook("on_level_end", function()
     if orbitVoice ~= 0 then stop_voice(orbitVoice) end
     orbitVoice = 0
+    lastVoice = 0
+    dspMode = 0
+    -- Level effects must not leak into the next map: "level" drops exactly what a map may
+    -- set (sound:* rules + per-voice chains) and leaves the session's master/global chains.
+    dsp_clear("level")
     set_caption("")
     set_caption_sub("")
 end)

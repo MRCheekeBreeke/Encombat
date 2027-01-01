@@ -51,6 +51,9 @@ struct RigidBody {
     // Owner tag used by gameplay (weapon pickups spawn bodies here; 0 = generic prop)
     int ownerKind = 0;
     uint32_t ownerId = 0;
+    // Set after the first bounds clamp so a body that starts outside the playable box is
+    // relocated once instead of spamming a warning every substep.
+    bool boundsWarned = false;
 
     void setMass(float m);
     void updateInertia();

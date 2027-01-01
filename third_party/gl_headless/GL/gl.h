@@ -64,7 +64,7 @@ extern "C" {
 void glEnable(GLenum); void glDisable(GLenum); void glCullFace(GLenum);
 void glBlendFunc(GLenum, GLenum); void glClearColor(float,float,float,float);
 void glClear(GLbitfield); void glViewport(int,int,int,int); void glLineWidth(float);
-void glGenVertexArrays(int, GLuint*); void glBindVertexArray(GLuint);
+void glGenVertexArrays(int, GLuint*); void glBindVertexArray(GLuint); void glDeleteVertexArrays(int, const GLuint*);
 void glGenBuffers(int, GLuint*); void glBindBuffer(GLenum, GLuint);
 void glBufferData(GLenum, GLsizeiptr, const void*, GLenum);
 void glEnableVertexAttribArray(GLuint); void glDisableVertexAttribArray(GLuint);

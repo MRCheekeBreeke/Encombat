@@ -106,6 +106,11 @@ public:
     bool drawAnim(const Model* m, const std::string& anim, float t, const Mat4& model,
                   const Color& tint = Color(1,1,1,1));
     size_t count() const { return models_.size(); }
+    // Drops every cached model and the renderer's address-keyed GL mesh cache. Called when a
+    // session has loaded many maps and the model table should be rebuilt from scratch; the
+    // pointers handed out by load() become invalid, so renderers must drop their cache in
+    // the same breath (done here).
+    void clearAll();
 private:
     std::string dataDir_;
     class TextureManager* tex_ = nullptr;
