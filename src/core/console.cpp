@@ -134,7 +134,7 @@ bool Console::parseLogLine(const std::string& line, std::string& level, std::str
 void Console::pushStyled(const std::string& text, const Color& color, int kind, const std::string& source) {
     ConsoleLine ln;
     ln.text = text;
-    ln.color = color;
+    ln.color = colorByLevel ? color : Color(0.82f, 0.86f, 0.84f, 1.0f);
     ln.kind = kind;
     ln.source = source;
     ln.badge = source == "server" ? "SRV" : (source == "client" ? "CLI" : "");
@@ -228,6 +228,16 @@ void Console::pushLog(const std::string& fullLogLine) {
 void Console::registerCommand(const std::string& name, Cmd fn, const std::string& help) {
     cmds_[lower(name)] = std::move(fn);
     helps_[lower(name)] = help;
+}
+
+bool Console::unregisterCommand(const std::string& name) {
+    std::string n = lower(name);
+    helps_.erase(n);
+    return cmds_.erase(n) > 0;
+}
+
+bool Console::unregisterCvar(const std::string& name) {
+    return cvars_.erase(lower(name)) > 0;
 }
 
 void Console::registerCvar(const std::string& name, const std::string& def, const std::string& help,
@@ -360,6 +370,7 @@ std::string Console::execute(const std::string& line) {
             }
             if (!cv.help.empty()) s += " — " + cv.help;
             pushStyled(s, kColOut, 0);
+            if (echoToStdout) { std::printf("> %s\n%s\n", t.c_str(), s.c_str()); std::fflush(stdout); }
             return cv.value;
         }
         std::string val = args[0];
@@ -375,6 +386,7 @@ std::string Console::execute(const std::string& line) {
         }
         std::string msg = cv.name + " = \"" + cv.value + "\" (was \"" + old + "\")";
         pushStyled(msg, kColOk, 6);
+        if (echoToStdout) { std::printf("> %s\n%s\n", t.c_str(), msg.c_str()); std::fflush(stdout); }
         return cv.value;
     }
 
@@ -383,6 +395,7 @@ std::string Console::execute(const std::string& line) {
         std::string msg = "Unknown command: " + name + " (type 'help' or 'search <text>')";
         pushStyled(msg, kColWarn, 2);
         Log::write(Log::Level::Warn, "console", msg);
+        if (echoToStdout) { std::printf("> %s\n%s\n", t.c_str(), msg.c_str()); std::fflush(stdout); }
         return "Unknown command: " + name;
     }
     std::string result;
@@ -391,9 +404,15 @@ std::string Console::execute(const std::string& line) {
         result = std::string("Error: ") + e.what();
         pushStyled(result, kColError, 3);
         Log::write(Log::Level::Error, "console", result);
+        if (echoToStdout) { std::printf("> %s\n%s\n", t.c_str(), result.c_str()); std::fflush(stdout); }
         return result;
     }
     if (!result.empty()) pushStyled(result, kColOut, 0);
+    if (echoToStdout) {
+        std::printf("> %s\n", t.c_str());
+        if (!result.empty()) std::printf("%s\n", result.c_str());
+        std::fflush(stdout);
+    }
     return result;
 }
 

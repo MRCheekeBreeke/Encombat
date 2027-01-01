@@ -1,4 +1,9 @@
 #pragma once
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <functional>
 #include "common.hpp"
 #include "camera.hpp"
 
@@ -122,6 +127,27 @@ public:
     // post / fx
     void setNightVision(bool on);
     void setDamageFlash(float amount);
+    // r_gamma: output gamma multiplier (1.0 = authored look), applied in the software
+    // framebuffer post pass; the GL path has no gamma uniform, so it scales the fog/sky tint.
+    void setGamma(float g) { gamma_ = std::max(0.4f, std::min(3.0f, g)); }
+    float gamma() const { return gamma_; }
+    // r_wireframe: draw triangle edges instead of filled interiors (software path; the GL
+    // headless API has no glPolygonMode, so GL falls back to a faint edge overlay).
+    void setWireframe(bool on) { wireframe_ = on; }
+    bool wireframe() const { return wireframe_; }
+    // r_drawdistance: 0 = automatic (level fog range), otherwise the far cull distance in
+    // metres. World decos/bodies/shadow batches use farDistance() as their cull radius.
+    void setDrawDistance(float metres) { drawDistance_ = std::max(0.0f, metres); }
+    float drawDistance() const { return drawDistance_; }
+    // Effective cull distance for the current frame: draw distance if set, otherwise the
+    // caller's fallback (the level's fog end).
+    float farDistance(float fallback) const { return drawDistance_ > 0.0f ? drawDistance_ : fallback; }
+    // r_nvg_gain: brightness multiplier for night vision (1 = default phosphor gain).
+    void setNightVisionGain(float g) { nvgGain_ = std::max(0.1f, std::min(4.0f, g)); }
+    float nightVisionGain() const { return nvgGain_; }
+    // r_models: when off, ModelManager draws nothing (still returns cached pointers).
+    void setModelsVisible(bool on) { modelsVisible_ = on; }
+    bool modelsVisible() const { return modelsVisible_; }
     void setVignette(float amount);
     void setBlur(bool on);
     void setFog(const Color& color, float start, float end);
@@ -137,6 +163,11 @@ public:
     static constexpr int kMaxPointLights = 8;
 
     RenderStats stats() const { return stats_; }
+    // Frustum of the frame's camera (6 planes, normalised). Cached per frame by beginFrame;
+    // callers (world deco/body culling) reuse it instead of rebuilding it per draw.
+    const std::vector<Vec4>& frameFrustum() const { return frustum_; }
+    // Conservative sphere test against the cached frame frustum: false = fully outside.
+    bool sphereInFrame(const Vec3& center, float radius) const;
     int width() const { return w_; }
     int height() const { return h_; }
     bool screenshot(const std::string& path) const;
@@ -145,6 +176,27 @@ public:
 
 private:
     int w_ = 1280, h_ = 720;
+    // Persistent band workers for the software rasteriser (sky fill, triangle flush, and any
+    // other full-frame row loop). One pool lives for the whole Renderer: spawning and joining
+    // a fresh std::thread set per call was per-flush thread churn several times a frame.
+    struct BandPool {
+        std::vector<std::thread> workers;
+        std::mutex m;
+        std::condition_variable cv, done;
+        std::function<void(int, int)> job;   // (y0, y1) band callback
+        int bands = 0, rows = 0, bandHeight = 1;
+        std::atomic<int> next{0};
+        int active = 0;
+        unsigned long generation = 0;
+        bool stop = false;
+        int threads = 0;
+        void start(int n);
+        void run(int bandCount, std::function<void(int, int)> fn);
+        void shutdown();
+        ~BandPool() { shutdown(); }
+    };
+    BandPool bandPool_;
+    void parallelRows(int bandCount, const std::function<void(int, int)>& fn);
     Camera cam_;
     RenderStats stats_;
     unsigned prog3D_ = 0, prog2D_ = 0, progSky_ = 0, vao_ = 0, vbo_ = 0, ebo_ = 0;
@@ -200,12 +252,18 @@ private:
     void resolveUniforms();
     void applyNightVisionPost();
     int nvgFrame_ = 0;
+    std::vector<Vec4> frustum_;
     // View-projection matrices cached once per frame (the old code recomputed the view and
     // the projection for every single draw call).
     Mat4 viewMat_ = Mat4(1.0f), projMat_ = Mat4(1.0f);
     bool viewValid_ = false;
     bool glStatesCached_ = false;
     bool nightVision_ = false;
+    float gamma_ = 1.0f;
+    bool wireframe_ = false;
+    float drawDistance_ = 0.0f;
+    float nvgGain_ = 1.0f;
+    bool modelsVisible_ = true;
     float damageFlash_ = 0, vignette_ = 0;
     bool blur_ = false;
     bool software_ = false;
@@ -246,6 +304,7 @@ private:
         bool shadow = false;      // multiply-only slab (no depth write, never occludes)
         bool twoSided = false;    // card: alpha-blended, thin geometry, softened shade
         bool additive = false;    // fire / sparks / flash: blend += instead of alpha mix
+        bool wire = false;        // r_wireframe: draw the edges only
         int pass = 0;
         Color tint;
     };

@@ -58,6 +58,11 @@ public:
     void renderDecals(class Renderer& r, const struct Camera& cam, class TextureManager& tex);
     void clearDecals() { decals_.clear(); }
     size_t decalCount() const { return decals_.size(); }
+    // fx_maxparticles / fx_decal_life: runtime budgets read by Game::applyCvars().
+    void setMaxParticles(int n) { maxParticles_ = size_t(std::max(16, std::min(50000, n))); }
+    void setDecalLife(float s) { decalLife_ = s; }
+    int maxParticles() const { return int(maxParticles_); }
+    float decalLife() const { return decalLife_; }
     void spawnExplosion(const Vec3& pos, float radius);
     void spawnMuzzleFlash(const Vec3& pos, const Vec3& dir);
     // Muzzle smoke that actually drifts out of the barrel after a shot.
@@ -80,6 +85,8 @@ private:
     std::vector<ScreenEffect> screen_;
     std::vector<Decal> decals_;
     static constexpr size_t kMaxDecals = 96;
+    size_t maxParticles_ = 4000;
+    float decalLife_ = 12.0f;
 };
 
 } // namespace enc

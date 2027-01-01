@@ -67,6 +67,10 @@ public:
     bool flashlightOn() const { return flashlightOn_; }
     Renderer& renderer();
     ParticleSystem& particles() { return particles_; }
+    HUD& hud() { return hud_; }
+    AudioEngine& audio() { return audio_; }
+    bool fullscreenSetting() const { return settings_.fullscreen; }
+    float sensitivitySetting() const { return settings_.sensitivity; }
     Console& console() { return console_; }
     World& world() { return world_; }
     Player& player() { return player_; }
@@ -90,6 +94,11 @@ public:
     void dropAndSwitchWeapon();
     void registerCommands();
     void applyCvars();
+    // Dedicated server: log to its own session file (default data/server.log instead of
+    // the client's data/encombat.log). Must be called before init().
+    void setLogPath(const std::string& p) { serverLogPath_ = p; }
+    // Periodic server status line (uptime, map, clients) for server.log.
+    void logServerStatus();
 
 private:
     std::string dataDir_;
@@ -146,6 +155,14 @@ private:
         bool fullscreen = false;
     } settings_;
     std::string configPath_;
+    std::string serverLogPath_;
+    float statusTimer_ = 0.0f;
+    // cvar-driven runtime state (see applyCvars()): time overlay, ambient toggle and the
+    // fx tuning knobs used by explosions / muzzle flashes.
+    bool showTime_ = false;
+    bool ambOn_ = true;
+    float fxExplosionScale_ = 1.0f;
+    float fxMuzzleLight_ = 1.0f;
     void saveSettings();
     void applyWindowSettings();
     void handleConsoleInput(Input& input);

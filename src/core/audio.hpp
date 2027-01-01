@@ -86,6 +86,12 @@ public:
     void setMasterGain(float g) { std::lock_guard<std::mutex> lk(mtx_); masterGain_ = g; }
     float masterGain() const { std::lock_guard<std::mutex> lk(mtx_); return masterGain_; }
     void setMusicGain(float g) { std::lock_guard<std::mutex> lk(mtx_); musicGain_ = g; }
+    // snd_pitch: global playback speed/pitch multiplier applied to every voice.
+    void setPitchScale(float p) { std::lock_guard<std::mutex> lk(mtx_); pitchScale_ = p; }
+    float pitchScale() const { std::lock_guard<std::mutex> lk(mtx_); return pitchScale_; }
+    // snd_sfxvolume: extra gain on non-music voices (masterGain_ covers everything).
+    void setSfxGain(float g) { std::lock_guard<std::mutex> lk(mtx_); sfxGain_ = g; }
+    float sfxGain() const { std::lock_guard<std::mutex> lk(mtx_); return sfxGain_; }
     void set3DEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); spatialOn_ = on; }
     bool spatialEnabled() const { std::lock_guard<std::mutex> lk(mtx_); return spatialOn_; }
     void setDopplerEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); dopplerOn_ = on; }
@@ -137,6 +143,8 @@ private:
     mutable std::mutex mtx_;
     float masterGain_ = 1.0f;
     float musicGain_ = 0.5f;
+    float pitchScale_ = 1.0f;
+    float sfxGain_ = 1.0f;
     size_t maxVoices_ = 64;
     Vec3 listenerPos_{0};
     Vec3 listenerVel_{0};

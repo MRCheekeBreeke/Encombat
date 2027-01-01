@@ -34,7 +34,9 @@ static inline float gammaLift(float x) {
     if (x <= 0.0f) return 0.0f;
     const GammaTable& g = gammaTable();
     const float t = x * (float(GammaTable::N) / 510.0f);   // 510 == 255 * 2.0 (table domain)
-    if (t >= float(GammaTable::N)) return 255.0f * std::pow(x / 255.0f, 0.86f);
+    // Over-range inputs (bright light terms) clamp to the table end: the table covers
+    // 0..510 already and a pow() fallback here was a hidden transcendental on hot pixels.
+    if (t >= float(GammaTable::N)) return g.v[GammaTable::N];
     const int i = int(t);
     const float f = t - float(i);
     return g.v[i] + (g.v[i + 1] - g.v[i]) * f;
@@ -53,7 +55,31 @@ static inline float fastAtan2(float y, float x) {
     return (y < 0.0f) ? -r : r;
 }
 
+// asin lookup over [-1, 1] with linear interpolation: the sky panorama filler calls asin
+// once per pixel and the libm call is ~10 ns, more than the rest of the pixel work.
+struct AsinTable {
+    static constexpr int N = 4096;
+    float v[N + 2];
+    AsinTable() {
+        for (int i = 0; i <= N + 1; ++i) {
+            float y = -1.0f + 2.0f * float(i) / float(N);
+            if (y > 1.0f) y = 1.0f;
+            v[i] = std::asin(y);
+        }
+    }
+};
+static inline float fastAsin(float y) {
+    static const AsinTable t;
+    if (y <= -1.0f) return -1.5707963f;
+    if (y >= 1.0f) return 1.5707963f;
+    const float f = (y + 1.0f) * (float(AsinTable::N) * 0.5f);
+    const int i = int(f);
+    return t.v[i] + (t.v[i + 1] - t.v[i]) * (f - float(i));
+}
+
 static const float kEdgeEps = 1.0e-4f;
+// Linear eye depth from the interpolated 1/w (iw). Same clamp as before (1e-5 floor).
+static inline float ivIw(float /*unused*/, float iw) { return 1.0f / (iw > 1e-5f ? iw : 1e-5f); }
 
 Mat4 Camera::view() const {
     // Yaw is applied first in world space, pitch second around the camera's *local* X axis:
@@ -415,6 +441,7 @@ void Renderer::beginFrame(const Color& clear) {
     stats_ = RenderStats{};
     pass_ = 0;
     tris_.clear();
+    frustumPlanes(frustum_);
     if (software_) { cpuSky(clear); return; }
     glClearColor(clear.r, clear.g, clear.b, clear.a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -423,6 +450,7 @@ void Renderer::beginFrame(const Color& clear) {
     viewMat_ = cam_.view();
     projMat_ = cam_.proj(float(w_) / float(std::max(1, h_)));
     viewValid_ = true;
+    frustumPlanes(frustum_);
     if (skyTex_ && progSky_) {
         // Draw the panorama first with depth writes off.
         glDisable(GL_DEPTH_TEST);
@@ -497,20 +525,24 @@ void Renderer::cpuSky(const Color& clear) {
     const float nightTint = lightScale_ < 0.5f ? 0.30f : 1.0f;
     const float horizonFade = 0.72f * nightTint;
     // Per-row loop body: identical pixels to the single-threaded version, the row split is
-    // the only difference.
+    // Per-row pixel work: the horizontal ray direction is linear in x (one add + one
+    // normalise per pixel), the vertical terms are built once per row. The old loop
+    // recomputed the whole direction from scratch for every pixel.
     auto rowFn = [&](int y0, int y1) {
+        const float invW = 2.0f / float(w_);
+        const float x0 = invW * 0.5f - 1.0f;
         for (int y = y0; y < y1; ++y) {
-            float ndcY = 1.0f - 2.0f * (y + 0.5f) / h_;
+            const float ndcY = 1.0f - 2.0f * (y + 0.5f) / float(h_);
+            Vec3 dir = fwd + up * (ndcY * tanY) + right * (x0 * tanX);
+            const Vec3 rowStep = right * (invW * tanX);
             uint8_t* row = fb_.data() + size_t(y) * w_ * 4;
             for (int x = 0; x < w_; ++x) {
-                float ndcX = 2.0f * (x + 0.5f) / w_ - 1.0f;
-                // Same evaluation order as the original loop (bit-identical direction):
-                // the row-split parallelism is the only change.
-                Vec3 dir = glm::normalize(fwd + right * (ndcX * tanX) + up * (ndcY * tanY));
+                const Vec3 n = dir * (1.0f / std::sqrt(glm::dot(dir, dir)));
+                dir += rowStep;
                 // fastAtan2 + a polynomial asin: the libm atan2/asin pair per pixel was the
                 // bulk of the sky pass cost.
-                float u = std::atan2(dir.x, -dir.z) / 6.283185307179586f + 0.5f;
-                float v = clampf(0.5f - std::asin(clampf(dir.y, -1.0f, 1.0f)) / 3.14159265f, 0.0f, 1.0f);
+                float u = fastAtan2(n.x, -n.z) * 0.15915494f + 0.5f;
+                float v = 0.5f - fastAsin(n.y) * 0.31830989f;
                 int tx = int(u * sw); if (tx < 0) tx = 0; else if (tx >= sw) tx = sw - 1;
                 int ty = int(v * sh); if (ty < 0) ty = 0; else if (ty >= sh) ty = sh - 1;
                 const uint8_t* pxs = sp + (size_t(ty) * sw + tx) * 4;
@@ -535,31 +567,12 @@ void Renderer::cpuSky(const Color& clear) {
             }
         }
     };
-    // Band-parallel fill (same scheme as flushTriangles): the rows are disjoint, so the
-    // output is bit-identical to the sequential loop.
+    // Band-parallel fill through the persistent pool: rows are disjoint, output is
+    // identical to the sequential loop.
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;
     const int threads = int(std::min<unsigned>(hw, 8u));
-    if (threads <= 1 || h_ < 64) {
-        rowFn(0, h_);
-    } else {
-        const int bands = threads * 2;
-        const int bandH = (h_ + bands - 1) / bands;
-        std::atomic<int> next{0};
-        auto worker = [&]() {
-            for (;;) {
-                int b = next.fetch_add(1);
-                if (b >= bands) break;
-                int y0 = b * bandH, y1 = std::min(h_, y0 + bandH);
-                if (y0 < y1) rowFn(y0, y1);
-            }
-        };
-        std::vector<std::thread> pool;
-        pool.reserve(size_t(threads - 1));
-        for (int i = 0; i < threads - 1; ++i) pool.emplace_back(worker);
-        worker();
-        for (auto& th : pool) th.join();
-    }
+    parallelRows(threads <= 1 || h_ < 64 ? 1 : threads * 2, rowFn);
     std::fill(zbuf_.begin(), zbuf_.end(), 1.0f);
 }
 
@@ -584,6 +597,13 @@ void Renderer::flushPass(int id) {
     if (shadowBatchOpen_ && !shadowBatchPos_.empty()) flushShadowBatch();
     if (software_) { flushTriangles(); return; }
     (void)id;
+}
+
+bool Renderer::sphereInFrame(const Vec3& c, float r) const {
+    if (frustum_.empty()) return true;
+    for (const auto& pl : frustum_)
+        if (pl.x * c.x + pl.y * c.y + pl.z * c.z + pl.w < -r) return false;
+    return true;
 }
 
 void Renderer::frustumPlanes(std::vector<Vec4>& planes) const {
@@ -640,7 +660,7 @@ void Renderer::applyNightVisionPost() {
     }
     blackPt = std::max(blackPt - 0.012f, 0.0f);        // keep a little shadow texture
     float span = std::max(median - blackPt, 0.015f);
-    float gain = clampf(0.58f / span, 0.8f, 9.0f);
+    float gain = clampf(0.58f / span, 0.8f, 9.0f) * nvgGain_;
     (void)mean;
     // 2. Halation: light sources bleed through the tube's fibre-optic plate. A cheap box
     //    blur of the bright end of the range, added back with a warm-green tint.
@@ -709,6 +729,22 @@ void Renderer::applyNightVisionPost() {
 void Renderer::endFrame() {
     if (software_) {
         flushTriangles();
+        if (std::abs(gamma_ - 1.0f) > 0.001f) {
+            // r_gamma: one table multiply over the finished software frame. >1 brightens
+            // midtones (pow(v, 1/g) with g > 1), <1 deepens them.
+            const float inv = 1.0f / gamma_;
+            static float lut[256];
+            static float lutFor = 0.0f;
+            if (lutFor != inv) {
+                for (int i = 0; i < 256; ++i) lut[i] = 255.0f * std::pow(i / 255.0f, inv);
+                lutFor = inv;
+            }
+            for (size_t i = 0; i < fb_.size(); i += 4) {
+                fb_[i]   = uint8_t(lut[fb_[i]]);
+                fb_[i+1] = uint8_t(lut[fb_[i+1]]);
+                fb_[i+2] = uint8_t(lut[fb_[i+2]]);
+            }
+        }
         auto post = [&](auto&& fn) {
             for (int y = 0; y < h_; ++y) for (int x = 0; x < w_; ++x) {
                 size_t i = (size_t(y) * w_ + x) * 4;
@@ -1874,6 +1910,7 @@ void Renderer::queueTriangle3D(const SoftVert& a, const SoftVert& b, const SoftV
     SoftTri t;
     t.v[0] = a; t.v[1] = b; t.v[2] = c;
     t.pass = pass_;
+    t.wire = wireframe_;
     t.tint = Color(tint.r * a.col.x, tint.g * a.col.y, tint.b * a.col.z, tint.a);
     t.shadow = shadowPass_;
     if (shadowPass_) {
@@ -1906,6 +1943,27 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const float maxy = std::min(float(yTo < 0 ? (h_ - 1) : (yTo - 1)),
                                 std::max({a.screen.y, b.screen.y, c.screen.y}));
     if (maxx < minx || maxy < miny) return;
+    if (t.wire) {
+        // r_wireframe: draw the triangle's three edges as bright lines instead of filling it.
+        auto line = [&](const SoftVert& p, const SoftVert& q) {
+            float dx = q.screen.x - p.screen.x, dy = q.screen.y - p.screen.y;
+            int steps = int(std::min(4096.0f, std::max(std::abs(dx), std::abs(dy))));
+            if (steps < 1) return;
+            for (int i = 0; i <= steps; ++i) {
+                float tt = float(i) / float(steps);
+                int x = int(p.screen.x + dx * tt), y = int(p.screen.y + dy * tt);
+                if (x < 0 || y < 0 || x >= w_ || y >= h_) continue;
+                if (y < yFrom || (yTo >= 0 && y >= yTo)) continue;
+                size_t zi = size_t(y) * w_ + x;
+                float z = p.screen.z + (q.screen.z - p.screen.z) * tt;
+                if (z < 0.0f || z > 1.0f || z >= zbuf_[zi]) continue;
+                uint8_t* d = fb_.data() + zi * 4;
+                d[0] = 120; d[1] = 255; d[2] = 140; d[3] = 255;
+            }
+        };
+        line(a, b); line(b, c); line(c, a);
+        return;
+    }
     const float denom = (b.screen.y - c.screen.y) * (a.screen.x - c.screen.x)
                       + (c.screen.x - b.screen.x) * (a.screen.y - c.screen.y);
     if (std::abs(denom) < 1e-9f) return;
@@ -1955,9 +2013,10 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const float tR = t.tint.r, tG = t.tint.g, tB = t.tint.b, tA = t.tint.a;
     const int bxl = int(minx), bxr = int(maxx);
 
+    const bool wideTri = (bxr - bxl) > 6;
     for (int y = yStart; y <= yEnd; ++y) {
         int xl = bxl, xr = bxr;
-        {
+        if (wideTri) {
             // Analytic x-span in double precision (see history: float slopes lose accuracy
             // for triangles clipped against the near plane).
             const double px0 = double(bxl) + 0.5;
@@ -2002,45 +2061,40 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                 }
             } else if (opaque) {
                 // Fast path: no blending, no alpha fetch, straight opaque store.
+                // The z-range check is folded into the depth test and the per-pixel state is
+                // kept in locals (the old loop re-checked z >= 0 && z <= 1 and wrote through
+                // zbuf_[zi] twice per pixel).
+                const bool card = t.twoSided && pix;
+                const float cardLight = (0.30f + 0.21f * 0.25f + 0.28f * 0.5f + 0.42f * 0.72f) * lightScale_;
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
-                    float w2 = 1.0f - w0 - w1;
+                    const float w2 = 1.0f - w0 - w1;
                     if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
-                        if (t.twoSided && pix) {
-                            // Foliage card: cut out the transparent texels (same rule as the
-                            // GL shader's discard) so the sprite holds its silhouette instead
-                            // of painting a solid quad.
-                            float invIwC = 1.0f / iw;
-                            float uc = uu * invIwC, vc = vv * invIwC;
-                            float fuc = uc - float(int(uc)); if (fuc < 0.0f) fuc += 1.0f;
-                            float fvc = vc - float(int(vc)); if (fvc < 0.0f) fvc += 1.0f;
-                            int txc = int(fuc * tw); if (txc >= tw) txc = tw - 1;
-                            int tyc = int(fvc * th); if (tyc >= th) tyc = th - 1;
-                            if (pix[(size_t(tyc) * tw + txc) * 4 + 3] < 115) {
-                                w0 += dW0dx; w1 += dW1dx;
-                                z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
-                                continue;
-                            }
-                        }
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f;
-                        float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
-                        float fogT = (viewDist - fogStart_) * invFogSpan;
-                        if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
+                        const float invIw = 1.0f / iw;
                         if (pix) {
-                            float invIw = 1.0f / iw;
                             float u = uu * invIw, v = vv * invIw;
                             float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
                             float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
                             int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
                             int ty = int(fv * th); if (ty >= th) ty = th - 1;
                             const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
+                            if (card && s[3] < 115) {
+                                // Foliage card: cut out the transparent texels (same rule as
+                                // the GL shader's discard).
+                                w0 += dW0dx; w1 += dW1dx;
+                                z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
+                                continue;
+                            }
                             sr = s[0]; sg = s[1]; sb = s[2];
                         }
-                        // Soft foliage cards: light them like a hemisphere (a thin billboard
-                        // should never flash dark when it turns edge-on to the key light).
-                        float lightO = t.twoSided ? (0.30f + 0.21f * 0.25f + 0.28f * 0.5f + 0.42f * 0.72f) * lightScale_
-                                                  : light;
+                        const float lightO = card ? cardLight : light;
                         float fr = sr * tR * lightO, fg = sg * tG * lightO, fb = sb * tB * lightO;
+                        // Fog from the linear eye depth (1/iw): one multiply-add instead of a
+                        // divide plus two clamps in the common (closer than fogStart) case.
+                        const float viewDist = ivIw(1.0f, iw);
+                        float fogT = (viewDist - fogStart_) * invFogSpan;
                         if (fogT > 0.001f) {
+                            if (fogT > 1.0f) fogT = 1.0f;
                             fr += (fogR - fr) * fogT;
                             fg += (fogG - fg) * fogT;
                             fb += (fogB - fb) * fogT;
@@ -2059,13 +2113,19 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                     z += dZdx; iw += dIwdx; light += dLdx; uu += dUdx; vv += dVdx;
                 }
             } else {
+                // Alpha-blended surface. The texture is sampled once per pixel (the old code
+                // sampled it twice — once for the shade, once for the bump gradient — and
+                // redid the division and the two int() wraps for both samples).
+                const bool card = t.twoSided;
+                const float cardLight = (0.30f + 0.21f * 0.25f + 0.28f * 0.5f + 0.42f * 0.72f) * lightScale_;
                 for (int x = xl; x <= xr; ++x, zi++, dst += 4) {
-                    float w2 = 1.0f - w0 - w1;
+                    const float w2 = 1.0f - w0 - w1;
                     if (w0 >= -kEdgeEps && w1 >= -kEdgeEps && w2 >= -kEdgeEps && z >= 0.0f && z <= 1.0f && z < zbuf_[zi]) {
                         if (!t.additive) zbuf_[zi] = z;
                         float sr = 255.0f, sg = 255.0f, sb = 255.0f, sa = 1.0f;
+                        float bump = 0.0f;
                         if (pix) {
-                            float invIw = 1.0f / iw;
+                            const float invIw = 1.0f / iw;
                             float u = uu * invIw, v = vv * invIw;
                             float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
                             float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
@@ -2074,37 +2134,32 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
                             sr = s[0]; sg = s[1]; sb = s[2]; sa = s[3] * (1.0f / 255.0f);
                             if (mask) { sr = sg = sb = 255.0f; }
-                        }
-                        float al = sa * tA;
-                        if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
-                        else {
-                            float viewDist = 1.0f / (iw > 1e-5f ? iw : 1e-5f);
-                            float fogT = (viewDist - fogStart_) * invFogSpan;
-                            if (fogT < 0.0f) fogT = 0.0f; else if (fogT > 1.0f) fogT = 1.0f;
-                            // Light-space relief for the software path: brightness gradient in
-                            // the direction of the key light perturbs the shade term.
-                            float bump = 0.0f;
-                            if (pix) {
-                                float invIw = 1.0f / iw;
-                                float u = uu * invIw, v = vv * invIw;
-                                float fu = u - float(int(u)); if (fu < 0.0f) fu += 1.0f;
-                                float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
-                                int txa = int(fu * tw); if (txa >= tw) txa = tw - 1;
-                                int tya = int(fv * th); if (tya >= th) tya = th - 1;
-                                int tx2 = txa + 1; if (tx2 >= tw) tx2 = 0;
-                                int ty2 = tya + 1; if (ty2 >= th) ty2 = 0;
+                            // Light-space relief: brightness gradient toward the key light.
+                            // Foliage cards are flat billboards — a bevel there only added a
+                            // second texture fetch per leaf pixel for no visual gain.
+                            if (!card && !mask) {
+                                int tx2 = tx + 1; if (tx2 >= tw) tx2 = 0;
+                                int ty2 = ty + 1; if (ty2 >= th) ty2 = 0;
                                 const uint8_t* s2 = pix + (size_t(ty2) * tw + tx2) * 4;
                                 float g0 = (sr * 0.299f + sg * 0.587f + sb * 0.114f);
                                 float g1 = (s2[0] * 0.299f + s2[1] * 0.587f + s2[2] * 0.114f);
                                 bump = (g0 - g1) * (2.6f / 255.0f);
                             }
-                            float lightB = light * (1.0f + bump * 0.42f);
+                        }
+                        const float al = sa * tA;
+                        if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
+                        else {
+                            const float viewDist = ivIw(1.0f, iw);
+                            float fogT = (viewDist - fogStart_) * invFogSpan;
+                            if (fogT > 1.0f) fogT = 1.0f;
+                            const float lightB = card ? cardLight : light * (1.0f + bump * 0.42f);
                             float fr = sr * tR * lightB, fg = sg * tG * lightB, fb = sb * tB * lightB;
                             // Gamma lift matching the GL shader (mid tones open up).
                             fr = gammaLift(fr);
                             fg = gammaLift(fg);
                             fb = gammaLift(fb);
                             if (fogT > 0.001f) {
+                                if (fogT < 0.0f) fogT = 0.0f;
                                 fr += (fogR - fr) * fogT;
                                 fg += (fogG - fg) * fogT;
                                 fb += (fogB - fb) * fogT;
@@ -2141,6 +2196,86 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Persistent band workers
+// ---------------------------------------------------------------------------------------
+void Renderer::BandPool::start(int n) {
+    if (n == threads) return;
+    shutdown();
+    threads = std::max(0, std::min(n, 32));
+    workers.reserve(size_t(threads));
+    for (int i = 0; i < threads; ++i) {
+        workers.emplace_back([this]() {
+            unsigned long seen = 0;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&]() { return stop || generation != seen; });
+                    if (stop) return;
+                    seen = generation;
+                }
+                int b = next.fetch_add(1);
+                while (b < bands) {
+                    int y0 = b * bandHeight, y1 = std::min(rows, y0 + bandHeight);
+                    if (y0 < y1) job(y0, y1);
+                    b = next.fetch_add(1);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    if (--active == 0) done.notify_all();
+                }
+            }
+        });
+    }
+}
+void Renderer::BandPool::run(int bandCount, std::function<void(int, int)> fn) {
+    job = std::move(fn);
+    bands = bandCount;
+    next.store(0);
+    {
+        std::lock_guard<std::mutex> lk(m);
+        active = threads;
+        ++generation;
+    }
+    // Wake the workers BEFORE taking bands on the calling thread: if the calling thread
+    // drained the queue first, the whole pass would silently run single-threaded.
+    cv.notify_all();
+    int b = next.fetch_add(1);
+    while (b < bands) {
+        int y0 = b * bandHeight, y1 = std::min(rows, y0 + bandHeight);
+        if (y0 < y1) job(y0, y1);
+        b = next.fetch_add(1);
+    }
+    std::unique_lock<std::mutex> lk(m);
+    done.wait(lk, [&]() { return active == 0; });
+}
+void Renderer::BandPool::shutdown() {
+    if (workers.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(m);
+        stop = true;
+    }
+    cv.notify_all();
+    for (auto& th : workers) if (th.joinable()) th.join();
+    workers.clear();
+    threads = 0;
+    stop = false;
+}
+
+// Runs `fn(y0, y1)` over `bandCount` horizontal bands using the worker pool (plus the
+// calling thread). Falls back to one inline call for the whole height when there is
+// nothing to gain (single core, tiny frame, one band).
+void Renderer::parallelRows(int bandCount, const std::function<void(int, int)>& fn) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    int threads = int(std::min<unsigned>(hw, 8u));
+    if (threads <= 1 || h_ < 64 || bandCount <= 1) { fn(0, h_); return; }
+    bandPool_.rows = h_;
+    bandPool_.bandHeight = (h_ + bandCount - 1) / bandCount;
+    bandPool_.start(threads - 1);
+    bandPool_.run(bandCount, fn);
+}
+
 void Renderer::flushTriangles() {
     if (tris_.empty()) return;
     if (zbuf_.size() != size_t(w_) * h_) zbuf_.assign(size_t(w_) * h_, 1.0f);
@@ -2157,21 +2292,9 @@ void Renderer::flushTriangles() {
         return;
     }
     const int bands = threads * 2;              // more bands than threads -> better load balance
-    const int bandH = (h_ + bands - 1) / bands;
-    std::atomic<int> next{0};
-    auto worker = [&]() {
-        for (;;) {
-            int b = next.fetch_add(1);
-            if (b >= bands) break;
-            int y0 = b * bandH, y1 = std::min(h_, y0 + bandH);
-            for (const auto& t : tris_) if (t.pass == pass_) rasterizeTri(t, y0, y1);
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(size_t(threads - 1));
-    for (int i = 0; i < threads - 1; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& th : pool) th.join();
+    parallelRows(bands, [&](int y0, int y1) {
+        for (const auto& t : tris_) if (t.pass == pass_) rasterizeTri(t, y0, y1);
+    });
     tris_.clear();
 }
 

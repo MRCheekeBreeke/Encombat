@@ -132,7 +132,12 @@ void ParticleSystem::spawn(ParticleKind kind, const Vec3& pos, const Vec3& vel, 
     }
     p.life = p.maxLife;
     particles_.push_back(p);
-    if (particles_.size() > 4000) particles_.erase(particles_.begin(), particles_.begin() + 500);
+    // fx_maxparticles: the budget is a cvar (default 4000); when exceeded the oldest
+    // quarter is dropped in one erase (not a full re-scan per spawn).
+    if (particles_.size() > maxParticles_) {
+        size_t drop = particles_.size() - maxParticles_ + maxParticles_ / 4;
+        particles_.erase(particles_.begin(), particles_.begin() + std::min(drop, particles_.size()));
+    }
 }
 
 void ParticleSystem::spawnImpact(const Vec3& pos, const Vec3& normal, int material) {
@@ -303,6 +308,14 @@ void ParticleSystem::screenEffect(const std::string& tex, float x, float y, floa
 }
 
 void ParticleSystem::update(float dt) {
+    // fx_decal_life: when set > 0, decals age out after that many seconds (0 = permanent).
+    if (decalLife_ > 0.0f && !decals_.empty()) {
+        for (auto it = decals_.begin(); it != decals_.end(); ) {
+            it->age += dt;
+            if (it->age >= decalLife_) it = decals_.erase(it);
+            else { it->alpha = 1.0f - std::max(0.0f, (it->age - decalLife_ * 0.7f) / (decalLife_ * 0.3f)); ++it; }
+        }
+    }
     for (auto it = particles_.begin(); it != particles_.end(); ) {
         it->life -= dt;
         if (it->life <= 0) { it = particles_.erase(it); continue; }

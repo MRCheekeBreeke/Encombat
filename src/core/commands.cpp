@@ -38,6 +38,11 @@ static bool truthy(const std::string& s) {
 // Console command lambdas are stored for the whole session, so they must never capture a
 // local lambda of registerCommands() by reference (it dies when registration returns and the
 // first call through the dangling reference crashes). These helpers live at file scope.
+// Key bindings and aliases live at file scope so bind / unbind / unbindall / bind_list all
+// see the same table (the old lambdas each had their own static map, so unbind could never
+// actually remove anything).
+static std::map<std::string, std::string>& keyBinds() { static std::map<std::string, std::string> b; return b; }
+
 static std::string toggleCvar(Game& g, const char* cvar, const char* label) {
     std::string cur = g.console().cvarValue(cvar);
     std::string nv = (cur == "0" || cur.empty()) ? "1" : "0";
@@ -524,7 +529,8 @@ void Game::registerCommands() {
         return script_.evalToResult(joinArgs(a));
     });
     C("script", "script <path.lua> — загрузить Lua-файл", [&](auto& a) {
-        return !a.empty() && script_.runFile(a[0]) ? "ok" : "script error";
+        if (a.empty()) return std::string("usage: script <path.lua>");
+        return script_.runFile(a[0]) ? "ok" : ("script error: " + a[0]);
     });
     C("hooks", "hooks — список Lua-хуков", [&](auto&) {
         auto hs = script_.hookNames();
@@ -541,16 +547,23 @@ void Game::registerCommands() {
         if (ok) LOGI_C("render", "screenshot saved to " + p);
         return ok ? "saved " + p : std::string("failed");
     });
-    C("r_fov", "r_fov <degrees> — угол обзора", [&](auto& a) {
+    C("r_fov", "r_fov <degrees> — угол обзора (синоним cl_fov)", [&](auto& a) {
         float base = argF(a, 0, 75.0f);
-        if (!a.empty()) console_.setCvar("r_fov", a[0]);
+        if (!a.empty()) {
+            float v = clampf(argF(a, 0, 75.0f), 40.0f, 130.0f);
+            console_.setCvar("r_fov", fmtF(v, 1));
+            console_.setCvar("cl_fov", fmtF(v, 1), false);
+        }
         return "r_fov = " + fmtF(console_.hasCvar("r_fov") ? std::stof(console_.cvarValue("r_fov")) : base, 1);
     });
-    C("r_fullscreen", "r_fullscreen — полноэкранный режим", [&](auto&) {
-        settings_.fullscreen = true;
+    C("r_fullscreen", "r_fullscreen [0|1] — полноэкранный режим", [&](auto& a) -> std::string {
+        bool on = a.empty() ? true : (argI(a, 0, 1) != 0);
+        settings_.fullscreen = on;
+        console_.setCvar("r_fullscreen", on ? "1" : "0", false);
         applyWindowSettings();
         saveSettings();
-        return std::string("fullscreen 1280x720 -> ") + std::to_string(g_window ? g_window->width() : 0) + "x" +
+        return std::string(on ? "fullscreen " : "windowed ") +
+               std::to_string(g_window ? g_window->width() : 0) + "x" +
                std::to_string(g_window ? g_window->height() : 0);
     });
     C("r_borderless", "r_borderless — безрамочное окно", [&](auto&) {
@@ -602,7 +615,9 @@ void Game::registerCommands() {
         return "models=" + std::to_string(g_modelManager->count());
     });
     C("fps", "fps — показать/скрыть FPS", [&](auto&) -> std::string {
-        console_.setCvar("r_showfps", showFps_ ? "0" : "1");
+        // One source of truth: both showfps and r_showfps drive the same overlay.
+        console_.setCvar("r_showfps", showFps_ ? "0" : "1", false);
+        console_.setCvar("showfps", showFps_ ? "0" : "1", false);
         showFps_ = !showFps_;
         return showFps_ ? "fps counter ON" : "fps counter OFF";
     });
@@ -778,10 +793,21 @@ void Game::registerCommands() {
             return it == aliases.end() ? "unknown alias " + name : name + " -> \"" + it->second + "\"";
         }
         std::string cmd = joinArgs(a, 1);
-        if (cmd == "\"\"" || cmd == "unset") { aliases.erase(name); return "alias " + name + " removed"; }
+        if (cmd == "\"\"" || cmd == "unset") {
+            aliases.erase(name);
+            console_.unregisterCommand(name);
+            return "alias " + name + " removed";
+        }
         aliases[name] = cmd;
-        console_.registerCommand(name, [name, cmd](const std::vector<std::string>&) {
-            return std::string("alias ") + name + ": " + cmd;
+        // The alias really executes its body (the old stub only printed "alias -> cmd").
+        console_.registerCommand(name, [this, cmd](const std::vector<std::string>& args) {
+            std::string line = cmd;
+            for (size_t i = 0; i < args.size(); ++i) {
+                std::string ph = "\$" + std::to_string(i + 1);
+                size_t pos = 0;
+                while ((pos = line.find(ph, pos)) != std::string::npos) { line.replace(pos, ph.size(), args[i]); pos += args[i].size(); }
+            }
+            return console_.execute(line);
         }, "alias -> " + cmd);
         return "alias " + name + " -> \"" + cmd + "\"";
     });
@@ -789,7 +815,7 @@ void Game::registerCommands() {
         return a.empty() ? std::string("usage: unalias <name>") : console_.execute("alias " + a[0] + " unset");
     });
     C("bind", "bind <key> [command...] — привязать клавишу к команде (показывается в bind_list)", [&](auto& a) {
-        static std::map<std::string, std::string> binds;
+        auto& binds = keyBinds();
         if (a.empty()) {
             if (binds.empty()) return std::string("no key binds");
             std::string s;
@@ -801,16 +827,24 @@ void Game::registerCommands() {
             auto it = binds.find(key);
             return it == binds.end() ? "key " + key + " is not bound" : key + " = \"" + it->second + "\"";
         }
-        binds[key] = joinArgs(a, 1);
-        return "bound " + key + " -> \"" + binds[key] + "\"";
+        std::string cmd = joinArgs(a, 1);
+        if (cmd == "\"\"" || cmd == "none") { binds.erase(key); return "unbound " + key; }
+        binds[key] = cmd;
+        return "bound " + key + " -> \"" + cmd + "\"";
     });
     C("unbind", "unbind <key> — снять привязку клавиши", [&](auto& a) {
         if (a.empty()) return std::string("usage: unbind <key>");
-        return console_.execute("bind " + a[0]);
+        auto& binds = keyBinds();
+        std::string key = lower(a[0]);
+        if (!binds.count(key)) return "key " + key + " is not bound";
+        binds.erase(key);
+        return "unbound " + key;
     });
     C("bind_list", "bind_list — список привязок клавиш", [&](auto&) { return console_.execute("bind"); });
     C("unbindall", "unbindall — снять все привязки", [&](auto&) {
-        return std::string("unbindall: use 'bind <key>' per key; binds are shown with bind_list");
+        size_t n = keyBinds().size();
+        keyBinds().clear();
+        return "unbound " + std::to_string(n) + " key(s)";
     });
     C("cvarlist", "cvarlist [фильтр] — список всех cvar-ов со значениями", [&](auto& a) {
         std::string flt = a.empty() ? std::string() : lower(a[0]);
@@ -897,6 +931,20 @@ void Game::registerCommands() {
     CV("cl_showpos", "0", "показывать позицию (0/1)", 0, 1, true);
     CV("cl_showtime", "0", "показывать время сессии (0/1)", 0, 1, true);
     CV("cl_autoreload", "0", "автоперезарядка (0/1)", 0, 1, true);
+    CV("cl_sprinttoggle", "0", "спринт по нажатию (0/1)", 0, 1, true);
+    CV("cl_thirdperson", "0", "вид от третьего лица (0/1)", 0, 1, true);
+    CV("cl_hud", "1", "показ HUD (0/1)", 0, 1, true);
+    CV("cl_hudscale", "1.0", "масштаб HUD 0.5..2", 0.5f, 2.0f, true);
+    CV("cl_freeze", "0", "заморозить игрока (0/1)", 0, 1, true);
+    CV("phys_autojump", "0", "автопрыжок при удержании Space (0/1)", 0, 1, true);
+    CV("r_gamma", "1.0", "гамма-коррекция 0.8..2.5", 0.8f, 2.5f, true);
+    CV("r_wireframe", "0", "каркасный режим (0/1)", 0, 1, true);
+    CV("r_nvg_gain", "1.0", "усиление ПНВ 0.5..3", 0.5f, 3.0f, true);
+    CV("snd_pitch", "1.0", "множитель тона 0.5..2", 0.5f, 2.0f, true);
+    CV("snd_sfxvolume", "1.0", "громкость эффектов 0..2", 0, 2, true);
+    CV("snd_ambient", "1", "эмбиент (0/1)", 0, 1, true);
+    CV("r_shadows", "1", "спроецированные тени солнца (0/1)", 0, 1, true);
+    CV("r_models", "1", "рисовать модели (0/1)", 0, 1, true);
     CV("cl_teamchat", "0", "командный чат (0/1)", 0, 1, true);
     CV("cl_consolecolor", "1", "цвета консоли по уровню (0/1)", 0, 1, true);
     CV("cl_consolefilter", "0", "фильтр консоли по категории (0/1)", 0, 1, true);
@@ -985,12 +1033,29 @@ void Game::registerCommands() {
     // =====================================================================================
     console_.onCvarChange = [this](const std::string& name, const std::string& value) {
         LOGD_C("console", "cvar " + name + " = " + value);
-        if (name == "r_fov") console_.setCvar("cl_fov", value, false);
+        // Mirror pairs call setCvar() again, which re-enters this callback; without a guard
+        // the r_fov <-> cl_fov (or showfps <-> r_showfps) pair recursed until the stack blew.
+        static thread_local bool inCvarChange = false;
+        if (!inCvarChange) {
+            inCvarChange = true;
+            if (name == "r_fov") console_.setCvar("cl_fov", value, true);
+            else if (name == "cl_fov") console_.setCvar("r_fov", value, true);
+            else if (name == "showfps") console_.setCvar("r_showfps", value, false);
+            else if (name == "r_showfps") console_.setCvar("showfps", value, false);
+            else if (name == "r_fullscreen") {
+                settings_.fullscreen = value != "0";
+                applyWindowSettings();
+            }
+            inCvarChange = false;
+        }
         if (name == "snd_mute" && value != "0") audio_.stopAll();
         if (name == "r_nightvision") player_.nightVision = value != "0";
-        if (name == "showfps") { showFps_ = value != "0"; console_.setCvar("r_showfps", value, false); }
-        if (name == "r_showfps") showFps_ = value != "0";
-        // Everything else is read back by applyCvars() (gravity, volume, sens, vignette).
+        if (name == "cl_consolecolor") console_.colorByLevel = value != "0";
+        // r_shadows drives the projected sun shadow pass.
+        if (name == "r_shadows") sunShadow_ = value != "0";
+        // r_models 0 hides scenery/body models (debug view of raw collision boxes).
+        if (name == "r_models" && g_renderer) g_renderer->setModelsVisible(value != "0");
+        // Everything else is read back by applyCvars() (gravity, volume, sens, gamma, fov...).
         applyCvars();
     };
 
@@ -1018,7 +1083,7 @@ void Game::registerCommands() {
         console_.setCvar("phys_runspeed", std::to_string(4.8f * k));
         return "run speed " + fmtF(4.8f * k, 2) + " (x" + fmtF(k, 2) + ")";
     });
-    C("noclipspeed", "noclipspeed [n] — скорость полёта в noclip", [&](auto& a) -> std::string {
+    C("noclipspeed", "noclip_speed [n] — скорость полёта в noclip (синоним noclip_speed)", [&](auto& a) -> std::string {
         if (!a.empty()) player_.noclipSpeed = clampf(argF(a, 0, 1.0f), 0.1f, 10.0f);
         return "noclip_speed = " + fmtF(player_.noclipSpeed, 2);
     });
@@ -1053,13 +1118,14 @@ void Game::registerCommands() {
     C("prone", "prone — лечь", [&](auto&) { player_.stance = Stance::Prone; return std::string("prone"); });
     C("crouch", "crouch — присесть", [&](auto&) { player_.stance = Stance::Crouch; return std::string("crouch"); });
     C("stand", "stand — встать", [&](auto&) { player_.stance = Stance::Stand; return std::string("stand"); });
-    C("freeze", "freeze — заморозить игрока (скорость 0)", [&](auto&) -> std::string {
+    C("freeze", "freeze — заморозить игрока (движение заблокировано)", [&](auto&) -> std::string {
+        player_.frozen = true;
         player_.vel = Vec3(0);
-        player_.runSpeed = 0.01f; player_.sprintSpeed = 0.01f;
         return "frozen";
     });
     C("unfreeze", "unfreeze — снять заморозку", [&](auto&) -> std::string {
-        player_.runSpeed = 4.8f; player_.sprintSpeed = 7.2f;
+        player_.frozen = false;
+        if (console_.hasCvar("cl_freeze")) console_.setCvar("cl_freeze", "0", false);
         return "unfrozen";
     });
     C("kill", "kill — убить игрока", [&](auto&) -> std::string {
@@ -1465,8 +1531,11 @@ void Game::registerCommands() {
         return toggleCvar(*this, "r_wireframe", "wireframe");
     });
     C("showmodels", "showmodels [0|1] — показать/скрыть модели", [&](auto& a) -> std::string {
-        if (!a.empty()) console_.setCvar("r_models", argI(a, 0, 1) ? "1" : "0");
-        else console_.setCvar("r_models", console_.cvarValue("r_models") == "0" ? "1" : "0");
+        if (!console_.hasCvar("r_models"))
+            console_.registerCvar("r_models", "1", "рисовать модели (0/1)", 0, 1, true);
+        std::string nv = a.empty() ? (console_.cvarValue("r_models") == "1" ? "0" : "1")
+                                   : (argI(a, 0, 1) ? "1" : "0");
+        console_.setCvar("r_models", nv);
         return "r_models " + console_.cvarValue("r_models");
     });
     C("showfps", "showfps — переключить счётчик FPS", [&](auto&) -> std::string { showFps_ = !showFps_; return showFps_ ? "fps ON" : "fps OFF"; });

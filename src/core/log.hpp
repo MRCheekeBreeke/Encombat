@@ -33,6 +33,9 @@ public:
     static Level level() { return level_; }
     static void setSink(SinkFn fn) { sink_ = std::move(fn); }
     static void setEcho(bool on) { echo_ = on; }
+    // Dedicated server: mirror every log line to stdout even on platforms where the
+    // process has no "attached" console detection (Linux terminal / Windows console EXE).
+    static void forceStdoutEcho(bool on);
     static void setFileEnabled(bool on) { fileEnabled_ = on; }
 
     // NOTE: info/warn/error take (msg, category) and are kept for older call sites;

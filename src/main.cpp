@@ -7,6 +7,12 @@
 #include "core/log.hpp"
 #include "core/config.hpp"
 #include <chrono>
+#if defined(_WIN32)
+  #include <windows.h>
+  #if defined(_MSC_VER) || defined(__MINGW32__)
+    #include <io.h>
+  #endif
+#endif
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -169,8 +175,15 @@ int runClientApp(const LaunchArgs& a) {
 int runDedicatedServer(const LaunchArgs& a) {
     if (a.showHelp) { printHelp(); return 0; }
     Log::setDefaultSource("server");
+    // A dedicated server is a console program: log lines go to the terminal AND to its own
+    // session file (data/server.log), never into the client's data/encombat.log.
+    Log::forceStdoutEcho(true);
+    std::printf("ENCOMBAT // 2082 dedicated server\n");
+    std::fflush(stdout);
     Game game;
+    game.setLogPath(a.dataDir + "/server.log");
     if (!game.init(a.dataDir, true)) { LOGS_E("core", "server init failed"); return 1; }
+    game.console().echoToStdout = true;      // command echo + results in the terminal
     auto statusFn = [&](const std::vector<std::string>&) -> std::string { return game.console().execute("sv_status"); };
     game.console().registerCommand("status", statusFn, "status — серверная статистика");
     if (!a.execCmd.empty()) {
@@ -181,15 +194,70 @@ int runDedicatedServer(const LaunchArgs& a) {
         game.console().execute("sv_start " + std::to_string(a.port));
     }
     LOGS_I("core", "dedicated server running; type 'help', 'map <name>', 'sv_start [port]', 'quit'");
-    std::string line;
-    while (!game.wantsQuit()) {
-        if (std::getline(std::cin, line)) {
-            if (!trim(line).empty()) game.console().execute(line);
-        } else {
-            game.tick(1.0f / 60.0f);
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    game.logServerStatus();
+
+    // The server ticks at a fixed 60 Hz regardless of console input. stdin is polled with
+    // select() so a quiet terminal (still open, no typed line) never stalls the simulation;
+    // EOF stops the input polling and the server keeps ticking until 'quit'/signal.
+#if defined(_WIN32)
+    bool stdinOpen = true;
+#else
+    bool stdinOpen = true;
+#endif
+    auto pollStdin = [&](std::string& out) -> int {
+        // returns 1 = line read, 0 = no data yet, -1 = EOF/closed
+#if defined(_WIN32)
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        if (h == INVALID_HANDLE_VALUE || h == nullptr) return -1;
+        // Console input handle: WaitForSingleObject with 0 timeout; a console handle is
+        // NOT selectable, so check the event state (keyboard input queues a record).
+        if (GetFileType(h) == FILE_TYPE_CHAR) {
+            DWORD events = 0;
+            if (GetNumberOfConsoleInputEvents(h, &events) == 0) return -1;
+            if (events == 0) return 0;
         }
-        game.tick(0.001f);
+        if (!std::getline(std::cin, out)) return -1;
+        return 1;
+#else
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(0, &rfds);
+        timeval tv{0, 0};
+        int r = ::select(1, &rfds, nullptr, nullptr, &tv);
+        if (r < 0) return -1;
+        if (r == 0) return 0;
+        if (!std::getline(std::cin, out)) return -1;
+        return 1;
+#endif
+    };
+    auto last = std::chrono::steady_clock::now();
+    float accum = 0.0f;
+    while (!game.wantsQuit()) {
+        if (stdinOpen) {
+            std::string line;
+            for (int burst = 0; burst < 8; ++burst) {     // drain the queue, but bounded
+                int r = pollStdin(line);
+                if (r == 1) {
+                    if (!trim(line).empty()) game.console().execute(line);
+                } else if (r == -1) {
+                    stdinOpen = false;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        auto now = std::chrono::steady_clock::now();
+        float elapsed = std::chrono::duration<float>(now - last).count();
+        last = now;
+        if (elapsed > 0.25f) elapsed = 0.25f;             // no spiral after a stall
+        accum += elapsed;
+        const float step = 1.0f / 60.0f;
+        while (accum >= step) {
+            game.tick(step);
+            accum -= step;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(stdinOpen ? 4 : 8));
     }
     game.shutdown();
     Log::shutdown();

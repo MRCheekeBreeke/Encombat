@@ -592,9 +592,9 @@ void AudioEngine::mix(int16_t* out, int frames) {
             if (v.delay > rem) { v.delay -= rem; ++it; continue; }
             v.delay = 0.0f;
         }
-        const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch * v.dopplerCur);
-        const float gL = v.gainCur * v.panLCur * mg;
-        const float gR = v.gainCur * v.panRCur * mg;
+        const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch * v.dopplerCur) * double(pitchScale_);
+        const float gL = v.gainCur * v.panLCur * mg * sfxGain_;
+        const float gR = v.gainCur * v.panRCur * mg * sfxGain_;
         const float lpL = clampf(v.lpLCur, 0.002f, 1.0f);
         const float lpR = clampf(v.lpRCur, 0.002f, 1.0f);
         const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);

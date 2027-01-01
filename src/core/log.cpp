@@ -158,6 +158,11 @@ std::string Log::levelName(Level l) {
     return "INFO";
 }
 
+void Log::forceStdoutEcho(bool on) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_stdoutConsole = on;
+}
+
 void Log::init(const std::string& path, const std::string& header) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (g_logFile) { std::fclose(g_logFile); g_logFile = nullptr; }

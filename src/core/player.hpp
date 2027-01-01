@@ -32,6 +32,15 @@ struct Player {
     int jumpCount = 0;           // total jumps performed (diagnostics)
     int wallHits = 0;
     float yaw = 0, pitch = 0;
+    float baseFov = 75.0f;                       // cl_fov * cl_fovscale (Game::applyCvars)
+    float zoomFov = 1.0f;                        // r_zoom: >1 magnifies, <1 widens (0.3..4)
+    bool autoReload = false;                     // cl_autoreload: start reload when the mag runs dry
+    bool autoJump = false;                       // phys_autojump: holding Space keeps jumping
+    bool sprintToggle = false;                   // cl_sprinttoggle: Shift toggles sprint instead of holding
+    bool sprintLatched = false;                  // sprint toggle state
+    bool frozen = false;                         // freeze/unfreeze: no movement, look still works
+    bool thirdPerson = false;                    // cl_thirdperson: shoulder camera
+    float breathHold = 0.0f;                     // hold_breath: seconds of steady (tight-spread) aim left
     float sensScale = 1.0f;                      // [input] sensitivity multiplier (raw mouse counts)
     float health = 100.0f, maxHealth = 100.0f;   // never shown on HUD
     float lastDamageTime = -100.0f;

@@ -272,6 +272,7 @@ void ModelManager::draw(const Model* m, const Mat4& model, const Color& tint) co
     if (!m) return;
     extern Renderer* g_renderer;
     if (!g_renderer) return;
+    if (!g_renderer->modelsVisible()) return;      // r_models 0
     for (auto& sm : m->submeshes) {
         int n = int(sm.verts.size());
         if (n == 0 || sm.fPos.empty()) continue;

@@ -40,14 +40,26 @@ Camera Player::camera() const {
     c.pos = pos + Vec3(0, eyeBlend + landDip, 0);
     c.yaw = yaw + recoilYaw;
     c.pitch = clampf(pitch + recoilPitch, -1.45f, 1.45f);
+    // cl_thirdperson: pull the camera back along the view ray (shoulder offset so the
+    // weapon and body stay visible). ADS forces first person so aiming stays usable.
+    if (thirdPerson && adsBlend < 0.5f) {
+        Vec3 fwd = c.forward();
+        Vec3 right = c.right();
+        float dist = 2.6f;
+        c.pos -= fwd * dist;
+        c.pos += right * 0.55f;
+        c.pos.y += 0.25f;
+    }
     // ADS narrows the field of view; a magnified optic narrows it further by its zoom
-    // factor, and sprinting widens it slightly (speed sensation).
-    float baseFov = 75.0f;
+    // factor, and sprinting widens it slightly (speed sensation). The base FOV comes from
+    // the cl_fov / cl_fovscale cvars (Game::applyCvars) and r_zoom scales the whole image.
+    float baseFov = this->baseFov;
     float adsFov = baseFov / std::max(1.0f, scopeZoom());
     // Red dots / iron sights keep a mild 1.25x-like squeeze so aiming still feels tighter.
     float mild = 0.86f;
     c.fov = lerpf(lerpf(baseFov, baseFov * mild, adsBlend), adsFov, adsBlend * (scopeZoom() > 1.05f ? 1.0f : 0.0f))
           + sprintFovBlend * 6.0f;
+    c.fov /= clampf(zoomFov, 0.3f, 4.0f);
     return c;
 }
 
@@ -247,6 +259,8 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
     }
     w->magAmmo--;
     fireCooldown = 60.0f / float(d->fireRateRPM);
+    // cl_autoreload: an emptied magazine starts reloading without another trigger pull.
+    if (autoReload && w->magAmmo == 0 && !reloading) reload(lib);
     fireAnimT = 0.0f;
     idleTime = 0.0f;
     inspectTimer = 0.0f;
@@ -255,7 +269,8 @@ void Player::fire(const WeaponLibrary& lib, Ballistics& ball, ParticleSystem* fx
     Vec3 fwd = c.forward(), right = c.right(), up = glm::normalize(glm::cross(right, fwd));
     Vec3 muzzle = c.pos + fwd * 0.55f + right * (adsBlend > 0.5f ? 0.0f : 0.16f) - up * 0.12f;
     float spread = lerpf(eff.spread, eff.adsSpread, adsBlend) * (sprinting ? 2.2f : 1.0f)
-                 * (stance == Stance::Prone ? 0.7f : (stance == Stance::Crouch ? 0.85f : 1.0f));
+                 * (stance == Stance::Prone ? 0.7f : (stance == Stance::Crouch ? 0.85f : 1.0f))
+                 * (breathHold > 0.0f ? 0.15f : 1.0f);   // hold_breath: steady aim
 
     // ---- launchers: the trigger launches real ballistic ordnance (grenade / rocket) ------
     if (d->fireMode == "projectile" || d->cls == WeaponClass::Launcher) {
@@ -375,6 +390,7 @@ void Player::update(float dt, float now, Input& input, World& world,
     recoilYaw = lerpf(recoilYaw, 0.0f, std::min(1.0f, dt * 9.0f));
     meleeTimer = std::max(0.0f, meleeTimer - dt);
     moduleCooldown = std::max(0.0f, moduleCooldown - dt);
+    breathHold = std::max(0.0f, breathHold - dt);
     // --- view-model one-shot clips and the idle -> inspect timer -----------------------
     if (drawAnimT >= 0.0f) {
         drawAnimT += dt;
@@ -556,10 +572,17 @@ void Player::update(float dt, float now, Input& input, World& world,
     if (stance != Stance::Stand && fitsAt(world, Stance::Stand)) blockedStand = false;
     // Sprint (Shift) is limited by a stamina pool: draining it below zero sets `exhausted`,
     // and the player then has to recover part of the pool before sprinting again.
-    bool sprintWish = allowInput && input.down(Key::Shift) && stance == Stance::Stand && onGround;
+    // cl_sprinttoggle switches Shift from hold-to-sprint to press-to-toggle.
+    if (sprintToggle) {
+        if (input.pressed(Key::Shift)) sprintLatched = !sprintLatched;
+    } else {
+        sprintLatched = false;
+    }
+    bool sprintHeld = sprintToggle ? sprintLatched : input.down(Key::Shift);
+    bool sprintWish = allowInput && sprintHeld && stance == Stance::Stand && onGround;
     // Sprinting needs forward motion (or strafing) - holding Shift while standing still does
     // not burn stamina.
-    bool moving = allowInput && (input.down(Key::W) || input.down(Key::S) || input.down(Key::A) || input.down(Key::D));
+    bool moving = allowInput && !frozen && (input.down(Key::W) || input.down(Key::S) || input.down(Key::A) || input.down(Key::D));
     if (exhausted && stamina >= staminaMax * exhaustRecover) exhausted = false;
     sprinting = sprintWish && moving && !ads && !exhausted && stamina > 0.0f;
     if (sprinting) {
@@ -643,7 +666,7 @@ void Player::update(float dt, float now, Input& input, World& world,
     Vec3 fwd = Vec3(-std::sin(yaw), 0, -std::cos(yaw));
     Vec3 right = Vec3(std::cos(yaw), 0, -std::sin(yaw));
     Vec3 wish(0);
-    if (allowInput) {
+    if (allowInput && !frozen) {
         if (input.down(Key::W)) wish += fwd;
         if (input.down(Key::S)) wish -= fwd;
         if (input.down(Key::D)) wish += right;
@@ -673,6 +696,8 @@ void Player::update(float dt, float now, Input& input, World& world,
     // mid-air and "fly"). Take-off speed comes from the phys_jump cvar.
     jumpBuffer = std::max(0.0f, jumpBuffer - dt);
     if (allowInput && input.pressed(Key::Space)) jumpBuffer = 0.12f;      // small coyote/buffer window
+    // phys_autojump: holding Space re-triggers the jump as soon as the player lands.
+    if (allowInput && autoJump && input.down(Key::Space) && onGround && !frozen) jumpBuffer = 0.12f;
     if (jumpBuffer > 0.0f && onGround && stance != Stance::Prone && vel.y <= 0.01f) {
         vel.y = jumpSpeed;
         onGround = false;

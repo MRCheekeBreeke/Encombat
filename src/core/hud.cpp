@@ -11,8 +11,9 @@ namespace enc {
 void HUD::render(Renderer& r, Text& text, TextureManager& tex,
                  const Player& p, const World& world, const WeaponLibrary& lib,
                  const std::string& prompt, float now) {
+    if (!visible_) return;                    // cl_hud 0
     float W = float(r.width()), H = float(r.height());
-    float s = H / 720.0f;
+    float s = H / 720.0f * scale_;            // cl_hudscale
     Color white(0.92f, 0.95f, 0.96f);
     Color accent(0.55f, 0.85f, 0.30f);   // MW3 lime accent
     Color dim(0.55f, 0.60f, 0.62f, 0.75f);
@@ -329,7 +330,8 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     float gap = clampf(spread, 4*s, 26*s) + (p.sprinting ? 10*s : 0);
     float len = 7*s;
     Color ch = p.ads ? Color(accent.r,accent.g,accent.b,0.7f) : Color(0.9f,0.95f,0.9f,0.85f);
-    if (!p.ads) {
+    if (!crosshair_) {                      // cl_crosshair 0: no hip crosshair, no ADS dot
+    } else if (!p.ads) {
         r.drawRect2D(cx - gap - len, H*0.5f - 1*s, len, 2*s, ch);
         r.drawRect2D(cx + gap, H*0.5f - 1*s, len, 2*s, ch);
         r.drawRect2D(cx - 1*s, H*0.5f - gap - len, 2*s, len, ch);

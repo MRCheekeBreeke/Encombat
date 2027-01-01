@@ -46,6 +46,10 @@ public:
                                                                  const std::string& prefix)>;
 
     void registerCommand(const std::string& name, Cmd fn, const std::string& help = "");
+    // Unregister a command / cvar (used by alias/unalias and to retire duplicate names).
+    bool unregisterCommand(const std::string& name);
+    bool unregisterCvar(const std::string& name);
+    bool hasCommand(const std::string& name) const { return cmds_.count(lower(name)) != 0; }
     void setArgCompleter(ArgCompleter fn) { argCompleter_ = std::move(fn); }
     // A cvar: named value inspectable/settable straight from the console (Source-style).
     void registerCvar(const std::string& name, const std::string& def, const std::string& help = "",
@@ -59,6 +63,11 @@ public:
     std::function<void(const std::string& name, const std::string& value)> onCvarChange;
 
     std::string execute(const std::string& line);
+    // When true (dedicated server), every executed command + its result is echoed to
+    // stdout so the server console shows what the operator typed and what came back.
+    bool echoToStdout = false;
+    // cl_consolecolor: colour output lines by severity (off = monochrome transcript).
+    bool colorByLevel = true;
     std::vector<std::string> commandNames() const;
     std::string help(const std::string& name) const;
     static std::vector<std::string> tokenize(const std::string& line);   // quote-aware split

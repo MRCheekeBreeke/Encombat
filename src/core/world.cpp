@@ -367,7 +367,8 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
     std::vector<Vec4> planes;
     r.frustumPlanes(planes);
     const Camera& cam = r.camera();
-    const float cullDist = std::max(level_.fogEnd, 120.0f) * 1.15f;
+    // r_drawdistance (when set) overrides the automatic fog-based cull radius.
+    const float cullDist = r.farDistance(std::max(level_.fogEnd, 120.0f) * 1.15f);
     for (auto& d : level_.decos) {
         if (d.model.empty()) continue;
         Vec3 toCam = d.pos - cam.pos;
@@ -390,7 +391,19 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         models.draw(mdl, m, Color(1, 1, 1, 1));
     }
     if (g_physics) {
+        // Frustum + distance culling for bodies: the proving ground parks all 76 weapon stands
+        // on static bodies and a city map can hold dozens of crates; without a cull every one
+        // of them cost a full model draw even when behind the camera.
         for (auto& rb : g_physics->bodies()) {
+            // Ground weapons are owned and drawn by Game (which tracks their bob/pickup
+            // state); drawing their body model here too was a second full draw of every gun
+            // on the racks (76 models, ~200k triangles a frame).
+            if (rb.ownerKind == 1) continue;
+            if (rb.model.empty() && rb.material.empty() && rb.kind == BodyKind::Static) continue;
+            Vec3 he = rb.worldHalfExtents();
+            float rad = glm::length(he) + 0.05f;
+            if (glm::dot(rb.pos - cam.pos, rb.pos - cam.pos) > (cullDist + rad) * (cullDist + rad)) continue;
+            if (!r.sphereInFrame(rb.pos, rad)) continue;
             if (!rb.model.empty() && rb.model != "box") {
                 models.drawNamed(rb.model, rb.transform(), Color(boost(rb.color.x), boost(rb.color.y), boost(rb.color.z)));
             } else {

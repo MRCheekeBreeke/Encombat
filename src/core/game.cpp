@@ -43,7 +43,10 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     // Default log source for everything that does not tag itself: client for the game
     // app, server for the dedicated server build.
     Log::setDefaultSource(dedicated ? "server" : "client");
-    Log::init(dataDir + "/encombat.log",
+    // The dedicated server keeps its own log (data/server.log) so a client session log and a
+    // server session log never overwrite each other in data/encombat.log.
+    std::string logPath = serverLogPath_.empty() ? (dataDir + "/encombat.log") : serverLogPath_;
+    Log::init(logPath,
               std::string("renderer: ") + (dedicated ? "dedicated-server" : (softwareRenderer ? "software" : "opengl")));
     Log::setSink([this](Log::Level l, const std::string& line) { updateConsoleFromLog(l, line); });
     if (dedicated) {
@@ -165,7 +168,57 @@ void Game::applyCvars() {
     audio_.setSpeedOfSoundDelay(getI("snd_speed_of_sound", 1) != 0);
     settings_.sensitivity = clampf(getF("sensitivity", 1.0f), 0.1f, 5.0f);
     player_.sensScale = settings_.sensitivity;
-    if (g_renderer) g_renderer->setVignette(clampf(getF("r_vignette", 0.0f), 0.0f, 1.0f));
+    if (g_renderer) {
+        g_renderer->setVignette(clampf(getF("r_vignette", 0.0f), 0.0f, 1.0f));
+        g_renderer->setGamma(getF("r_gamma", 1.0f));
+        g_renderer->setWireframe(getI("r_wireframe", 0) != 0);
+    }
+    // ---- player / camera ----
+    // cl_fov is the canonical FOV cvar (r_fov mirrors it for the old command name).
+    float fov = getF("r_fov", 75.0f);
+    if (console_.hasCvar("cl_fov") && !console_.cvarValue("cl_fov").empty()) fov = getF("cl_fov", fov);
+    if (console_.hasCvar("cl_fovscale") && !console_.cvarValue("cl_fovscale").empty()) {
+        float k = getF("cl_fovscale", 1.0f);
+        if (k > 0.1f) fov *= k;                           // fovscale is a multiplier, fov the base
+    }
+    player_.baseFov = clampf(fov, 40.0f, 140.0f);
+    player_.zoomFov = clampf(getF("r_zoom", 1.0f), 0.3f, 4.0f);
+    player_.autoReload = getI("cl_autoreload", 0) != 0;
+    player_.autoJump = getI("phys_autojump", 0) != 0;
+    player_.sprintToggle = getI("cl_sprinttoggle", 0) != 0;
+    player_.frozen = getI("cl_freeze", 0) != 0;
+    player_.thirdPerson = getI("cl_thirdperson", 0) != 0;
+    player_.nightVision = getI("r_nightvision", 0) != 0;
+    // ---- audio extras ----
+    audio_.setPitchScale(clampf(getF("snd_pitch", 1.0f), 0.25f, 4.0f));
+    audio_.setSfxGain(clampf(getF("snd_sfxvolume", 1.0f), 0.0f, 2.0f));
+    if (console_.hasCvar("snd_ambient") && !console_.cvarValue("snd_ambient").empty()) ambOn_ = getI("snd_ambient", 1) != 0;
+    // ---- renderer options ----
+    if (g_renderer) {
+        if (console_.hasCvar("r_drawdistance") && !console_.cvarValue("r_drawdistance").empty())
+            g_renderer->setDrawDistance(getF("r_drawdistance", 0.0f));
+    }
+    if (g_renderer) {
+        if (console_.hasCvar("r_nvg_gain") && !console_.cvarValue("r_nvg_gain").empty())
+            g_renderer->setNightVisionGain(getF("r_nvg_gain", 1.0f));
+    }
+    // ---- fx ----
+    if (console_.hasCvar("fx_maxparticles") && !console_.cvarValue("fx_maxparticles").empty())
+        particles_.setMaxParticles(int(clampf(getF("fx_maxparticles", 1200.0f), 50.0f, 20000.0f)));
+    if (console_.hasCvar("fx_decal_life") && !console_.cvarValue("fx_decal_life").empty())
+        particles_.setDecalLife(getF("fx_decal_life", 12.0f));
+    if (console_.hasCvar("fx_explosionscale") && !console_.cvarValue("fx_explosionscale").empty())
+        fxExplosionScale_ = clampf(getF("fx_explosionscale", 1.0f), 0.1f, 4.0f);
+    if (console_.hasCvar("fx_muzzlelight") && !console_.cvarValue("fx_muzzlelight").empty())
+        fxMuzzleLight_ = clampf(getF("fx_muzzlelight", 1.0f), 0.0f, 3.0f);
+    // ---- misc display ----
+    showTime_ = getI("cl_showtime", 0) != 0;
+    hud_.setVisible(getI("cl_hud", 1) != 0);
+    hud_.setScale(clampf(getF("cl_hudscale", 1.0f), 0.5f, 2.0f));
+    hud_.setCrosshair(getI("cl_crosshair", 1) != 0);
+    if (console_.hasCvar("showfps") && !console_.cvarValue("showfps").empty()) showFps_ = getI("showfps", 0) != 0;
+    else if (console_.hasCvar("r_showfps") && !console_.cvarValue("r_showfps").empty()) showFps_ = getI("r_showfps", 0) != 0;
+    if (console_.hasCvar("god")) god_ = getI("god", 0) != 0;
     (void)getI;
 }
 
@@ -268,7 +321,7 @@ void Game::beginPlay(const std::string& name) {
     // Keys 1/2 swap the weapon in hand; the gun in the other slot stays in the inventory
     // (it used to be dropped on the floor as a physics body, which was never wanted).
     player_.onSwitchRequest = [this]() { player_.switchWeapon(); };
-    player_.onMuzzleFlash = [this](const Vec3& p) { lights_.muzzleFlash(p, 1.0f); };
+    player_.onMuzzleFlash = [this](const Vec3& p) { if (fxMuzzleLight_ > 0.01f) lights_.muzzleFlash(p, fxMuzzleLight_); };
     // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
     auto w1 = weaponLib_.create("AK-M82");
     auto w2 = weaponLib_.create("Kestrel .45");
@@ -551,8 +604,8 @@ void Game::onExplosion(const Vec3& pos, float radius, float damage, bool flash, 
         LOGC_I("game", "flashbang detonated at " + std::to_string(pos.x) + "," + std::to_string(pos.z));
         return;
     }
-    particles_.spawnExplosion(pos, clampf(r * 0.75f, 1.2f, 6.0f));
-    lights_.explosion(pos, r, clampf(r * 0.16f, 0.8f, 1.6f));
+    particles_.spawnExplosion(pos, clampf(r * 0.75f * fxExplosionScale_, 1.2f, 12.0f));
+    lights_.explosion(pos, r, clampf(r * 0.16f, 0.8f, 1.6f) * fxExplosionScale_);
     // Scorch mark on the ground under the blast + debris.
     Vec3 down = pos - Vec3(0, 0.4f, 0);
     Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
@@ -658,8 +711,9 @@ void Game::updateGrenades(float dt) {
 void Game::updateAmbience(float dt) {
     // Menu screens have no ambience bed: only an active, running level owns the loop.
     if (!inGame_ || !world_.loaded()) return;
-    // snd_ambient 0 silences the bed (and stops an already-running loop).
-    if (console_.hasCvar("snd_ambient") && console_.cvarValue("snd_ambient") == "0") {
+    // snd_ambient 0 silences the bed (and stops an already-running loop); the value is
+    // read into ambOn_ by applyCvars().
+    if (!ambOn_) {
         ambTimer_ = 1.0f;
         return;
     }
@@ -765,6 +819,8 @@ void Game::tick(float dt) {
         if (g_physics) g_physics->step(dt);
         if (g_ballistics) g_ballistics->update(dt);
         server_.pump();
+        statusTimer_ += dt;
+        if (statusTimer_ >= 30.0f) { statusTimer_ = 0.0f; logServerStatus(); }
         return;
     }
     // Loading screen: the level is already resident and renders behind the overlay; the
@@ -1088,6 +1144,14 @@ void Game::renderSunShadows(Renderer& r) {
     r.flushShadowBatch();
 }
 
+void Game::logServerStatus() {
+    LOGS_I("core", "status: uptime=" + std::to_string(int(now_)) + "s map=" +
+            (world_.currentMap().empty() ? std::string("(none)") : world_.currentMap()) +
+            " clients=" + std::to_string(server_.clientCount()) +
+            " port=" + std::to_string(server_.port()) +
+            " bodies=" + std::to_string(g_physics ? g_physics->bodyCount() : 0));
+}
+
 Renderer& Game::renderer() { return *g_renderer; }
 
 void Game::render() {
@@ -1118,10 +1182,16 @@ void Game::render() {
         // ground weapons: physical bodies. Position and orientation come from the rigid
         // body (they fall, tumble and settle on the floor); a weapon placed in the map with
         // no body yet keeps the old resting pose.
+        const float gwCullDist = r.farDistance(std::max(world_.level().fogEnd, 120.0f) * 1.15f);
         for (auto& gw : groundWeapons_) {
             if (!gw.active) continue;
             const WeaponDef* d = weaponLib_.get(gw.weapon.defName);
             if (!d) continue;
+            {
+                Vec3 toCam = gw.weapon.pos - cam.pos;
+                if (glm::dot(toCam, toCam) > gwCullDist * gwCullDist) continue;
+                if (!r.sphereInFrame(gw.weapon.pos, 1.2f)) continue;
+            }
             Mat4 m = glm::translate(glm::identity<Mat4>(), gw.weapon.pos + Vec3(0, 0.18f + std::sin(now_*2 + gw.bob)*0.02f, 0));
             m = glm::rotate(m, now_ * 0.4f + gw.bob, Vec3(0,1,0));
             if (gw.hasBody && g_physics) {
@@ -1172,6 +1242,12 @@ void Game::render() {
         hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         particles_.render2D(r, *g_textureManager);
         if (showFps_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
+        if (showTime_) {
+            int sec = int(now_);
+            char tb[32];
+            std::snprintf(tb, sizeof(tb), "%02d:%02d", sec / 60, sec % 60);
+            txt->drawRight(r, float(r.width()) - 14.0f, 24.0f, std::string("T+") + tb, 13, Color(0.75f,0.85f,0.95f));
+        }
         if (paused_) {
             // Freeze-frame: re-render the pause menu over the last game frame.
             menus_.renderPause(r, *g_textureManager, *txt, now_);
