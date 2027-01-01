@@ -1127,6 +1127,60 @@ def amb_forest():
     return finish(loop_make_arr(y, dur, xfade=1.2), -4.5, 0.02)
 
 
+def amb_crickets():
+    """Night insect bed: the CC0 creature-pack bug calls scattered over a soft air bed.
+
+    Used by the ambient level script of the night maps (a handful of chirping insects
+    around the listener), so the night proving ground is not silent between shots."""
+    dur = 8.0
+    n = int(dur * SR)
+    base = _long_bed('sfx2_air1', 0.0, 2.6)
+    y = np.resize(base, n) * 0.10
+    y = hp_vec(y, 400.0)
+    calls = [('bug03', 0.25), ('bug01', 0.20), ('bug04', 0.22), ('bug02', 0.18),
+             ('bug03', 0.24), ('bug01', 0.20), ('bug04', 0.16), ('bug02', 0.24),
+             ('bug03', 0.18), ('bug04', 0.22)]
+    t = 0.35
+    for i, (k, g) in enumerate(calls):
+        c = one(k)
+        if c.shape[0] > int(0.5 * SR):
+            c = clip_at(c, 0.5, 0.1)
+        o = int(t * SR)
+        if o + c.shape[0] < n:
+            y[o:o + c.shape[0]] += norm_peak(c, 0.0) * g
+        t += 0.55 + 0.13 * ((i * 7) % 5)
+        if t > dur - 0.6:
+            break
+    return finish(loop_make_arr(y, dur, xfade=1.0), -6.0, 0.02)
+
+
+def amb_plane():
+    """Distant aircraft pass: a filtered low rumble with a slow swell and a faint whine.
+
+    Synthesised (no CC0 recording of a distant engine is in the cache): brown noise through
+    a band-pass that sweeps up and back down as the plane approaches and recedes, plus a
+    quiet harmonic whine.  10 s one-shot, played sparsely by the base map's ambience script."""
+    rng = np.random.default_rng(771)
+    dur = 10.0
+    n = int(dur * SR)
+    t = np.arange(n, dtype=np.float64) / SR
+    # envelope: slow swell peaking at ~55% of the clip
+    env = np.exp(-0.5 * ((t - 5.5) / 2.2) ** 2)
+    white = rng.standard_normal(n).astype(np.float32)
+    # brown-ish low rumble
+    low = lp_vec(lp_vec(white, 160.0), 220.0)
+    low = norm_peak(low, 0.0)
+    # mid band that rises with the approach
+    mid = hp_vec(lp_vec(white, 900.0), 300.0)
+    mid = norm_peak(mid, 0.0)
+    y = (low * 0.9 + mid * (0.25 + 0.55 * env)) * env
+    # faint turbine whine, 2 partials, slight pitch sag as it passes
+    f0 = 210.0 - 18.0 * (t / dur)
+    whine = np.sin(2 * np.pi * np.cumsum(f0) / SR) * 0.06 + np.sin(2 * np.pi * np.cumsum(f0 * 2.02) / SR) * 0.03
+    y = y + whine.astype(np.float32) * env
+    return finish(y.astype(np.float32), -9.0, 0.4)
+
+
 def loop_make_arr(y, target_s, xfade=1.0):
     """Equal-power fold of the overhang into the head so a long bed loops seamlessly."""
     n = int(target_s * SR)
@@ -1550,6 +1604,8 @@ def build_catalog():
     c['amb_wind'] = amb_wind
     c['amb_city'] = amb_city
     c['amb_forest'] = amb_forest
+    c['amb_crickets'] = amb_crickets
+    c['amb_plane'] = amb_plane
     c['body_fall'] = body_fall
     return c
 

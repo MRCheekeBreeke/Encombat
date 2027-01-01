@@ -88,13 +88,11 @@ void Terrain::buildMesh() {
     }
 }
 
-bool World::load(const std::string& dataDir, const std::string& mapName) {
-    Archive* ar = g_textureManager ? &g_textureManager->archive() : nullptr;
-    std::vector<uint8_t> raw = readLevelFile(dataDir, mapName, ar);
-    if (raw.size() < 32 || std::memcmp(raw.data(), "ENCELVL1", 8) != 0) {
-        LOGE_C("world", "level not found or bad magic: " + mapName);
-        return false;
-    }
+// Parse one `.elvl` file into a Level (no physics, no state).  Returns false on a bad
+// header or a truncated file.  v6 appends two sections after the targets: the overlay
+// dependencies (names of base maps this level is built on) and the embedded Lua scripts.
+static bool parseLevel(const std::vector<uint8_t>& raw, const std::string& mapName, Level& out) {
+    if (raw.size() < 32 || std::memcmp(raw.data(), "ENCELVL1", 8) != 0) return false;
     size_t p = 8;
     auto u32 = [&]() -> uint32_t { if (p + 4 > raw.size()) return 0; uint32_t v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
     auto f32 = [&]() -> float { if (p + 4 > raw.size()) return 0; float v=0; std::memcpy(&v, raw.data()+p, 4); p+=4; return v; };
@@ -103,7 +101,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version < 1 || version > 5) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
+    if (version < 1 || version > 6) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -115,29 +113,29 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         uint32_t idx = u32();
         return idx < strings.size() ? strings[idx] : "";
     };
-    level_ = Level{};
-    level_.name = str(); level_.author = str(); level_.description = str();
+    out = Level{};
+    out.name = str(); out.author = str(); out.description = str();
     uint32_t sky = u32(), fog = u32(), flags = u32();
-    level_.skyHex = sky; level_.fogHex = fog;
-    level_.night = (flags & 1) != 0;
-    level_.nvAvailable = (flags & 2) != 0;
+    out.skyHex = sky; out.fogHex = fog;
+    out.night = (flags & 1) != 0;
+    out.nvAvailable = (flags & 2) != 0;
     if (version >= 2) {
-        level_.skyTex = str();
-        level_.fogStart = f32();
-        level_.fogEnd = f32();
-        level_.boundsMin = vec3();
-        level_.boundsMax = vec3();
-        level_.hasBounds = level_.boundsMax.x > level_.boundsMin.x + 1.0f;
-        if (level_.skyTex.empty()) level_.skyTex = level_.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
-        if (level_.fogEnd <= level_.fogStart) { level_.fogStart = 70.0f; level_.fogEnd = 650.0f; }
+        out.skyTex = str();
+        out.fogStart = f32();
+        out.fogEnd = f32();
+        out.boundsMin = vec3();
+        out.boundsMax = vec3();
+        out.hasBounds = out.boundsMax.x > out.boundsMin.x + 1.0f;
+        if (out.skyTex.empty()) out.skyTex = out.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
+        if (out.fogEnd <= out.fogStart) { out.fogStart = 70.0f; out.fogEnd = 650.0f; }
     } else {
-        level_.skyTex = level_.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
+        out.skyTex = out.night ? "tex/sky_night.etx" : "tex/sky_day.etx";
     }
 
     if (version >= 3) {
         uint32_t hasTerrain = u32();
         if (hasTerrain) {
-            Terrain& t = level_.terrain;
+            Terrain& t = out.terrain;
             t.present = true;
             t.originX = f32(); t.originZ = f32();
             t.cell = f32();
@@ -172,7 +170,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         b.visible = (bf & 2) == 0;   // bit 1 = never rendered (invisible boundary wall)
         if (version >= 4) b.yaw = f32();
         if (version >= 5) b.topTexture = str();
-        level_.boxes.push_back(b);
+        out.boxes.push_back(b);
     }
     if (version >= 5) {
         uint32_t decoCount = u32();
@@ -182,7 +180,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
             d.pos = Vec3(px, py, pz);
             d.scale = f32(); d.yaw = f32();
             d.model = str();
-            level_.decos.push_back(d);
+            out.decos.push_back(d);
         }
     }
     uint32_t propCount = u32();
@@ -192,7 +190,7 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         pr.size = vec3();
         pr.model = str(); pr.texture = str();
         pr.mass = f32(); pr.material = int(u32()); pr.shape = int(u32());
-        level_.props.push_back(pr);
+        out.props.push_back(pr);
     }
     uint32_t weaponCount = u32();
     for (uint32_t i = 0; i < weaponCount; ++i) {
@@ -201,20 +199,99 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
         w.defName = str();
         std::string atts = str();
         if (!atts.empty()) w.attachments = split(atts, ',');
-        level_.weapons.push_back(w);
+        out.weapons.push_back(w);
     }
     uint32_t spawnCount = u32();
     for (uint32_t i = 0; i < spawnCount; ++i) {
         SpawnPoint s; s.pos = vec3(); s.yaw = f32();
-        level_.spawns.push_back(s);
+        out.spawns.push_back(s);
     }
     uint32_t targetCount = u32();
     for (uint32_t i = 0; i < targetCount; ++i) {
         Target t; t.pos = vec3(); t.size = vec3(); t.type = int(u32());
-        level_.targets.push_back(t);
+        out.targets.push_back(t);
     }
-    mapName_ = mapName;
+    if (version >= 6) {
+        // Overlay dependencies: names of the maps this one is built on top of.
+        uint32_t depCount = u32();
+        for (uint32_t i = 0; i < depCount; ++i) out.depends.push_back(lower(str()));
+        // Embedded Lua scripts (map logic lives in the map file, not in the engine).
+        uint32_t scrCount = u32();
+        for (uint32_t i = 0; i < scrCount; ++i) {
+            uint32_t nlen = u32();
+            if (p + nlen > raw.size()) return false;
+            LevelScript sc;
+            sc.name.assign((const char*)raw.data() + p, nlen); p += nlen;
+            uint32_t slen = u32();
+            if (p + slen > raw.size()) return false;
+            sc.source.assign((const char*)raw.data() + p, slen); p += slen;
+            out.scripts.push_back(std::move(sc));
+        }
+    }
+    return true;
+}
 
+// Merge an overlay layer onto the base it depends on: the base keeps its geometry and
+// the overlay adds its own boxes/decos/props/weapons/targets, overrides the sky/fog/mood
+// and appends its scripts.  Spawns/targets are replaced only when the overlay defines any
+// (so an overlay can move the spawn without copying the whole base map).
+static void applyOverlay(Level& base, const Level& over) {
+    if (!over.description.empty()) base.description = over.description;
+    base.name = over.name;
+    if (!over.author.empty()) base.author = over.author;
+    base.skyHex = over.skyHex; base.fogHex = over.fogHex;
+    base.night = over.night; base.nvAvailable = over.nvAvailable;
+    if (!over.skyTex.empty()) base.skyTex = over.skyTex;
+    base.fogStart = over.fogStart; base.fogEnd = over.fogEnd;
+    if (over.hasBounds) { base.boundsMin = over.boundsMin; base.boundsMax = over.boundsMax; base.hasBounds = true; }
+    if (over.terrain.present) base.terrain = over.terrain;
+    base.boxes.insert(base.boxes.end(), over.boxes.begin(), over.boxes.end());
+    base.decos.insert(base.decos.end(), over.decos.begin(), over.decos.end());
+    base.props.insert(base.props.end(), over.props.begin(), over.props.end());
+    base.weapons.insert(base.weapons.end(), over.weapons.begin(), over.weapons.end());
+    if (!over.spawns.empty()) base.spawns = over.spawns;
+    base.targets.insert(base.targets.end(), over.targets.begin(), over.targets.end());
+    base.scripts.insert(base.scripts.end(), over.scripts.begin(), over.scripts.end());
+}
+
+bool World::load(const std::string& dataDir, const std::string& mapName) {
+    Archive* ar = g_textureManager ? &g_textureManager->archive() : nullptr;
+    // Resolve the layer chain depth-first: bases first, then the mods that depend on them.
+    // A dependency cycle or a missing base fails the load with a clear log line.
+    std::vector<std::pair<std::string, Level>> chain;
+    std::vector<std::string> visiting;
+    auto collect = [&](auto&& self, const std::string& rawName) -> bool {
+        std::string name = lower(rawName);
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".elvl") == 0)
+            name = name.substr(0, name.size() - 5);
+        for (auto& v : visiting) if (v == name) {
+            LOGE_C("world", "level dependency cycle: " + name);
+            return false;
+        }
+        std::vector<uint8_t> raw = readLevelFile(dataDir, name, ar);
+        Level lv;
+        if (!parseLevel(raw, name, lv)) {
+            LOGE_C("world", "level not found or bad magic: " + name);
+            return false;
+        }
+        visiting.push_back(name);
+        for (auto& dep : lv.depends) {
+            if (!self(self, dep)) return false;
+        }
+        visiting.pop_back();
+        chain.push_back({name, std::move(lv)});
+        return true;
+    };
+    if (!collect(collect, mapName)) return false;
+
+    level_ = std::move(chain.front().second);
+    level_.layers.clear();
+    level_.layers.push_back(chain.front().first);
+    for (size_t i = 1; i < chain.size(); ++i) {
+        applyOverlay(level_, chain[i].second);
+        level_.layers.push_back(chain[i].first);
+    }
+    mapName_ = chain.back().first;
     // Playable bounds come from the level file (v2). For v1 levels fall back to the footprint
     // of the visible solid geometry.
     if (!level_.hasBounds) {
@@ -286,6 +363,8 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
          " weapons=" + std::to_string(level_.weapons.size()) +
          " spawns=" + std::to_string(level_.spawns.size()) +
          " targets=" + std::to_string(level_.targets.size()) +
+         " layers=" + std::to_string(level_.layers.size()) +
+         " scripts=" + std::to_string(level_.scripts.size()) +
          (level_.hasBounds ? (" bounds=" + std::to_string(level_.boundsMin.x) + ".." + std::to_string(level_.boundsMax.x) +
                               " x " + std::to_string(level_.boundsMin.z) + ".." + std::to_string(level_.boundsMax.z)) : std::string()));
     return true;

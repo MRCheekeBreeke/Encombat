@@ -52,6 +52,14 @@ struct Terrain {
     void buildMesh();
 };
 
+// One Lua script embedded in a level file (`.elvl` v6).  A map's logic lives with the
+// map, not in the engine: the base map carries its own scripts (ambient wildlife, traffic,
+// scripted timelines) and every overlay may add more.
+struct LevelScript {
+    std::string name;      // cosmetic tag ("snd_test", "proving_ground/night", ...)
+    std::string source;    // Lua chunk text
+};
+
 // .elvl binary level format (no JSON): see tools/make_assets.py
 struct Level {
     std::string name, author, description;
@@ -70,6 +78,13 @@ struct Level {
     Vec3 boundsMin{-1e9f}, boundsMax{1e9f};
     bool hasBounds = false;
     Terrain terrain;
+    // Overlay layers (v6): the map this one was built on (`depends`), and every layer's
+    // name from the base outward ("proving_ground", "night_proving_ground").  A base map
+    // has an empty dependency list; an overlay inherits the base geometry and adds its own.
+    std::vector<std::string> depends;
+    std::vector<std::string> layers;
+    // Lua scripts from every layer, base first, in load order.
+    std::vector<LevelScript> scripts;
 };
 
 class World {

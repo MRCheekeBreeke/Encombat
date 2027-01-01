@@ -17,6 +17,28 @@ struct Sound {
     std::vector<float> mono;         // cached mono mix used by the mixer
 };
 
+// Head-related transfer function data set (`.ehrf`, see tools/hrtf_pack.py): a measured
+// minimum-phase HRIR (left + right ear taps) per direction, on a regular elevation grid
+// with a uniform azimuth grid per elevation.  Directions are az clockwise from front
+// (0 deg ahead, +90 deg to the right) and elevation -90..+90 deg; delays are fractional
+// samples at 44.1 kHz (the inter-aural time difference lives in the two ear delays).
+struct HrtfBank {
+    static constexpr int kMaxTaps = 64;
+    bool loaded = false;
+    std::string name;
+    uint32_t sampleRate = 44100;
+    int taps = 0, evCount = 0, total = 0;
+    float normGain = 1.0f;                 // makeup so a diffuse field matches the pan law
+    std::vector<uint16_t> azCount;         // azimuths per elevation layer
+    std::vector<uint32_t> evOffset;        // first HRIR index of each layer
+    std::vector<float> coefs;              // total * taps * 2 (L,R interleaved per tap)
+    std::vector<float> delays;             // total * 2 (samples @44.1k, fractional)
+    // Bilinear pick of the HRIR for a direction (radians).  Fills taps*2 coefficients and
+    // the two ear delays.  Safe to call from the mixer (read-only after load).
+    void sample(float azRad, float elRad, float* coefL, float* coefR,
+                float& delayL, float& delayR) const;
+};
+
 struct ActiveVoice {
     int id = 0;
     std::string name;
@@ -39,22 +61,46 @@ struct ActiveVoice {
     float itdCur = 0.0f;             // inter-aural delay in samples, >0 = right ear late
     float wetCur = 0.0f;             // reverb send
     float dopplerCur = 1.0f;
-    // Per-channel filter state.
+    // Per-channel filter state (pan-law fallback path).
     float lpLState = 0.0f, lpRState = 0.0f;
     float hpState = 0.0f, hpPrev = 0.0f;
     float itdBuf[64]{};              // ring buffer for the inter-aural delay line
     int itdIdx = 0;
+    // Binaural (HRTF) render state: one measured HRIR pair convolved with the mono input.
+    // The mono stream is delayed per ear (fractional propagation delay from the data set)
+    // and convolved with that ear's HRIR taps.  Rings are stored doubled (position p and
+    // p + kRing hold the same sample) so the last T samples form one contiguous window
+    // for the convolution.  kRing must be > max delay (~48) + taps (48).
+    static constexpr int kRing = 128;
+    static constexpr int kRing2 = kRing * 2 + 8;
+    bool hrtfActive = false;            // this voice is currently rendered through the HRIR
+    float lpMonoCur = 1.0f;             // air absorption + occlusion low-pass on the mono input
+    float lpMonoState = 0.0f;
+    // HRIR coefficients, reversed (index 0 multiplies the NEWEST sample) so the inner
+    // product runs over a contiguous window.  `Prev` is the previous block's pair and is
+    // crossfaded out over the first frames of the block.
+    float hCoefL[HrtfBank::kMaxTaps]{}, hCoefR[HrtfBank::kMaxTaps]{};
+    float hCoefLPrev[HrtfBank::kMaxTaps]{}, hCoefRPrev[HrtfBank::kMaxTaps]{};
+    float hDelayL = 0.0f, hDelayR = 0.0f;   // ear propagation delays, samples @44.1 kHz
+    float hDelayLPrev = 0.0f, hDelayRPrev = 0.0f;
+    float hIn[kRing2]{}, hDelL[kRing2]{}, hDelR[kRing2]{};
+    uint32_t hPos = 0;                  // write position in the ring (0..kRing-1)
 };
 
 // Real-time 3D mixer.
 //
 // Spatial model (per voice, re-evaluated every mix block):
+//   * BINAURAL (binauralOn_, default): the source is rendered through a measured
+//     head-related impulse response (HRIR) from the HRTF data set (`hrtf/…ehrf`, the SADIE
+//     II KU100 set from OpenAL Soft).  Azimuth AND elevation pick the HRIR (the pinna
+//     notches that tell up from down and front from back are in there), and the head shadow
+//     / inter-aural time difference fall out of the left/right ear responses themselves;
+//     the ear delays add the propagation-time difference.  A small equal-power crossfade
+//     between consecutive display directions keeps sweeps click-free.
+//   * Pan-law fallback (binaural off or no data set): constant-power pan + ITD (~0.7 ms) +
+//     far-ear shadow LP + rear/elevation spectral shaping.
+// Common to both paths:
 //   * distance attenuation 1/(1 + max(0, d - minDist) * rolloff), silent past maxDist;
-//   * azimuth -> constant-power pan + inter-aural time delay (~0.7 ms) on the far ear and
-//     a shadowing low-pass on the far ear (head shadow);
-//   * front/back: rear sources lose their highs (dull, ~-8 dB at 7 kHz) and a little level;
-//   * elevation: sources above are slightly brighter/louder, sources below are dulled and
-//     quieter; elevation also narrows the horizontal pan (overhead collapses to centre);
 //   * air absorption: a low-pass corner that falls with distance, so far gunfire loses its
 //     crack before its body;
 //   * occlusion: raycast listener->emitter cuts gain (to -16 dB) and closes the low-pass;
@@ -67,6 +113,33 @@ public:
     AudioEngine();
     ~AudioEngine();
     bool init(const std::string& dataDir);
+    // Load the HRTF data set: looks for `hrtf/<name>.ehrf` (default "sadie_ku100") in the
+    // archive, then loose under dataDir.  Returns true when a usable set is resident.
+    bool loadHrtf(const std::string& name = "sadie_ku100");
+    bool hrtfLoaded() const { std::lock_guard<std::mutex> lk(mtx_); return hrtf_.loaded; }
+    const char* hrtfName() const { std::lock_guard<std::mutex> lk(mtx_); return hrtf_.name.c_str(); }
+    int hrtfTaps() const { std::lock_guard<std::mutex> lk(mtx_); return hrtf_.taps; }
+    int hrtfDirections() const { std::lock_guard<std::mutex> lk(mtx_); return hrtf_.total; }
+    // snd_hrtf: binaural HRTF rendering (1) or the classic pan-law fallback (0).
+    void setBinauralEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); binauralOn_ = on; }
+    bool binauralEnabled() const { std::lock_guard<std::mutex> lk(mtx_); return binauralOn_; }
+    // Binaural probe for tests/diagnostics: the ear energy balance (dB, 10*log10(eL/eR)),
+    // the inter-aural delay (ms, + = right ear late = source on the LEFT, same sign
+    // convention as Probe::itdMs), the raw ear delays (samples), and the spectral
+    // "brightness" per ear (energy of the first difference / energy, high = bright: the
+    // front/back and up/down cue the pinna notches carry).
+    struct HrtfProbe {
+        bool hrtf = false;
+        float earDb = 0, itdMs = 0;
+        float delayL = 0, delayR = 0;
+        float brightL = 0, brightR = 0;
+        float energy = 0;            // eL + eR, raw HRIR energy (diffuse mean = 0.415)
+        float azDeg = 0, elDeg = 0;
+    };
+    HrtfProbe probeHrtf(const Vec3& pos) const;
+    // Energy probe on the HRIR grid: left/right ear energy ratio (dB, L/R) and the
+    // inter-aural delay (ms) of the direction.  False when no data set is loaded.
+    bool hrirEnergyDb(float azDeg, float elDeg, float& earDb, float& itdMs) const;
     bool load(const std::string& name, bool quiet = false);   // "snd/rifle_556.ews"
     bool has(const std::string& name);                        // loads on demand, never warns
     void play(const std::string& name, float gain = 1.0f, float pitch = 1.0f, bool loop = false);
@@ -141,11 +214,22 @@ private:
         float doppler = 1.0f;
         float delay = 0.0f;
         float wet = 0.0f;
+        // Binaural path: direction in listener space (radians) and the mono low-pass
+        // (air absorption + occlusion) that feeds the HRIR convolution.  `hrtf` is set
+        // when the voice should be rendered through the data set instead of the pan law.
+        bool hrtf = false;
+        float azRad = 0.0f, elRad = 0.0f;
+        float monoHz = 20000.0f;
+        float dirGain = 1.0f;     // pan-law direction shaping (elevation/rear gain)
+        float gainBase = 0.0f;    // distance + base gain (no direction shaping)
+        float panGain = 0.0f;     // pan-law total gain (base * shaping, pre-occlusion cut)
     };
     std::string dataDir_;
     std::map<std::string, Sound> sounds_;
     std::vector<ActiveVoice> voices_;
     mutable std::mutex mtx_;
+    HrtfBank hrtf_;                          // measured HRIR set (binaural path)
+    bool binauralOn_ = true;                 // snd_hrtf
     float masterGain_ = 1.0f;
     float musicGain_ = 0.5f;
     float pitchScale_ = 1.0f;

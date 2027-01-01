@@ -65,6 +65,8 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     }
 
     script_.init(dataDir_);
+    installScriptApi();
+    hookMark_ = script_.hookMark();      // global hooks; map scripts stack on top of these
     weaponLib_.init(script_.weaponDefs, script_.attachDefs);
     LOGI_C("weapons", "arsenal: " + std::to_string(weaponLib_.weaponCount()) + " weapons, " +
                       std::to_string(weaponLib_.attachmentCount()) + " attachments");
@@ -189,6 +191,7 @@ void Game::applyCvars() {
     audio_.setMusicGain(clampf(getF("snd_musicvolume", 0.5f), 0.0f, 1.0f));
     audio_.setMaxVoices(size_t(std::max(1, getI("snd_channels", 64))));
     audio_.set3DEnabled(getI("snd_3d", 1) != 0);
+    audio_.setBinauralEnabled(getI("snd_hrtf", 1) != 0);
     audio_.setDopplerEnabled(getI("snd_doppler", 1) != 0);
     audio_.setOcclusionEnabled(getI("snd_occlusion", 1) != 0);
     audio_.setSpeedOfSoundDelay(getI("snd_speed_of_sound", 1) != 0);
@@ -363,13 +366,22 @@ void Game::beginPlay(const std::string& name) {
     // (it used to be dropped on the floor as a physics body, which was never wanted).
     player_.onSwitchRequest = [this]() { player_.switchWeapon(); };
     player_.onMuzzleFlash = [this](const Vec3& p) { if (fxMuzzleLight_ > 0.01f) lights_.muzzleFlash(p, fxMuzzleLight_); };
-    // Scripted sound test: the level is not a firefight - no kit, no HUD, no ambience.
-    soundTestReset(name);
-    // HUD: hidden for the sound test (its own caption overlay replaces it), otherwise the
-    // cl_hud setting applies again after a previous sound test hid it.
-    hud_.setVisible(!soundTest_ && (console_.cvarValue("cl_hud").empty() || console_.cvarValue("cl_hud") != "0"));
-    // Starting kit: two distinct weapons in any slots (no primary/secondary distinction)
-    if (!soundTest_) {
+    // ---- map scripts (Lua embedded in the level file) -----------------------------------
+    // The scripts run FIRST: a display level (snd_test) freezes the listener and hides the
+    // HUD/kit through the API, an ordinary level leaves everything alone and may just add
+    // ambience hooks.  Engine defaults follow, overridden by what the script asked for.
+    hudVisible_ = console_.cvarValue("cl_hud").empty() || console_.cvarValue("cl_hud") != "0";
+    ambSound_ = std::string("snd/amb_wind.ews");
+    if (name == "city_block") ambSound_ = "snd/amb_city.ews";
+    else if (name == "forest_mountain") ambSound_ = "snd/amb_forest.ews";
+    else if (name == "winter_base") ambSound_ = "snd/amb_wind.ews";
+    deferLeave_ = false;
+    runMapScripts();
+    if (mapScripted_) script_.callHook("on_level_start", {name});
+    hud_.setVisible(hudVisible_);
+    // Starting kit: two distinct weapons in any slots (no primary/secondary distinction).
+    // A level whose script freezes the listener is a display/test level: no kit is issued.
+    if (!levelFreePlayer_) {
         auto w1 = weaponLib_.create("AK-M82");
         auto w2 = weaponLib_.create("Kestrel .45");
         player_.giveWeapon(w1, 0);
@@ -386,11 +398,6 @@ void Game::beginPlay(const std::string& name) {
     server_.setMapName(name);
     nightVisionReady_ = world_.level().nvAvailable;
     spawnMapLights();
-    // Ambience bed per level mood: wind on open maps, city wash on urban, forest birds/breeze.
-    ambSound_ = soundTest_ ? std::string() : std::string("snd/amb_wind.ews");
-    if (name == "city_block") ambSound_ = "snd/amb_city.ews";
-    else if (name == "forest_mountain") ambSound_ = "snd/amb_forest.ews";
-    else if (name == "winter_base") ambSound_ = "snd/amb_wind.ews";
     // Pre-decode the ambience bed here (during the loading screen) instead of lazily on the
     // first gameplay tick: the .ews is deflate-compressed PCM, and decoding it inside
     // updateAmbience() froze the first second of play for ~15 ms. The same applies to the
@@ -404,232 +411,138 @@ void Game::beginPlay(const std::string& name) {
         audio_.has(sfx);
     }
     ambTimer_ = 0.2f;
-    hud_.setMessage("MAP: " + world_.level().name, now_);
+    if (hudVisible_) hud_.setMessage("MAP: " + world_.level().name, now_);
     script_.callHook("on_map_load", {name});
     LOGI_C("game", "spawned on " + name + " at " + std::to_string(player_.pos.x) + "," + std::to_string(player_.pos.y) + "," +
            std::to_string(player_.pos.z));
 }
 
 // =====================================================================================
-// Scripted 3D-sound test (`snd_test`)
+// Map scripts: embedded Lua from the level file (`.elvl` v6)
 // =====================================================================================
-// The level is a closed room with the listener on a centre pedestal; this scenario is the
-// only thing that happens in it.  Timeline (seconds):
-//   0.6 .. ~9      18 spoken directions, one every ~1.5 s (source on a 4.5 m sphere around
-//                  the listener's eye, at the exact direction the phrase names)
-//   orbit          a looping tone circling the head once per 1.6 s for 10 s: constant-power
-//                  pan sweep left->right, ITD flipping sign, head shadow alternating ears
-//                  and a +-3 % Doppler swing as it closes on and recedes from the listener
-//   closing        "Тест завершён" spoken in front, then the level leaves for the menu
-// No weapon is issued, the player cannot move and the HUD is hidden while this runs.
-
-void Game::soundTestReset(const std::string& map) {
-    soundTest_ = (map == "snd_test");
-    soundTestPhase_ = 0;
-    soundTestSlot_ = -1;
-    soundTestOrbitVoice_ = 0;
-    soundTestTime_ = 0.0f;
-    soundTestLabel_.clear();
-    soundTestSource_ = Vec3(0);
-    soundTestSourceVel_ = Vec3(0);
-    soundTestSourceVisible_ = false;
-    soundTestCues_.clear();
-    soundTestAt_.clear();
-    soundTestOrbitAt_ = soundTestClosingAt_ = soundTestEndAt_ = 0.0f;
-    if (!soundTest_) return;
-
-    // Listener space: +x right, +y up, +z forward (-z world at yaw 0, the way the spawn
-    // faces).  Every source sits on the same 4.5 m sphere around the listener's eye: that
-    // is inside the mixer's 6 m minDist, so all 18 are equally loud and only direction
-    // changes.  The room is empty and the listener floats at its centre, so nothing can
-    // occlude a cue (a downward one would be blocked by a floor right under the listener).
-    const float R = 4.5f;
-    auto add = [&](const char* label, const char* sound, Vec3 d) {
-        d = glm::normalize(d);
-        SoundTestCue c;
-        c.label = label;
-        c.sound = sound;
-        c.dir = d;
-        c.offset = d * R;
-        soundTestCues_.push_back(c);
+// A map's logic lives inside the map: every layer (base + overlays) may carry Lua chunks
+// that are executed here, in load order (base first).  The scripts talk to the engine
+// through the `level` API installed in Game::init (play_at / update_voice / set_caption /
+// freeze_player / leave_level / ...).  The engine itself knows nothing about any specific
+// map: `snd_test` drives its whole timeline from Lua inside data/maps/snd_test.elvl.
+void Game::installScriptApi() {
+    Script::LevelApi a;
+    a.playAt = [](const std::string& snd, float gain, float pitch, float x, float y, float z, bool loop) {
+        if (g_audio) g_audio->playAt(snd, gain, pitch, Vec3(x, y, z), loop);
     };
-    // 18 directions: the four cardinal sides plus both 45-degree intermediates on each
-    // side, then the four vertical-diagonal pairs (front/back/left/right combined with
-    // up/down), and finally straight up / straight down.
-    add("Спереди",         "snd/sndtest_00_front.ews",       Vec3( 0.0f,  0.0f,  1.0f));
-    add("Справа-спереди",  "snd/sndtest_01_front_right.ews", Vec3( 1.0f,  0.0f,  1.0f));
-    add("Справа",          "snd/sndtest_02_right.ews",       Vec3( 1.0f,  0.0f,  0.0f));
-    add("Справа-сверху",   "snd/sndtest_03_right_up.ews",    Vec3( 1.0f,  1.0f,  0.0f));
-    add("Справа-снизу",    "snd/sndtest_04_right_down.ews",  Vec3( 1.0f, -1.0f,  0.0f));
-    add("Справа-сзади",    "snd/sndtest_05_right_back.ews",  Vec3( 1.0f,  0.0f, -1.0f));
-    add("Сзади",           "snd/sndtest_06_back.ews",        Vec3( 0.0f,  0.0f, -1.0f));
-    add("Слева-сзади",     "snd/sndtest_07_left_back.ews",   Vec3(-1.0f,  0.0f, -1.0f));
-    add("Слева",           "snd/sndtest_08_left.ews",        Vec3(-1.0f,  0.0f,  0.0f));
-    add("Слева-сверху",    "snd/sndtest_09_left_up.ews",     Vec3(-1.0f,  1.0f,  0.0f));
-    add("Слева-снизу",     "snd/sndtest_10_left_down.ews",   Vec3(-1.0f, -1.0f,  0.0f));
-    add("Слева-спереди",   "snd/sndtest_11_left_front.ews",  Vec3(-1.0f,  0.0f,  1.0f));
-    add("Спереди-сверху",  "snd/sndtest_12_front_up.ews",    Vec3( 0.0f,  1.0f,  1.0f));
-    add("Спереди-снизу",   "snd/sndtest_13_front_down.ews",  Vec3( 0.0f, -1.0f,  1.0f));
-    add("Сзади-сверху",    "snd/sndtest_14_back_up.ews",     Vec3( 0.0f,  1.0f, -1.0f));
-    add("Сзади-снизу",     "snd/sndtest_15_back_down.ews",   Vec3( 0.0f, -1.0f, -1.0f));
-    add("Сверху",          "snd/sndtest_16_up.ews",          Vec3( 0.0f,  1.0f,  0.0f));
-    add("Снизу",           "snd/sndtest_17_down.ews",        Vec3( 0.0f, -1.0f,  0.0f));
-    // closing line: same spoken test end, straight ahead ~3.6 m so it lands clearly in front
-    {
-        SoundTestCue c;
-        c.label = "Тест завершён";
-        c.sound = "snd/sndtest_18_done.ews";
-        c.dir = Vec3(0.0f, 0.0f, 1.0f);
-        c.offset = Vec3(0.0f, 0.0f, 3.6f);
-        soundTestCues_.push_back(c);
-    }
-    // Schedule: each cue starts GRACE seconds after the previous one has finished (the
-    // phrase lengths differ, so the timeline is built from the real asset durations).
-    const float GRACE = 0.45f;
-    float t = 0.6f;
-    for (size_t i = 0; i + 1 < soundTestCues_.size(); ++i) {
-        soundTestAt_.push_back(t);
-        float dur = audio_.soundDuration(soundTestCues_[i].sound);
-        if (dur <= 0.0f) dur = 1.0f;
-        t += dur + GRACE;
-    }
-    soundTestOrbitAt_ = t;
-    soundTestOrbitDur_ = 10.0f;
-    soundTestClosingAt_ = soundTestOrbitAt_ + soundTestOrbitDur_;
-    float doneDur = audio_.soundDuration(soundTestCues_.back().sound);
-    soundTestEndAt_ = soundTestClosingAt_ + (doneDur > 0.0f ? doneDur : 1.2f) + 1.2f;
-    LOGI_C("audio", "sound test ready: " + std::to_string(soundTestCues_.size() - 1) + " directions, orbit at " +
-           std::to_string(soundTestOrbitAt_) + "s, end at " + std::to_string(soundTestEndAt_) + "s");
+    a.playAtVel = [](const std::string& snd, float gain, float pitch, float x, float y, float z,
+                     float vx, float vy, float vz, bool loop) -> int {
+        return g_audio ? g_audio->playAtVel(snd, gain, pitch, Vec3(x, y, z), Vec3(vx, vy, vz), loop) : 0;
+    };
+    a.updateVoice = [](int id, float x, float y, float z, float vx, float vy, float vz) {
+        if (g_audio) g_audio->updateVoice(id, Vec3(x, y, z), Vec3(vx, vy, vz));
+    };
+    a.stopVoice = [](int id) { if (g_audio) g_audio->stopVoice(id); };
+    a.soundDuration = [](const std::string& snd) -> float {
+        return g_audio ? g_audio->soundDuration(snd) : 0.0f;
+    };
+    a.play2D = [](const std::string& snd, float gain, float pitch, bool loop) {
+        if (g_audio) g_audio->play(snd, gain, pitch, loop);
+    };
+    a.getListener = [](float* p3, float* yaw, float* pitch) {
+        if (!g_game) return;
+        Camera c = g_game->player_.camera();
+        p3[0] = c.pos.x; p3[1] = c.pos.y; p3[2] = c.pos.z;
+        *yaw = g_game->player_.yaw; *pitch = g_game->player_.pitch;
+    };
+    a.getPlayerPos = [](float* out3) {
+        if (!g_game) { out3[0] = out3[1] = out3[2] = 0.0f; return; }
+        out3[0] = g_game->player_.pos.x; out3[1] = g_game->player_.pos.y; out3[2] = g_game->player_.pos.z;
+    };
+    a.setPlayerPos = [](float x, float y, float z) {
+        if (!g_game) return;
+        // `y` is the FEET height; the player object stores the feet, the camera adds the eye.
+        g_game->player_.pos = Vec3(x, y, z);
+        g_game->player_.vel = Vec3(0);
+    };
+    a.freezePlayer = [](bool on) {
+        if (!g_game) return;
+        g_game->player_.frozen = on;
+        g_game->levelFreePlayer_ = on;
+    };
+    a.setCaption = [](const std::string& text) { if (g_game) g_game->caption_ = text; };
+    a.setCaptionSub = [](const std::string& text) { if (g_game) g_game->captionSub_ = text; };
+    a.setHudVisible = [](bool on) { if (g_game) { g_game->hudVisible_ = on; g_game->hud_.setVisible(on); } };
+    a.setViewModelVisible = [](bool on) { if (g_game) g_game->viewModelVisible_ = on; };
+    a.setNightVision = [](bool on) {
+        if (g_game) g_game->player_.nightVision = on;
+        if (g_renderer) g_renderer->setNightVision(on);
+    };
+    a.setDamageFlash = [](float v) { if (g_renderer) g_renderer->setDamageFlash(v); };
+    a.setAmbience = [](const std::string& snd) { if (g_game) g_game->ambSound_ = snd; };
+    a.leaveLevel = []() {
+        if (g_game) g_game->deferLeave_ = true;   // leave after the current tick/frame completes
+    };
+    a.log = [](const std::string& msg) { LOGI_C("level", msg); };
+    script_.setLevelApi(a);
 }
 
-// World-space position of a listener-space offset: the listener is at the spawn eye with
-// yaw 0 (facing -Z), +x is right and +z is forward.  Only the yaw is applied: the 3D model
-// itself ignores listener pitch for direction, and the captions name absolute directions
-// around the vertical axis.
-static Vec3 soundTestWorld(const Vec3& eye, float yaw, const Vec3& offset) {
-    Vec3 right(std::cos(yaw), 0.0f, -std::sin(yaw));
-    Vec3 fwd(-std::sin(yaw), 0.0f, -std::cos(yaw));
-    Vec3 up(0.0f, 1.0f, 0.0f);
-    return eye + right * offset.x + up * offset.y + fwd * offset.z;
+void Game::runMapScripts() {
+    // Drop any hooks a previous level registered, then execute this map's chunks.
+    script_.dropHooksFrom(hookMark_);
+    hookMark_ = script_.hookMark();
+    caption_.clear();
+    captionSub_.clear();
+    mapScripted_ = false;
+    levelFreePlayer_ = false;
+    viewModelVisible_ = true;
+    const auto& scripts = world_.level().scripts;
+    if (scripts.empty()) return;
+    for (const auto& sc : scripts) {
+        std::string chunk = "--[[" + sc.name + "]]\n" + sc.source;
+        if (!script_.runString(chunk)) {
+            LOGE_C("level", "script '" + sc.name + "' failed to load");
+        }
+    }
+    mapScripted_ = true;
+    // The scripts themselves declare their intent through the API (hide_hud, freeze...).
+    // A map that only registers ambient hooks (birds, traffic) is NOT a display level, so
+    // the engine keeps the normal gameplay frame; a map that calls freeze_player(true)
+    // or set_hud_visible(false) takes over the frame.
+    LOGI_C("level", "ran " + std::to_string(scripts.size()) + " map script(s): " + [&] {
+        std::string names;
+        for (size_t i = 0; i < scripts.size(); ++i) { if (i) names += ", "; names += scripts[i].name; }
+        return names;
+    }());
 }
 
-void Game::soundTestUpdate(float dt) {
-    if (!soundTest_ || !inGame_) return;
-    soundTestTime_ += dt;
-    // Hold the listener at the spawn eye: the console `setpos`/`teleport` commands and the
-    // physics resolve still touch the player, but the test owns the listening point.
-    const Vec3 eye = world_.spawnPos(0);
-    // pos is the feet: the camera sits at pos + eyeBlend, so back off by eyeBlend to put
-    // the listener exactly on the spawn point (the room's centre).
-    player_.pos = eye - Vec3(0.0f, player_.eyeBlend, 0.0f);
-    player_.vel = Vec3(0);
-    player_.frozen = true;
-    const float yaw = player_.yaw;
-
-    // ---- phase 0: the 18 spoken directions ----
-    if (soundTestPhase_ == 0) {
-        int due = -1;
-        for (size_t i = 0; i < soundTestAt_.size(); ++i)
-            if (soundTestTime_ >= soundTestAt_[i]) due = int(i);
-        if (due >= 0 && due != soundTestSlot_) {
-            const SoundTestCue& c = soundTestCues_[size_t(due)];
-            soundTestSource_ = soundTestWorld(eye, yaw, c.offset);
-            soundTestSourceVel_ = Vec3(0);
-            soundTestSourceVisible_ = true;
-            audio_.playAt(c.sound, 1.25f, 1.0f, soundTestSource_, false);
-            soundTestSlot_ = due;
-            soundTestLabel_ = c.label;
-            audio_.setListener(eye, yaw, player_.pitch);
+std::vector<float> Game::mapScriptNumbers(const std::string& expr) {
+    std::vector<float> out;
+    // A bare call such as `snd_state()` is a valid Lua *statement* and would return nothing:
+    // force expression form so the returned values come back to us.
+    std::string code = expr.rfind("return", 0) == 0 ? expr : ("return " + expr);
+    std::string res = script_.evalToResult(code);
+    size_t i = 0;
+    while (i < res.size()) {
+        // skip separators
+        while (i < res.size() && (res[i] == '\t' || res[i] == ' ')) ++i;
+        size_t j = i;
+        while (j < res.size() && res[j] != '\t') ++j;
+        if (j > i) {
+            std::string tok = res.substr(i, j - i);
+            try { out.push_back(std::stof(tok)); } catch (...) {}
         }
-        if (soundTestTime_ >= soundTestOrbitAt_) {
-            soundTestPhase_ = 1;
-            soundTestSourceVisible_ = false;
-            soundTestSourceVel_ = Vec3(0);
-        }
+        i = (j < res.size()) ? j + 1 : j;
     }
-    // ---- phase 1: orbiting loop source ----
-    if (soundTestPhase_ == 1) {
-        if (soundTestSlot_ != 18) {
-            soundTestSlot_ = 18;
-            soundTestLabel_ = "ОРБИТА (Доплер)";
-            // Start the loop voice at the orbit position for t = 0 and keep its handle so
-            // every frame can move it; playAtVel returns 0 if the asset failed to load.
-            const float A = 4.5f, B = 1.6f, PERIOD = 1.3f;
-            Vec3 offset(0.0f, 0.0f, B);                 // angle 0: in front, moving to the right
-            Vec3 p = soundTestWorld(eye, yaw, offset);
-            Vec3 v = soundTestWorld(Vec3(0), yaw, Vec3(A * (2.0f * 3.14159265f / PERIOD), 0.0f, 0.0f));
-            soundTestOrbitVoice_ = audio_.playAtVel("snd/sndtest_orbit.ews", 1.0f, 1.0f, p, v, true);
-            soundTestSource_ = p;
-            soundTestSourceVel_ = v;
-            soundTestSourceVisible_ = true;
-        }
-        // Circle the head: half-width A left/right, oval depth B, a small vertical wobble
-        // H, one lap per 1.3 s.  Positions and velocities are handed to the engine every
-        // frame: the mixer derives pan, ITD, head shadow and Doppler from them (about
-        // +-4.7 % pitch swing: the source closes to 1.6 m in front and recedes to 4.5 m).
-        const float A = 4.5f, B = 1.6f, H = 1.2f, PERIOD = 1.3f;
-        const float w = 2.0f * 3.14159265f / PERIOD;
-        const float t = std::min(soundTestTime_ - soundTestOrbitAt_, soundTestOrbitDur_);
-        const float ang = t * w;
-        Vec3 offset(A * std::sin(ang), H * std::sin(ang * 2.0f), B * std::cos(ang));
-        Vec3 vel(A * w * std::cos(ang), H * 2.0f * w * std::cos(ang * 2.0f), -B * w * std::sin(ang));
-        soundTestSource_ = soundTestWorld(eye, yaw, offset);
-        soundTestSourceVel_ = soundTestWorld(Vec3(0), yaw, vel);
-        if (soundTestOrbitVoice_ != 0)
-            audio_.updateVoice(soundTestOrbitVoice_, soundTestSource_, soundTestSourceVel_);
-        if (soundTestTime_ >= soundTestClosingAt_) {
-            if (soundTestOrbitVoice_ != 0) audio_.stopVoice(soundTestOrbitVoice_);
-            soundTestOrbitVoice_ = 0;
-            soundTestPhase_ = 2;
-        }
-        audio_.setListener(eye, yaw, player_.pitch);
-        return;
-    }
-    // ---- phase 2: closing line, then back to the menu ----
-    if (soundTestPhase_ == 2) {
-        if (soundTestSlot_ != 19) {
-            soundTestSlot_ = 19;
-            soundTestLabel_ = soundTestCues_.back().label;
-            soundTestSource_ = soundTestWorld(eye, yaw, soundTestCues_.back().offset);
-            soundTestSourceVel_ = Vec3(0);
-            soundTestSourceVisible_ = true;
-            audio_.playAt(soundTestCues_.back().sound, 1.25f, 1.0f, soundTestSource_, false);
-        }
-        if (soundTestTime_ >= soundTestEndAt_) {
-            soundTestPhase_ = 3;
-            LOGI_C("audio", "sound test complete, leaving the level");
-            leaveToMenu();
-        }
-    }
+    return out;
 }
 
-// On-screen caption for the sound test: the name of the direction that is sounding right
-// now, big and centred, in the display font (slot 0).  Drawn instead of the HUD.
-void Game::renderSoundTestOverlay(Text& txt, Renderer& r) {
+void Game::renderScriptOverlay(Text& txt, Renderer& r) {
+    // Caption layer for scripted levels (snd_test): the big caption in the middle of the
+    // screen and a small line under it, drawn instead of the HUD and the weapon model.
     float W = float(r.width()), H = float(r.height());
     float s = H / 720.0f;
     txt.useFont(0);
     float cx = W * 0.5f;
-    // header
-    txt.drawCentered(r, cx, 26.0f * s, "ТЕСТ 3D-ЗВУКА", 22.0f * s, Color(0.78f, 0.92f, 0.72f, 0.95f));
-    txt.drawCentered(r, cx, 54.0f * s, "слушай · Esc — выход", 13.0f * s, Color(0.62f, 0.68f, 0.70f, 0.85f));
-    if (soundTestLabel_.empty()) {
-        txt.drawCentered(r, cx, H * 0.44f, "ПРИГОТОВЬСЯ", 46.0f * s, Color(0.95f, 0.95f, 0.90f));
-        return;
-    }
-    bool orbit = soundTestSlot_ == 18;
-    txt.drawCentered(r, cx, H * 0.40f, soundTestLabel_, (orbit ? 58.0f : 70.0f) * s,
-                    orbit ? Color(0.80f, 0.90f, 1.0f) : Color(0.98f, 0.96f, 0.88f));
-    if (orbit) {
-        // Small cue that the row shows the lap count, not a direction.
-        int lap = int(std::max(0.0f, soundTestTime_ - soundTestOrbitAt_) / 1.3f) + 1;
-        txt.drawCentered(r, cx, H * 0.40f + 74.0f * s, "виток " + std::to_string(lap), 18.0f * s,
-                         Color(0.72f, 0.80f, 0.90f, 0.85f));
-    }
-    // progress bar along the bottom
-    float p = clampf(soundTestTime_ / std::max(0.01f, soundTestEndAt_), 0.0f, 1.0f);
-    r.drawRect2D(cx - 180.0f * s, H - 34.0f * s, 360.0f * s, 4.0f * s, Color(0.18f, 0.20f, 0.22f, 0.85f));
-    r.drawRect2D(cx - 180.0f * s, H - 34.0f * s, 360.0f * s * p, 4.0f * s, Color(0.55f, 0.85f, 0.30f, 0.95f));
+    if (caption_.empty()) return;
+    txt.drawCentered(r, cx, H * 0.40f, caption_, 62.0f * s, Color(0.98f, 0.96f, 0.88f));
+    if (!captionSub_.empty())
+        txt.drawCentered(r, cx, H * 0.40f + 80.0f * s, captionSub_, 18.0f * s, Color(0.72f, 0.80f, 0.90f, 0.85f));
 }
 
 // Tear down everything the active level owns so leaving it really unloads the map:
@@ -649,12 +562,18 @@ void Game::endMapSession() {
     world_.unload();
     ambTimer_ = 999.0f;
     audio_.stopAll();            // ambience + every looping gameplay voice
-    soundTest_ = false;
-    soundTestPhase_ = 0;
-    soundTestSlot_ = -1;
-    soundTestOrbitVoice_ = 0;
-    soundTestLabel_.clear();
-    soundTestSourceVisible_ = false;
+    if (mapScripted_) {
+        script_.callHook("on_level_end");
+        script_.dropHooksFrom(hookMark_);
+        hookMark_ = script_.hookMark();
+    }
+    mapScripted_ = false;
+    levelFreePlayer_ = false;
+    viewModelVisible_ = true;
+    caption_.clear();
+    captionSub_.clear();
+    deferLeave_ = false;
+    player_.frozen = false;
     inGame_ = false;
     loading_ = false;
     pendingMap_.clear();
@@ -1170,14 +1089,10 @@ void Game::tick(float dt) {
         }
         rocketVoices_.swap(live);
     }
-    if (inGame_ && soundTest_) {
-        // The sound test owns the frame: the listener never moves, nothing is simulated
-        // for the player, and a fixed timeline drives the 3D voices.
-        soundTestUpdate(dt);
-        if (g_renderer) {
-            g_renderer->setNightVision(false);
-            g_renderer->setDamageFlash(0.0f);
-        }
+    if (inGame_ && levelFreePlayer_) {
+        // A scripted display level (snd_test) owns the frame: the listener never moves,
+        // nothing is simulated for the player, and the map's Lua hooks drive the timeline.
+        script_.callHookNum("on_level_tick", double(dt));
     } else if (inGame_) {
         Input& inp = g_window ? g_window->input() : dummyInput_;
         // Surface material under the player's feet drives the footstep sample (concrete/metal/
@@ -1250,6 +1165,13 @@ void Game::tick(float dt) {
             g_renderer->setNightVision(player_.nightVision);
             g_renderer->setDamageFlash(player_.damageFlash);
         }
+        // Ordinary level scripts: ambient hooks (insects, distant aircraft, timers).
+        if (mapScripted_) script_.callHookNum("on_level_tick", double(dt));
+    }
+    // A script asked to leave the level (leave_level()): do it now, after the tick.
+    if (deferLeave_) {
+        deferLeave_ = false;
+        leaveToMenu();
     }
     // Menus: nothing to advance (the audio bed keeps ticking above; music is handled by the
     // audio engine itself), the menu input is serviced in handleInput().
@@ -1728,7 +1650,7 @@ void Game::render() {
         // shared the depth buffer with the particles, so a muzzle flash quad in front of the
         // camera covered the gun and made it "disappear".
         r.beginPass(1);
-        if (!loadingView && !soundTest_)   // the loading screen / sound test show the bare level
+        if (!loadingView && viewModelVisible_)
             player_.renderViewModel(r, *g_modelManager, *g_textureManager, weaponLib_, float(r.width()) / float(r.height()));
         r.flushPass(1);
         r.endFrame();
@@ -1740,16 +1662,15 @@ void Game::render() {
         // HUD + menus + console are all 2D quads: one batched stream (one upload, a handful
         // of draws) instead of one glBufferData + draw call per glyph.
         r.beginBatch2D();
-        if (soundTest_) {
-            // Scripted sound test: caption with the direction that is sounding right now
-            // instead of the HUD (no crosshair, no weapon panel, no minimap).
-            renderSoundTestOverlay(*txt, r);
+        if (levelFreePlayer_) {
+            // Scripted display level: the script's caption instead of the HUD.
+            renderScriptOverlay(*txt, r);
         } else {
             hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         }
         particles_.render2D(r, *g_textureManager);
-        if (showFps_ && !soundTest_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
-        if (showTime_ && !soundTest_) {
+        if (showFps_ && !levelFreePlayer_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
+        if (showTime_ && !levelFreePlayer_) {
             int sec = int(now_);
             char tb[32];
             std::snprintf(tb, sizeof(tb), "%02d:%02d", sec / 60, sec % 60);
@@ -1779,7 +1700,7 @@ void Game::render() {
         if (console_.fullOpen) console_.render(r, *txt);
         else if (console_.stripOpen) console_.renderStrip(r, *txt);
         r.flushBatches2D();
-        if (!console_.fullOpen && !console_.stripOpen && console_.unreadAlerts > 0 && inGame_ && !soundTest_) {
+        if (!console_.fullOpen && !console_.stripOpen && console_.unreadAlerts > 0 && inGame_ && !levelFreePlayer_) {
             // Small badge hint: warnings/errors are hidden in the console.
             txt->draw(r, float(r.width()) - 200, 22, "ЖУРНАЛ: " + std::to_string(console_.unreadAlerts) + " ( ~ )",
                       11, Color(0.95f, 0.8f, 0.4f));
@@ -1931,13 +1852,13 @@ void Game::handleInput(Input& input) {
     if (paused_) { menus_.update(input, *this); return; }
 
     if (input.pressed(Key::Escape)) {
-        // In the scripted sound test Esc ends the test (it leaves to the menu the level was
-        // started from) instead of freezing a scenario the player cannot influence anyway.
-        if (soundTest_) leaveToMenu();
+        // A scripted display level (snd_test) cannot be paused meaningfully: Esc leaves it
+        // for the menu it was started from.
+        if (levelFreePlayer_) leaveToMenu();
         else setPaused(true);
         return;
     }
-    if (soundTest_) return;          // no F3 FPS counter / mouse capture juggling while it runs
+    if (levelFreePlayer_) return;    // no F3 FPS counter / mouse capture juggling while it runs
     if (input.pressed(Key::F3)) showFps_ = !showFps_;
     if (g_window && !g_window->mouseCaptured()) {
         if (input.mousePressed(MouseBtn::Left)) g_window->setMouseCaptured(true);

@@ -178,13 +178,129 @@ int16_t pcmFromFloat(float v) {
     return int16_t(std::lround(v * 32767.0f));
 }
 
+// ---- HRTF data set (`.ehrf`) ----------------------------------------------------------
+// Little-endian: char[8] "ENCHRF1\0", u32 sampleRate, u32 taps, u32 evCount, u32 total,
+// f32 normGain, f32 coefScale, u16 azCount[evCount], f32 delay[total][2],
+// i16 coef[total][taps][2].  Written by tools/hrtf_pack.py from the SADIE II KU100 set.
+
+inline uint32_t rdU32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
+inline float rdF32(const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; }
+
+bool parseHrtf(const std::vector<uint8_t>& raw, HrtfBank& out) {
+    if (raw.size() < 32 || std::memcmp(raw.data(), "ENCHRF1\0", 8) != 0) return false;
+    const uint8_t* p = raw.data();
+    uint32_t rate = rdU32(p + 8), taps = rdU32(p + 12), evCount = rdU32(p + 16), total = rdU32(p + 20);
+    float normGain = rdF32(p + 24), coefScale = rdF32(p + 28);
+    if (taps == 0 || taps > uint32_t(HrtfBank::kMaxTaps) || evCount == 0 || evCount > 64 || total == 0) return false;
+    size_t need = 32 + evCount * 2 + size_t(total) * 2 * 4 + size_t(total) * taps * 2 * 2;
+    if (raw.size() < need) return false;
+    HrtfBank b;
+    b.sampleRate = rate; b.taps = int(taps); b.evCount = int(evCount); b.total = int(total);
+    b.normGain = normGain;
+    const uint8_t* q = p + 32;
+    b.azCount.resize(evCount);
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < evCount; ++i) {
+        b.azCount[i] = uint16_t(q[0] | (q[1] << 8)); q += 2;
+        sum += b.azCount[i];
+    }
+    if (sum != total) return false;
+    b.evOffset.resize(evCount);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < evCount; ++i) { b.evOffset[i] = off; off += b.azCount[i]; }
+    b.delays.resize(size_t(total) * 2);
+    for (size_t i = 0; i < size_t(total) * 2; ++i) { b.delays[i] = rdF32(q); q += 4; }
+    b.coefs.resize(size_t(total) * taps * 2);
+    for (size_t i = 0; i < size_t(total) * taps * 2; ++i) {
+        int16_t v = int16_t(uint16_t(q[0] | (q[1] << 8))); q += 2;
+        b.coefs[i] = float(v) * coefScale;
+    }
+    b.loaded = true;
+    out = std::move(b);
+    return true;
+}
+
 } // namespace
+
+// Bilinear direction pick: elevation layers are evenly spaced -90..+90, azimuths run
+// clockwise from the front (0 deg ahead, +90 deg to the right).
+void HrtfBank::sample(float azRad, float elRad, float* coefL, float* coefR,
+                      float& delayL, float& delayR) const {
+    constexpr float kPiF = 3.14159265358979f;
+    const int T = taps;
+    for (int i = 0; i < T; ++i) { coefL[i] = 0.0f; coefR[i] = 0.0f; }
+    delayL = delayR = 0.0f;
+    if (!loaded) return;
+    // elevation index (fractional)
+    float ev = (elRad * (1.0f / kPiF) + 0.5f) * float(evCount - 1);
+    ev = clampf(ev, 0.0f, float(evCount - 1));
+    int e0 = int(ev), e1 = std::min(e0 + 1, evCount - 1);
+    float fe = ev - float(e0);
+    if (e0 >= evCount - 1) { e0 = e1 = evCount - 1; fe = 0.0f; }
+    float azNorm = azRad / (2.0f * kPiF);
+    azNorm -= std::floor(azNorm);                    // 0..1 turn, + to the right
+    const int layers[2] = {e0, e1};
+    const float lw[2] = {1.0f - fe, fe};
+    for (int li = 0; li < 2; ++li) {
+        if (lw[li] <= 0.0f) continue;
+        int n = int(azCount[size_t(layers[li])]);
+        uint32_t base = evOffset[size_t(layers[li])];
+        float j = azNorm * float(n);
+        int j0 = int(std::floor(j)) % n; if (j0 < 0) j0 += n;
+        int j1 = (j0 + 1) % n;
+        float fa = j - std::floor(j);
+        const int js[2] = {j0, j1};
+        const float jw[2] = {(1.0f - fa) * lw[li], fa * lw[li]};
+        for (int jj = 0; jj < 2; ++jj) {
+            if (jw[jj] <= 0.0f) continue;
+            size_t idx = size_t(base + uint32_t(js[jj]));
+            const float* src = &coefs[idx * size_t(T) * 2];
+            for (int k = 0; k < T; ++k) {
+                coefL[k] += src[k * 2] * jw[jj];
+                coefR[k] += src[k * 2 + 1] * jw[jj];
+            }
+            delayL += delays[idx * 2] * jw[jj];
+            delayR += delays[idx * 2 + 1] * jw[jj];
+        }
+    }
+}
 
 AudioEngine::AudioEngine() = default;
 AudioEngine::~AudioEngine() = default;
 
 bool AudioEngine::init(const std::string& dataDir) {
     dataDir_ = dataDir;
+    // The measured HRTF set rides in the archive (hrtf/sadie_ku100.ehrf); a loose copy in
+    // data/hrtf is the fallback.  Without either the mixer falls back to the pan law.
+    loadHrtf();
+    return true;
+}
+
+bool AudioEngine::loadHrtf(const std::string& name) {
+    if (name.empty()) return false;
+    const std::string rel = "hrtf/" + name + ".ehrf";
+    std::vector<uint8_t> raw;
+    bool ok = false;
+    if (g_textureManager) ok = g_textureManager->archive().read(rel, raw);
+    if (!ok) {
+        std::ifstream f(dataDir_ + "/" + rel, std::ios::binary);
+        if (f) raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    if (raw.empty()) {
+        LOGW_C("audio", "HRTF data set not found: " + rel + " (falling back to pan law)");
+        return false;
+    }
+    HrtfBank b;
+    if (!parseHrtf(raw, b)) {
+        LOGW_C("audio", "bad HRTF data set: " + rel);
+        return false;
+    }
+    b.name = name;
+    std::lock_guard<std::mutex> lk(mtx_);
+    hrtf_ = std::move(b);
+    LOGI_C("audio", "HRTF loaded: " + rel + " (" + std::to_string(hrtf_.total) + " directions, " +
+                    std::to_string(hrtf_.taps) + " taps, " + std::to_string(hrtf_.evCount) +
+                    " elevations, norm gain " + std::to_string(hrtf_.normGain) + ")");
     return true;
 }
 
@@ -484,11 +600,18 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
     float occGain = 1.0f - 0.74f * clampf(occ, 0.0f, 1.0f);
     float occHz = lerpf(20000.0f, 900.0f, clampf(occ, 0.0f, 1.0f));
 
-    out.gain *= occGain * elevGain * (1.0f - 0.10f * behind);
+    // Direction-dependent gain shaping of the pan-law model.  The binaural path does NOT
+    // apply it: the measured HRIR already carries the real level of every direction (a
+    // source overhead is louder than one below, the rear is duller than the front).
+    out.dirGain = elevGain * (1.0f - 0.10f * behind);
+    float common = out.gain * occGain;          // path-independent gain (distance + occlusion)
+    out.gain = common * out.dirGain;            // pan-law total
     if (out.gain < 0.0004f) out.gain = 0.0f;
+    out.panGain = out.gain;
+    out.gainBase = common;
 
     // Both ears see the source-side filters; the FAR ear additionally gets the head shadow
-    // (corner falls with |az|).
+    // (corner falls with |az|).  (Pan-law path only.)
     float nearHz = std::min({airHz, rearHz, elevHz, occHz});
     float shadowHz = lerpf(20000.0f, 3600.0f, std::abs(az) * 0.85f);
     float farHz = std::min(nearHz, shadowHz);
@@ -496,6 +619,25 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
         out.lpL = onePoleLp(farHz); out.lpR = onePoleLp(nearHz);
     } else {                        // source on the LEFT: right ear is the far ear
         out.lpL = onePoleLp(nearHz); out.lpR = onePoleLp(farHz);
+    }
+
+    // --- Binaural path: pick the HRIR for the direction in listener space ---
+    // The listener's head follows the camera: yaw AND pitch rotate the HRTF frame, so
+    // looking up at an aircraft really moves the image.  Azimuth is clockwise from the
+    // front (+ = to the right), elevation +pi/2 = straight up - the `.ehrf` convention.
+    out.hrtf = binauralOn_ && hrtf_.loaded;
+    if (out.hrtf) {
+        Vec3 fwd3(-sy * cp, sp, -cy * cp);
+        Vec3 right3(cy, 0.0f, -sy);
+        Vec3 up3 = glm::cross(right3, fwd3);
+        Vec3 d = dist > 1e-4f ? rel / dist : fwd3;
+        float dx = glm::dot(d, right3), dy = glm::dot(d, up3), dz = glm::dot(d, fwd3);
+        out.azRad = std::atan2(dx, dz);
+        out.elRad = std::asin(clampf(dy, -1.0f, 1.0f));
+        out.monoHz = std::min(airHz, occHz);
+        // The HRIR carries the direction; only the common gain is applied on top.
+        out.gain = common;
+        if (out.gain < 0.0004f) out.gain = 0.0f;
     }
 
     // --- Doppler ---
@@ -540,6 +682,50 @@ AudioEngine::Probe AudioEngine::probe3D(const Vec3& pos, const Vec3& vel, float 
     p.doppler = s.doppler;
     p.delay = s.delay;
     p.wet = s.wet;
+    return p;
+}
+
+bool AudioEngine::hrirEnergyDb(float azDeg, float elDeg, float& earDb, float& itdMs) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!hrtf_.loaded) return false;
+    float cL[HrtfBank::kMaxTaps] = {}, cR[HrtfBank::kMaxTaps] = {};
+    float dL = 0.0f, dR = 0.0f;
+    float az = azDeg * (kPi / 180.0f), el = elDeg * (kPi / 180.0f);
+    hrtf_.sample(az, el, cL, cR, dL, dR);
+    double eL = 0.0, eR = 0.0;
+    for (int t = 0; t < hrtf_.taps; ++t) { eL += double(cL[t]) * cL[t]; eR += double(cR[t]) * cR[t]; }
+    earDb = float(10.0 * std::log10(std::max(eL, 1e-12) / std::max(eR, 1e-12)));
+    itdMs = (dR - dL) / 44.1f;      // + = right ear late = source on the LEFT
+    return true;
+}
+
+AudioEngine::HrtfProbe AudioEngine::probeHrtf(const Vec3& pos) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    HrtfProbe p;
+    if (!hrtf_.loaded) return p;
+    Spatial s;
+    computeSpatial(pos, Vec3(0), 1.0f, 0.0f, true, s);
+    if (!s.hrtf) return p;
+    float cL[HrtfBank::kMaxTaps] = {}, cR[HrtfBank::kMaxTaps] = {};
+    float dL = 0.0f, dR = 0.0f;
+    hrtf_.sample(s.azRad, s.elRad, cL, cR, dL, dR);
+    double eL = 0.0, eR = 0.0, dL2 = 0.0, dR2 = 0.0;
+    const int T = hrtf_.taps;
+    for (int t = 0; t < T; ++t) {
+        float prevL = t ? cL[t - 1] : 0.0f, prevR = t ? cR[t - 1] : 0.0f;
+        eL += double(cL[t]) * cL[t]; eR += double(cR[t]) * cR[t];
+        dL2 += double(cL[t] - prevL) * (cL[t] - prevL);
+        dR2 += double(cR[t] - prevR) * (cR[t] - prevR);
+    }
+    p.hrtf = true;
+    p.earDb = float(10.0 * std::log10(std::max(eL, 1e-12) / std::max(eR, 1e-12)));
+    p.itdMs = (dR - dL) / 44.1f;
+    p.delayL = dL; p.delayR = dR;
+    p.brightL = float(dL2 / std::max(eL, 1e-12));
+    p.brightR = float(dR2 / std::max(eR, 1e-12));
+    p.energy = float(eL + eR);
+    p.azDeg = s.azRad * kDeg;
+    p.elDeg = s.elRad * kDeg;
     return p;
 }
 
@@ -588,6 +774,7 @@ void AudioEngine::mix(int16_t* out, int frames) {
         const size_t total = s.mono.size();
         if (total == 0) { it = voices_.erase(it); continue; }
 
+        bool useHrtf = false;
         if (v.spatial) {
             Spatial sp;
             computeSpatial(v.lastPos, v.vel, v.gain, v.occ, spatialOn_, sp);
@@ -602,6 +789,27 @@ void AudioEngine::mix(int16_t* out, int frames) {
             v.itdCur += (sp.itd - v.itdCur) * k;
             v.wetCur += (sp.wet - v.wetCur) * k;
             v.dopplerCur += (sp.doppler - v.dopplerCur) * k;
+            useHrtf = sp.hrtf;
+            if (useHrtf) {
+                // New HRIR pair for this block's direction.  The previous pair stays in the
+                // voice so the first samples of the block can crossfade into the new one.
+                float cL[HrtfBank::kMaxTaps] = {}, cR[HrtfBank::kMaxTaps] = {};
+                float dL = 0.0f, dR = 0.0f;
+                hrtf_.sample(sp.azRad, sp.elRad, cL, cR, dL, dR);
+                const bool hadPrev = v.hrtfActive;
+                for (int t = 0; t < hrtf_.taps; ++t) {
+                    v.hCoefLPrev[t] = hadPrev ? v.hCoefL[t] : cL[t];
+                    v.hCoefRPrev[t] = hadPrev ? v.hCoefR[t] : cR[t];
+                    v.hCoefL[t] = cL[t];
+                    v.hCoefR[t] = cR[t];
+                }
+                v.hDelayLPrev = hadPrev ? v.hDelayL : dL;
+                v.hDelayRPrev = hadPrev ? v.hDelayR : dR;
+                v.hDelayL = dL; v.hDelayR = dR;
+                v.hrtfActive = true;
+                v.lpMonoCur += (onePoleLp(sp.monoHz) - v.lpMonoCur) * 0.35f;
+            }
+            v.hrtfActive = useHrtf;
         }
         if (v.delay > 0.0f) {
             // Speed-of-sound delay: consume blocks silently until the wavefront arrives.
@@ -610,6 +818,82 @@ void AudioEngine::mix(int16_t* out, int frames) {
             v.delay = 0.0f;
         }
         const double step = (double(s.sampleRate) / 44100.0) * double(v.pitch * v.dopplerCur) * double(pitchScale_);
+        if (useHrtf) {
+            // ---- Binaural render: the mono voice through a measured HRIR pair ----------
+            const int T = hrtf_.taps;
+            const float normGain = hrtf_.normGain;
+            const float gBin = v.gainCur * normGain * mg * sfxGain_;
+            const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
+            const float lpMono = clampf(v.lpMonoCur, 0.002f, 1.0f);
+            const float wet = v.wetCur;
+            const uint32_t mask = uint32_t(ActiveVoice::kRing - 1);
+            // Direction change crossfade: 48 samples from the previous HRIR pair and its
+            // ear delays (a hard switch would click on every block boundary).
+            const int kFade = 48;
+            const float dL = v.hDelayL, dR = v.hDelayR;
+            const int dLi = int(std::floor(dL)), dRi = int(std::floor(dR));
+            const float fL = dL - float(dLi), fR = dR - float(dRi);
+            const float pLd = v.hDelayLPrev, pRd = v.hDelayRPrev;
+            const int pLi = int(std::floor(pLd)), pRi = int(std::floor(pRd));
+            const float pfL = pLd - float(pLi), pfR = pRd - float(pRi);
+            bool finished = false;
+            for (int i = 0; i < frames; ++i) {
+                if (v.pos >= double(total)) {
+                    if (v.loop) v.pos = std::fmod(v.pos, double(total));
+                    else { finished = true; break; }
+                }
+                size_t i0 = size_t(v.pos);
+                size_t i1 = std::min(total - 1, i0 + 1);
+                float frac = float(v.pos - double(i0));
+                float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
+                float hpOut = hpk * (v.hpState + smp - v.hpPrev);
+                v.hpPrev = smp; v.hpState = hpOut;
+                // Air absorption + occlusion low-pass on the mono stream.
+                v.lpMonoState += lpMono * (hpOut - v.lpMonoState);
+                const uint32_t w = v.hPos & mask;
+                v.hIn[w] = v.lpMonoState;
+                // Fractional ear propagation delays (the ITD lives in the delays).
+                {
+                    uint32_t aL = (w - uint32_t(dLi)) & mask, bL = (w - uint32_t(dLi) - 1u) & mask;
+                    uint32_t aR = (w - uint32_t(dRi)) & mask, bR = (w - uint32_t(dRi) - 1u) & mask;
+                    v.hDelL[w] = v.hIn[aL] + (v.hIn[bL] - v.hIn[aL]) * fL;
+                    v.hDelR[w] = v.hIn[aR] + (v.hIn[bR] - v.hIn[aR]) * fR;
+                }
+                // Convolution with the two ear HRIRs.  The previous pair reads the ring at
+                // the previous ear delays, so both halves of the crossfade are coherent.
+                float yL = 0.0f, yR = 0.0f, oL = 0.0f, oR = 0.0f;
+                const bool fade = i < kFade;
+                for (int t = 0; t < T; ++t) {
+                    uint32_t r = (w - uint32_t(t)) & mask;
+                    yL += v.hCoefL[t] * v.hDelL[r];
+                    yR += v.hCoefR[t] * v.hDelR[r];
+                }
+                if (fade) {
+                    for (int t = 0; t < T; ++t) {
+                        uint32_t r = (w - uint32_t(t)) & mask;
+                        uint32_t aL = (r - uint32_t(pLi)) & mask, bL = (r - uint32_t(pLi) - 1u) & mask;
+                        uint32_t aR = (r - uint32_t(pRi)) & mask, bR = (r - uint32_t(pRi) - 1u) & mask;
+                        float dl = v.hIn[aL] + (v.hIn[bL] - v.hIn[aL]) * pfL;
+                        float dr = v.hIn[aR] + (v.hIn[bR] - v.hIn[aR]) * pfR;
+                        oL += v.hCoefLPrev[t] * dl;
+                        oR += v.hCoefRPrev[t] * dr;
+                    }
+                    float a = float(i) / float(kFade);
+                    yL = oL + (yL - oL) * a;
+                    yR = oR + (yR - oR) * a;
+                }
+                size_t o = size_t(i) * 2;
+                acc[o]     += yL * gBin;
+                acc[o + 1] += yR * gBin;
+                if (wet > 0.0001f)
+                    sendAcc_[size_t(i)] += 0.5f * (yL + yR) * gBin * wet / std::max(normGain, 0.001f);
+                v.hPos++;
+                v.pos += step;
+            }
+            if (finished) it = voices_.erase(it);
+            else ++it;
+            continue;
+        }
         const float gL = v.gainCur * v.panLCur * mg * sfxGain_;
         const float gR = v.gainCur * v.panRCur * mg * sfxGain_;
         const float lpL = clampf(v.lpLCur, 0.002f, 1.0f);
@@ -850,6 +1134,9 @@ std::string AudioEngine::statusLine() const {
     s += " spatial=" + std::string(spatialOn_ ? "on" : "off");
     s += " doppler=" + std::string(dopplerOn_ ? "on" : "off");
     s += " occlusion=" + std::string(occlusionOn_ ? "on" : "off");
+    s += " hrtf=";
+    if (hrtf_.loaded) s += (binauralOn_ ? "on " : "off ") + hrtf_.name + "(" + std::to_string(hrtf_.total) + "dir/" + std::to_string(hrtf_.taps) + "tap)";
+    else s += "none";
     s += " music=" + (music_.empty() ? std::string("none") : music_);
     return s;
 }

@@ -545,6 +545,8 @@ def _catalog():
     c['amb_wind'] = lambda: _amb_wind(251)
     c['amb_city'] = lambda: _amb_city(252)
     c['amb_forest'] = lambda: _amb_forest(253)
+    c['amb_crickets'] = lambda: _amb_forest(254)
+    c['amb_plane'] = lambda: _amb_forest(255)
     c['body_fall'] = lambda: _mech(254, [('thud', 0.00, 0.9, 110.0, 55.0, 0.30, 0.060, 0.004),
                                           ('grain', 0.02, 0.4, 0.30, 12, 7.0, 500.0, 2200.0, 0.4),
                                           ('slide', 0.00, 0.4, 0.22, 400.0, 1400.0, 0.030, 0.080)])
@@ -1296,7 +1298,7 @@ def watchtower_model():
 # "invisible" (bit 1) for solid boundary walls that must never be rendered.
 def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets,
               sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None, terrain=None,
-              decos=None):
+              decos=None, depends=None, scripts=None):
     strings = []
     def sid(s):
         if s not in strings: strings.append(s)
@@ -1306,7 +1308,12 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     body += struct.pack('<III', sky, fog, flags)
     body += struct.pack('<I', sid(sky_tex))
     body += struct.pack('<ff', fog_start, fog_end)
-    bmin, bmax = bounds if bounds else ((-100.0, -50.0, -100.0), (100.0, 200.0, 100.0))
+    if bounds:
+        bmin, bmax = bounds
+    elif depends:
+        bmin, bmax = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)   # overlay: inherit the base map's bounds
+    else:
+        bmin, bmax = (-100.0, -50.0, -100.0), (100.0, 200.0, 100.0)
     body += struct.pack('<6f', *bmin, *bmax)
     # v3: heightfield terrain (optional). 0 = flat level, 1 = terrain follows.
     if terrain:
@@ -1362,9 +1369,21 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
     body += struct.pack('<I', len(targets))
     for pos, size, typ in targets:
         body += struct.pack('<6fI', *pos, size[0], size[1], 0.0, typ)
+    # v6: overlay dependencies (names of the base maps this level builds on) and embedded
+    # Lua scripts (the map's logic lives in the map file, not in the engine).
+    depends = depends or []
+    scripts = scripts or []          # list of (name, lua source)
+    body += struct.pack('<I', len(depends))
+    for d in depends:
+        body += struct.pack('<I', sid(d))
+    body += struct.pack('<I', len(scripts))
+    for sname, ssrc in scripts:
+        nb = sname.encode(); sb = ssrc.encode()
+        body += struct.pack('<I', len(nb)) + nb
+        body += struct.pack('<I', len(sb)) + sb
     # string table is emitted after all ids have been assigned
     b = bytearray(b'ENCELVL1')
-    b += struct.pack('<II', 5, len(strings))   # v5: per-box top texture + static deco models
+    b += struct.pack('<II', 6, len(strings))   # v6: + overlay deps and embedded Lua scripts
     for s in strings:
         sb = s.encode(); b += struct.pack('<I', len(sb)) + sb
     b += body
@@ -1865,11 +1884,15 @@ def level_snd_test():
 
 
 def level_night_proving_ground():
-    boxes, props, _, spawns, targets = level_proving_ground()
-    # darker palette + extra night lighting structures + cover
-    boxes += [wall(10,1.2,10,8,2.4,2,'tex/metal.etx',(0.25,0.28,0.30)),
-              wall(-10,1.2,10,8,2.4,2,'tex/metal.etx',(0.25,0.28,0.30))]
-    return boxes, props, [], spawns, targets
+    """Night proving ground = OVERLAY over `proving_ground` (`.elvl` v6 dependency).
+
+    The base map keeps its geometry, props, weapons and targets; this overlay only adds the
+    night-only cover (two extra steel walls) and its own sky/fog/night flags.  The level
+    loader merges the layers (base first, overlay on top), so the same map plays as a day
+    or night variant without duplicating the geometry."""
+    boxes = [wall(10,1.2,10,8,2.4,2,'tex/metal.etx',(0.25,0.28,0.30)),
+             wall(-10,1.2,10,8,2.4,2,'tex/metal.etx',(0.25,0.28,0.30))]
+    return boxes, [], [], [], []
 
 def level_city_block():
     """Urban block: brick and precast-panel buildings with real window facades, tiled and
@@ -2376,7 +2399,7 @@ def make_fx_sprites(src_dir):
 def main():
     out = sys.argv[sys.argv.index('--out')+1] if '--out' in sys.argv else DATA
     os.makedirs(out, exist_ok=True)
-    for sub in ('maps','snd','models','tex','scripts','art','fonts'):
+    for sub in ('maps','snd','models','tex','scripts','art','fonts','hrtf'):
         os.makedirs(os.path.join(out, sub), exist_ok=True)
 
     write_lua()
@@ -2525,6 +2548,18 @@ def main():
     except Exception as e:
         print('sndtest_tts unavailable (%s); sound test will have no phrases' % (e,))
 
+    # HRTF data set (measured head-related impulse responses, SADIE II KU100): the binaural
+    # mixer reads hrtf/sadie_ku100.ehrf from the archive.  Built by tools/hrtf_pack.py from
+    # tools/hrtf_sadie_ku100.mhr (OpenAL Soft's default HRTF, Apache-2.0).
+    try:
+        import hrtf_pack
+        hb, hinfo = hrtf_pack.build_blob()
+        assets['hrtf/sadie_ku100.ehrf'] = hb
+        print('HRTF: %d directions, %d taps, norm %.3f (%.0f bytes)' %
+              (hinfo['total'], hinfo['taps'], hinfo['norm_gain'], len(hb)))
+    except Exception as e:
+        print('hrtf_pack unavailable (%s); binaural path falls back to the pan law' % (e,))
+
     # models (.emd offline-built)
     # 76 weapons: each gets its own mesh (no shared class placeholder) plus per-weapon
     # attachment anchors, so modules sit where they were authored for that gun.
@@ -2588,7 +2623,19 @@ def main():
         'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
         'snd_test':             dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
     }
-    def build_level(fname, name, desc, sky, fog, flags, builder):
+    amb_day = open(os.path.join(ROOT, 'data', 'maps', 'ambient_day.lua'), encoding='utf-8').read()
+    amb_nat = open(os.path.join(ROOT, 'data', 'maps', 'ambient_nature.lua'), encoding='utf-8').read()
+    # Base maps carry only minimal ambience scripts (birds, distant aircraft); all real
+    # gameplay logic lives in the map, never in the engine.  The night overlay adds its
+    # own night ambience script (insects + aircraft) on top of the base floor.
+    scripts_by_map = {
+        'city_block': [('ambience', amb_day)],
+        'forest_mountain': [('ambience', amb_day)],
+        'winter_base': [('ambience', amb_day)],
+    }
+    def build_level(fname, name, desc, sky, fog, flags, builder, scripts=None, depends=None):
+        if scripts is None:
+            scripts = scripts_by_map.get(fname, [])
         DECOS.clear()
         res = builder()
         boxes, props, wps, spawns, targets = res[:5]
@@ -2597,7 +2644,8 @@ def main():
         bmin, bmax = level_bounds(boxes)
         assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets,
                                                   sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
-                                                  bounds=(bmin, bmax), terrain=terrain, decos=list(DECOS))
+                                                  bounds=(bmin, bmax), terrain=terrain, decos=list(DECOS),
+                                                  depends=depends, scripts=scripts)
         levels[fname] = (len(boxes), len(props), 'terrain %dx%d' % (terrain['nx'], terrain['nz']) if terrain else 'flat',
                          len(DECOS))
 
@@ -2610,19 +2658,22 @@ def main():
     bmin, bmax = level_bounds(boxes)
     meta = level_meta['proving_ground']
     assets['maps/proving_ground.elvl'] = make_elvl('Полигон','Encombat','76 видов вооружения на стендах + тир с мишенями',0x9aaab8,0x9aaab8,0, boxes, props, wps, spawns, targets,
-                                                    sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin, bmax), decos=list(DECOS))
+                                                    sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin, bmax), decos=list(DECOS),
+                                                    scripts=[('ambience', amb_day)])
     levels['proving_ground'] = (len(boxes), len(props), 'flat', len(DECOS))
     DECOS.clear()
     boxes2, props2, _, spawns2, targets2 = level_night_proving_ground()
-    bmin2, bmax2 = level_bounds(boxes2)
     meta = level_meta['night_proving_ground']
-    assets['maps/night_proving_ground.elvl'] = make_elvl('Ночной полигон','Encombat','Ночной тир с ПНВ (N) и полным арсеналом',0x0b1218,0x0b1218,3, boxes2, props2, wps, spawns2, targets2,
-                                                           sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'], bounds=(bmin2, bmax2), decos=list(DECOS))
-    levels['night_proving_ground'] = (len(boxes2), len(props2), 'flat', len(DECOS))
+    assets['maps/night_proving_ground.elvl'] = make_elvl('Ночной полигон','Encombat','Ночной тир с ПНВ (N) и полным арсеналом',0x0b1218,0x0b1218,3, boxes2, props2, [], [], [],
+                                                           sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
+                                                           depends=['proving_ground'], scripts=[('night_ambience', amb_nat)])
+    levels['night_proving_ground'] = ('overlay:proving_ground', len(boxes2), 'flat')
     build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
     build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
     build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
-    build_level('snd_test','Тест 3D-звука','Скриптовый тестовый уровень: 18 направлений, орбита, Доплер',0x0d1014,0x0d1014,0, level_snd_test)
+    snd_script = open(os.path.join(ROOT, 'data', 'maps', 'snd_test.lua'), encoding='utf-8').read()
+    build_level('snd_test','Тест 3D-звука','Скриптовый тестовый уровень: 18 направлений, орбита, Доплер',0x0d1014,0x0d1014,0, level_snd_test,
+                scripts=[('snd_test', snd_script)])
 
     # pack custom archive .epk
     entries = []

@@ -624,6 +624,27 @@ int main(int argc, char** argv) {
         game.render();
         r.screenshot(shotDir + "/map_" + m + ".png");
     }
+    // 8-overlay. Level overlays (`.elvl` v6 dependencies, FastFiles-style): the night
+    //     proving ground is NOT a copy of the day map but an overlay that depends on it.
+    //     Loading it merges both layers: base geometry/props/weapons/targets + the overlay's
+    //     own walls and its night sky/fog/flags, plus both layers' scripts.
+    {
+        check(game.startMap("night_proving_ground"), "night overlay loads on top of its base");
+        const enc::Level& lv = game.world().level();
+        check(lv.layers.size() == 2 && lv.layers[0] == "proving_ground" && lv.layers[1] == "night_proving_ground",
+              "night_proving_ground is an overlay over proving_ground (2 layers)");
+        check(lv.boxes.size() == 112 && lv.weapons.size() == 76 && lv.targets.size() == 12 && lv.props.size() == 7,
+              "overlay inherits the base geometry, arsenal and range (110 base + 2 overlay boxes)");
+        check(lv.night && lv.nvAvailable && lv.skyTex.find("sky_night") != std::string::npos,
+              "overlay overrides the sky/fog/night flags of the base map");
+        // and the base map itself is untouched: no night flag, no extra walls
+        check(game.startMap("proving_ground"), "base map loads on its own");
+        const enc::Level& base = game.world().level();
+        check(base.layers.size() == 1 && base.boxes.size() == 110 && !base.night,
+              "the base proving_ground stays day-only with its own geometry");
+        check(base.scripts.size() == 1 && base.scripts[0].name == "ambience",
+              "ordinary maps carry only a minimal ambience script (no gameplay logic in the engine)");
+    }
     // 8a. Loading screen: the level is resident and renders behind the overlay; the screen
     //     holds for the requested time and play starts when it expires.
     {
@@ -752,22 +773,32 @@ int main(int argc, char** argv) {
     check(game.player().pitch < 0.0f && game.player().camera().forward().y < 0.0f,
           "mouse down looks down");
 
-    // 8d. Scripted 3D-sound test level (`snd_test`): a closed room, no weapon, no HUD, no
+    // 8d. Scripted 3D-sound test level (`snd_test`): the map's own Lua script (embedded in
+    //     snd_test.elvl, NOT in the engine) drives a closed room: no weapon, no HUD, no
     //     ambience; a fixed timeline speaks 18 directions around the listener, orbits a
-    //     loop source (pan sweep + Doppler) and speaks the closing line before leaving
-    //     the level for the menu.
+    //     loop source (pan sweep + Doppler) and speaks the closing line before leaving the
+    //     level for the menu.
     {
         game.showMenu(enc::MenuScreen::SpecOps);
-        check(game.startMap("snd_test") && game.soundTest(), "snd_test starts the scripted sound test");
+        check(game.startMap("snd_test"), "snd_test starts");
+        check(game.scriptedLevel() && game.mapScriptCount() == 1,
+              "snd_test carries its logic as an embedded Lua script in the level file");
+        check(game.levelWantsFreePlayer(), "snd_test script freezes the listener");
         check(game.world().level().boxes.size() == 6 && game.world().level().props.empty() &&
               game.world().level().decos.empty() && game.world().level().weapons.empty() &&
               game.world().level().targets.empty(), "snd_test is an empty closed box (6 walls, nothing else)");
         check(!game.player().active() && !game.player().hasWeapon[0] && !game.player().hasWeapon[1],
               "sound test issues no weapon");
         check(!game.hud().visible(), "sound test hides the HUD");
+        check(!game.viewModelVisible(), "sound test hides the first-person weapon model");
         check(game.ambSound_.empty() && enc::g_audio->voiceCount() == 0,
               "sound test has no ambience bed and starts silent");
-        check(game.soundTestCueCount() == 19, "sound test schedules 18 directions + closing line");
+        // Script state snapshot: phase, slot, t, src.xyz, vel.xyz, orbitVoice, orbitAt, closingAt, endAt
+        auto state = [&]() { return game.mapScriptNumbers("snd_state()"); };
+        auto st = state();
+        check(st.size() == 13, "snd_test script exposes its timeline state");
+        check(st.size() == 13 && st[12] > 30.0f && st[12] < 45.0f,
+              "sound test timeline lasts ~37 s (18 cues + orbit + closing)");
         check(enc::g_audio->load("snd/sndtest_00_front.ews") && enc::g_audio->load("snd/sndtest_orbit.ews") &&
               enc::g_audio->load("snd/sndtest_18_done.ews"),
               "sound test phrases + orbit tone decode from the archive");
@@ -783,17 +814,22 @@ int main(int argc, char** argv) {
         // --- direction cues fire in order, each on the sphere in the direction it names ---
         // Listener space -> world: the spawn faces -Z at yaw 0, so right = +X, forward = -Z.
         auto expectDir = [&](int cue, enc::Vec3 d) {
-            // advance until the cue is due
             int guard = 0;
-            while (game.soundTestCue() != cue && guard++ < 4000) game.tick(1.0f / 120.0f);
-            enc::Vec3 rel = game.soundTestSource() - eye;
+            while (true) {
+                auto q = state();
+                if (q.size() == 13 && int(q[1]) == cue) break;
+                if (guard++ > 4000) break;
+                game.tick(1.0f / 120.0f);
+            }
+            auto q = state();
+            if (q.size() != 13 || int(q[1]) != cue) return false;
+            enc::Vec3 rel = enc::Vec3(q[3], q[4], q[5]) - eye;
             float dist = glm::length(rel);
             enc::Vec3 want = glm::normalize(enc::Vec3(d.x, d.y, -d.z));
-            return game.soundTestCue() == cue && std::abs(dist - 4.5f) < 0.05f &&
-                   glm::length(rel / dist - want) < 0.01f;
+            return std::abs(dist - 4.5f) < 0.05f && glm::length(rel / dist - want) < 0.01f;
         };
         check(expectDir(0, enc::Vec3(0, 0, 1)), "cue 0 'Спереди' plays 4.5 m ahead (-Z)");
-        check(game.soundTestLabel() == "Спереди", "cue 0 caption matches the spoken direction");
+        check(game.caption() == "Спереди", "cue 0 caption matches the spoken direction");
         check(expectDir(1, enc::Vec3(1, 0, 1)), "cue 1 'Справа-спереди' at +X/-Z");
         check(expectDir(2, enc::Vec3(1, 0, 0)), "cue 2 'Справа' at +X");
         {
@@ -826,23 +862,40 @@ int main(int argc, char** argv) {
         auto probeAt = [&](enc::Vec3 d) { return enc::g_audio->probe3D(eye + d * 4.5f); };
         auto PL = probeAt(enc::Vec3(-4.5f, 0, 0));
         auto PR = probeAt(enc::Vec3(4.5f, 0, 0));
-        auto PF = probeAt(enc::Vec3(0, 0, -4.5f));
-        auto PB = probeAt(enc::Vec3(0, 0, 4.5f));
         check(PR.panR > 0.9f && PR.itdMs < -0.4f && PL.panL > 0.9f && PL.itdMs > 0.4f,
               "sound test cues land on the correct side (pan + ITD)");
-        check(PB.lpL < PF.lpL && PB.gain < PF.gain, "sound test rear cue is duller/quieter than the front one");
+        // In binaural mode the rear cue is the measured HRIR itself: the back HRIR is much
+        // duller (lower high-frequency energy share) than the front one, and the ear
+        // balance/ITD of a side source comes out of the data set, not a pan law.
+        auto hbF = enc::g_audio->probeHrtf(eye + enc::Vec3(0, 0, -4.5f));
+        auto hbB = enc::g_audio->probeHrtf(eye + enc::Vec3(0, 0, 4.5f));
+        check(hbF.hrtf && hbF.brightL > hbB.brightL * 1.8f && hbF.energy > hbB.energy * 1.8f,
+              "sound test rear cue: measured HRIR is duller/quieter than the front one");
+        {
+            auto hbR = enc::g_audio->probeHrtf(eye + enc::Vec3(4.5f, 0, 0));
+            auto hbL = enc::g_audio->probeHrtf(eye + enc::Vec3(-4.5f, 0, 0));
+            check(hbR.earDb < -10.0f && hbL.earDb > 10.0f && hbR.itdMs < -0.4f && hbL.itdMs > 0.4f,
+                  "sound test side cues: HRIR ear balance and ITD flip with the side");
+        }
         // --- orbit phase: a looping voice that sweeps the pan and shifts pitch (Doppler) ---
         int guard = 0;
-        while (game.soundTestPhase() != 1 && guard++ < 20000) game.tick(1.0f / 120.0f);
-        check(game.soundTestPhase() == 1 && game.soundTestOrbitVoice() != 0,
+        while (guard++ < 20000) {
+            auto q = state();
+            if (q.size() == 13 && int(q[0]) == 1 && int(q[9]) != 0) break;
+            game.tick(1.0f / 120.0f);
+        }
+        st = state();
+        check(st.size() == 13 && int(st[0]) == 1 && int(st[9]) != 0,
               "sound test reaches the orbit phase with a live loop voice");
-        int voice = game.soundTestOrbitVoice();
+        int voice = int(st[9]);
         check(enc::g_audio->voiceCount() >= 1, "orbit voice is in the mixer");
         float dopMin = 9.0f, dopMax = 0.0f, panMin = 9.0f, panMax = -1.0f;
         float voiceDopMin = 9.0f, voiceDopMax = 0.0f;
         bool voiceAlive = false;
         // 1100 ticks at 1/120 s = 9.2 s > 7 laps of the 1.3 s orbit.
-        for (int i = 0; i < 1100 && game.soundTestPhase() == 1; ++i) {
+        for (int i = 0; i < 1100; ++i) {
+            auto q0 = state();
+            if (q0.size() != 13 || int(q0[0]) != 1) break;
             game.tick(1.0f / 120.0f);
             // The voice is only re-evaluated inside mix(): drive the mixer a block per tick
             // so its smoothed parameters (gain/pan/ITD/Doppler) actually advance.
@@ -851,7 +904,8 @@ int main(int argc, char** argv) {
             float vd = enc::g_audio->voiceDoppler(voice);
             if (vd != 1.0f) voiceAlive = true;
             voiceDopMin = std::min(voiceDopMin, vd); voiceDopMax = std::max(voiceDopMax, vd);
-            auto p = enc::g_audio->probe3D(game.soundTestSource(), game.soundTestSourceVel());
+            auto q = state();
+            auto p = enc::g_audio->probe3D(enc::Vec3(q[3], q[4], q[5]), enc::Vec3(q[6], q[7], q[8]));
             dopMin = std::min(dopMin, p.doppler); dopMax = std::max(dopMax, p.doppler);
             panMin = std::min(panMin, p.panR); panMax = std::max(panMax, p.panR);
         }
@@ -862,8 +916,13 @@ int main(int argc, char** argv) {
               "the orbiting mixer voice itself carries the Doppler shift");
         // --- closing line then return to the menu ---
         guard = 0;
-        while (game.soundTestPhase() == 1 && guard++ < 4000) game.tick(1.0f / 120.0f);
-        check(game.soundTestPhase() == 2 || game.soundTestPhase() == 3, "orbit phase ends at the closing line");
+        while (guard++ < 4000) {
+            auto q = state();
+            if (q.size() != 13 || int(q[0]) >= 2) break;
+            game.tick(1.0f / 120.0f);
+        }
+        st = state();
+        check(st.size() == 13 && (int(st[0]) == 2 || int(st[0]) == 3), "orbit phase ends at the closing line");
         game.render();
         r.screenshot(shotDir + "/snd_test_phase_orbit.png");
         guard = 0;
@@ -871,9 +930,11 @@ int main(int argc, char** argv) {
         check(!game.inGame() && !game.world().loaded(), "sound test leaves the level when it finishes");
         check(game.menus().screen() == enc::MenuScreen::SpecOps,
               "sound test returns to the menu it was launched from");
-        check(!game.soundTest() && enc::g_audio->voiceCount() == 0, "sound test state and voices are cleared");
-        // A normal map after the test: HUD is back, the kit is back, ambience plays again.
-        check(game.startMap("proving_ground") && !game.soundTest(), "normal map still starts after the sound test");
+        check(!game.scriptedLevel() && enc::g_audio->voiceCount() == 0, "sound test state and voices are cleared");
+        // A normal map after the test: HUD is back, the kit is back, ambience plays again, and
+        // the sound test's hooks are gone (a plain map is not a scripted level).
+        check(game.startMap("proving_ground") && !game.levelWantsFreePlayer() && game.viewModelVisible(),
+              "normal map still starts after the sound test");
         check(game.hud().visible() && game.player().active() != nullptr,
               "normal map restores the HUD and the starting kit after the sound test");
         for (int i = 0; i < 20; ++i) game.tick(1.0f / 60.0f);   // ambTimer_ = 0.2 s
@@ -904,12 +965,87 @@ int main(int argc, char** argv) {
         auto R = au.probe3D(enc::Vec3(10, 1.7f, 0));
         check(L.panL > 0.9f && L.panR < 0.1f && R.panR > 0.9f && R.panL < 0.1f, "audio 3D: left/right constant-power pan");
         check(L.itdMs > 0.4f && R.itdMs < -0.4f, "audio 3D: inter-aural time delay flips with the side");
+        // Pan-law model (snd_hrtf 0): rear sources are duller and quieter than front, sources
+        // above are brighter and louder than below.  It is the fallback when the HRTF data
+        // set is missing or snd_hrtf is turned off, so it is exercised explicitly.
+        au.setBinauralEnabled(false);
         auto F = au.probe3D(enc::Vec3(0, 1.7f, -10));
         auto B = au.probe3D(enc::Vec3(0, 1.7f, 10));
-        check(F.lpL > B.lpL + 0.1f && F.gain > B.gain, "audio 3D: rear sources are duller and quieter than front");
+        check(F.lpL > B.lpL + 0.1f && F.gain > B.gain, "audio 3D: rear sources are duller and quieter than front (pan law)");
         auto Up = au.probe3D(enc::Vec3(0, 11.7f, 0));
         auto Dn = au.probe3D(enc::Vec3(0, -8.3f, 0));
-        check(Up.elevationDeg > 60.0f && Up.gain > Dn.gain && Up.lpL > Dn.lpL, "audio 3D: above is brighter/louder than below");
+        check(Up.elevationDeg > 60.0f && Up.gain > Dn.gain && Up.lpL > Dn.lpL, "audio 3D: above is brighter/louder than below (pan law)");
+        {
+            // Pan law: the same-source sides get a hard pan and an explicit ITD.
+            auto Lw = au.probe3D(enc::Vec3(-10, 1.7f, 0));
+            auto Rw = au.probe3D(enc::Vec3(10, 1.7f, 0));
+            check(Lw.panL > 0.9f && Rw.panR > 0.9f && Lw.itdMs > 0.4f && Rw.itdMs < -0.4f,
+                  "audio 3D: pan law keeps the hard left/right pan + ITD");
+        }
+        au.setBinauralEnabled(true);
+        // Binaural model (default): the HRTF data set is resident and carries every direction.
+        check(au.hrtfLoaded() && au.hrtfTaps() == 48 && au.hrtfDirections() == 1982,
+              "audio HRTF: SADIE II KU100 data set is loaded (1982 directions, 48 taps)");
+        {
+            auto pF = au.probeHrtf(enc::Vec3(0, 1.7f, -10));
+            auto pB = au.probeHrtf(enc::Vec3(0, 1.7f, 10));
+            auto pR = au.probeHrtf(enc::Vec3(10, 1.7f, 0));
+            auto pL = au.probeHrtf(enc::Vec3(-10, 1.7f, 0));
+            auto pU = au.probeHrtf(enc::Vec3(0, 11.7f, 0));
+            auto pD = au.probeHrtf(enc::Vec3(0, -8.3f, 0));
+            check(pF.hrtf && pB.hrtf && pR.hrtf && pL.hrtf && pU.hrtf && pD.hrtf,
+                  "audio HRTF: probeHrtf answers for every direction (binaural on by default)");
+            check(pF.earDb > -3.0f && pF.earDb < 3.0f && std::abs(pF.itdMs) < 0.05f,
+                  "audio HRTF: a frontal source is centred (equal ears, no ITD)");
+            check(pR.earDb < -12.0f && pR.itdMs < -0.55f && pR.itdMs > -0.95f &&
+                  pL.earDb > 12.0f && pL.itdMs > 0.55f && pL.itdMs < 0.95f,
+                  "audio HRTF: a side source has a ~16 dB ear shadow and ~0.8 ms ITD of the right sign");
+            check(pF.brightL > pB.brightL * 1.8f && pF.energy > pB.energy * 1.8f,
+                  "audio HRTF: the measured HRIR makes the rear duller/quieter than the front (pinna cue)");
+            check(pU.energy > pD.energy * 1.5f && pU.brightL > pD.brightL,
+                  "audio HRTF: the measured HRIR makes 'above' brighter/louder than 'below'");
+            // The data set resolves front from back at the same elevation by its spectrum,
+            // not by a gain/pan hack: front and back have the same ear balance but a much
+            // different high-frequency content.
+            check(std::abs(pF.earDb - pB.earDb) < 0.01f && pF.brightL > pB.brightL * 1.5f,
+                  "audio HRTF: front vs back differ in spectrum at equal ear balance");
+        }
+        // Turning the binaural path off falls back to the pan law (the cvars snd_hrtf 0).
+        au.setBinauralEnabled(false);
+        {
+            auto pF0 = au.probeHrtf(enc::Vec3(0, 1.7f, -10));
+            auto F0 = au.probe3D(enc::Vec3(0, 1.7f, -10));
+            auto B0 = au.probe3D(enc::Vec3(0, 1.7f, 10));
+            check(!pF0.hrtf && F0.lpL > B0.lpL + 0.1f,
+                  "audio HRTF: snd_hrtf 0 falls back to the pan-law model");
+        }
+        au.setBinauralEnabled(true);
+        // End-to-end binaural render: a loud mono voice on the right must come out louder in
+        // the right ear *and* with its first arrival later in the left ear (the ear delays of
+        // the HRIR pair are applied sample-accurately, not just as a gain ratio).
+        {
+            au.stopAll();
+            au.setListener(enc::Vec3(0, 1.7f, 0), 0.0f, 0.0f);
+            au.playAt("snd/sndtest_02_right.ews", 1.0f, 1.0f, enc::Vec3(4.0f, 1.7f, 0.0f));
+            std::vector<int16_t> pcm(1024 * 2);
+            double eL = 0, eR = 0;
+            int firstL = -1, firstR = -1;
+            for (int b = 0; b < 4; ++b) {
+                au.mix(pcm.data(), 1024);
+                double bL = 0, bR = 0;
+                for (int i = 0; i < 1024; ++i) {
+                    bL += double(pcm[i * 2]) * pcm[i * 2];
+                    bR += double(pcm[i * 2 + 1]) * pcm[i * 2 + 1];
+                    if (firstL < 0 && std::abs(int(pcm[i * 2])) > 300) firstL = b * 1024 + i;
+                    if (firstR < 0 && std::abs(int(pcm[i * 2 + 1])) > 300) firstR = b * 1024 + i;
+                }
+                eL += bL; eR += bR;
+            }
+            check(eR > 4.0 * eL && eR > 1e5, "audio HRTF render: a right-side voice is louder in the right ear");
+            check(firstR >= 0 && (firstL < 0 || firstL > firstR),
+                  "audio HRTF render: the right ear receives the wavefront first (ITD in the mix)");
+            au.stopAll();
+        }
         auto D30 = au.probe3D(enc::Vec3(30, 1.7f, 0));
         auto D120 = au.probe3D(enc::Vec3(120, 1.7f, 0));
         check(D120.gain < D30.gain * 0.5f && D120.lpL < D30.lpL, "audio 3D: distance attenuates and muffles");

@@ -502,7 +502,14 @@ void Game::registerCommands() {
         char buf[256];
         std::snprintf(buf, sizeof(buf), "dist=%.1f az=%.0f el=%.0f gain=%.3f panL=%.2f panR=%.2f itd=%.2fms lpL=%.3f lpR=%.3f doppler=%.3f delay=%.3fs",
                       pr.dist, pr.azimuthDeg, pr.elevationDeg, pr.gain, pr.panL, pr.panR, pr.itdMs, pr.lpL, pr.lpR, pr.doppler, pr.delay);
-        return buf;
+        std::string out = buf;
+        auto hp = audio_.probeHrtf(p);
+        if (hp.hrtf) {
+            std::snprintf(buf, sizeof(buf), " hrtf: ear=%+.1fdB itd=%+.2fms delayL=%.1f delayR=%.1f brightL=%.2f brightR=%.2f energy=%.2f",
+                          hp.earDb, hp.itdMs, hp.delayL, hp.delayR, hp.brightL, hp.brightR, hp.energy);
+            out += buf;
+        }
+        return out;
     });
     C("music", "music <name|off> — включить/выключить музыку (mus_menu_main, mus_menu_so, mus_menu_mp, mus_menu_sp)", [&](const std::vector<std::string>& a) -> std::string {
         if (a.empty()) return audio_.musicPlaying() ? "music: " + audio_.musicName() : std::string("music: off");
@@ -1030,7 +1037,8 @@ void Game::registerCommands() {
     CV("snd_musicvolume", "0.5", "громкость музыки 0..1", 0, 1, true);
     CV("snd_mute", "0", "выключить звук (0/1)", 0, 1, true);
     CV("snd_channels", "64", "максимум голосов", 1, 256, true);
-    CV("snd_3d", "1", "3D-звук: панорама, ITD, высота (0/1)", 0, 1, true);
+    CV("snd_3d", "1", "3D-звук (0/1)", 0, 1, true);
+    CV("snd_hrtf", "1", "бинауральный HRTF: измеренные HRIR вместо панорамы (0/1)", 0, 1, true);
     CV("snd_doppler", "1", "эффект Доплера (0/1)", 0, 1, true);
     CV("snd_occlusion", "1", "окклюзия звука стенами (0/1)", 0, 1, true);
     CV("snd_speed_of_sound", "1", "задержка звука на скорости 343 м/с (0/1)", 0, 1, true);

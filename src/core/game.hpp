@@ -62,21 +62,21 @@ public:
     bool hasPlayed() const { return hasPlayed_; }
     bool inGame() const { return inGame_; }
     bool dedicated() const { return dedicated_; }
-    // Scripted 3D-sound test (`snd_test`): active flag, the cue that is sounding right
-    // now (index into the 18 directions, 19 = closing line, -1 = none) and its caption.
-    bool soundTest() const { return soundTest_; }
-    int soundTestCue() const { return soundTestSlot_; }
-    int soundTestPhase() const { return soundTestPhase_; }
-    const std::string& soundTestLabel() const { return soundTestLabel_; }
-    int soundTestOrbitVoice() const { return soundTestOrbitVoice_; }
-    float soundTestTime() const { return soundTestTime_; }
-    float soundTestOrbitStart() const { return soundTestOrbitAt_; }
-    float soundTestOrbitLength() const { return soundTestOrbitDur_; }
-    float soundTestEndTime() const { return soundTestEndAt_; }
-    size_t soundTestCueCount() const { return soundTestCues_.size(); }
-    const Vec3& soundTestSource() const { return soundTestSource_; }
-    const Vec3& soundTestSourceVel() const { return soundTestSourceVel_; }
-    bool soundTestSourceVisible() const { return soundTestSourceVisible_; }
+    // ---- map scripts (`.elvl` v6 embedded Lua) --------------------------------------------
+    // A map's logic lives in the map file: beginPlay() runs the scripts of every layer
+    // (base first, overlays after), and the hooks on_level_start / on_level_tick(dt) /
+    // on_level_end drive them.  `scriptedLevel()` is true when the loaded map brought
+    // scripts that took over the frame (snd_test: no weapon kit, no HUD, no walking).
+    bool scriptedLevel() const { return mapScripted_; }
+    bool levelWantsFreePlayer() const { return levelFreePlayer_; }   // script drives the camera
+    const std::string& caption() const { return caption_; }
+    const std::string& captionSub() const { return captionSub_; }
+    bool viewModelVisible() const { return viewModelVisible_; }
+    int mapScriptCount() const { return int(world_.level().scripts.size()); }
+    Script& script() { return script_; }
+    // Query a map-script Lua global/table for tests: runs `expr` and parses the numeric
+    // values it returns (used to inspect the sound-test state: snd_state()).
+    std::vector<float> mapScriptNumbers(const std::string& expr);
 
     LightSystem& lights() { return lights_; }
     void setFlashlight(bool on, bool shadow = false) { flashlightOn_ = on; flashlightShadow_ = shadow; }
@@ -183,32 +183,17 @@ private:
     float pauseShownAt_ = 0.0f;
     float occTimer_ = 0.0f;
     std::vector<int> rocketVoices_;      // rocket-loop voice ids kept alive this frame
-    // ---- scripted 3D-sound test level (`snd_test`) ---------------------------------------
-    // The level is a plain closed room; the engine drives everything: the player cannot
-    // move, carries no weapon and sees no HUD.  A fixed timeline plays 18 spoken directions
-    // around the listener, then an orbiting loop source (pan sweep + Doppler) and the
-    // closing phrase, and finally leaves the level for the menu it was started from.
-    struct SoundTestCue {
-        std::string label;   // on-screen caption (matches the spoken direction)
-        std::string sound;   // .ews asset
-        Vec3 dir;            // unit direction listener -> source, listener space (x right, y up, z forward)
-        Vec3 offset;         // source offset from the listener's eye, metres (listener space)
-    };
-    bool soundTest_ = false;            // the current level is the sound test
-    int soundTestPhase_ = 0;            // 0 directions, 1 orbit, 2 closing line, 3 finished
-    int soundTestSlot_ = -1;            // -1 = none yet, 0..17 = direction, 18 = orbit, 19 = closing
-    int soundTestOrbitVoice_ = 0;       // handle of the orbiting loop voice (0 = none)
-    float soundTestTime_ = 0.0f;        // seconds since the level started playing
-    std::string soundTestLabel_;        // caption currently on screen ("", then cue labels)
-    std::vector<SoundTestCue> soundTestCues_;
-    std::vector<float> soundTestAt_;    // start time of each direction cue (s)
-    float soundTestOrbitAt_ = 0.0f, soundTestOrbitDur_ = 10.0f;
-    float soundTestClosingAt_ = 0.0f, soundTestEndAt_ = 0.0f;
-    Vec3 soundTestSource_{0}, soundTestSourceVel_{0};   // world pos / velocity of the source
-    bool soundTestSourceVisible_ = false;
-    void soundTestReset(const std::string& map);
-    void soundTestUpdate(float dt);
-    void renderSoundTestOverlay(class Text& txt, class Renderer& r);
+    // ---- map scripts ---------------------------------------------------------------------
+    bool mapScripted_ = false;          // the loaded map runs display-mode scripts
+    bool levelFreePlayer_ = false;      // scripts hold the listener / drive the camera
+    bool hudVisible_ = true;            // cl_hud + whatever the map script asked for
+    bool deferLeave_ = false;           // script called leave_level(): leave after the tick
+    std::string caption_, captionSub_;  // centre captions drawn instead of a HUD panel
+    bool viewModelVisible_ = true;      // scripts may hide the first-person weapon
+    int hookMark_ = 0;                  // hook stack depth before the map's scripts ran
+    void installScriptApi();
+    void runMapScripts();
+    void renderScriptOverlay(class Text& txt, class Renderer& r);
     // Persisted settings (also editable from the pause menu / console).
     struct Settings {
         float sensitivity = 1.0f;
