@@ -39,8 +39,8 @@
 
 | Что | Сколько | Где |
 |---|---|---|
-| Строк C++ в `src/` | ~22 500 (только `src/core` ~20 700) | `wc -l` |
-| Файлов в `src/core/` | 50 (`*.cpp`/`*.hpp`) | `ls` |
+| Строк C++ в `src/` | 22 957 (только `src/core` 20 729 в 50 файлах) | `wc -l` |
+| Файлов в `src/core/` | 50 (`*.cpp`/`*.hpp`) | `ls src/core` |
 | Команд в консоли | 256 (255 из `commands.cpp` + `lua_version` из `init.lua`; в логе `registered 256 commands`) | `commands.cpp`, `script.cpp` |
 | Cvar-ов | 108 | `commands.cpp` |
 | Оружий | 76 (8 классов) | `weapons.lua` |
