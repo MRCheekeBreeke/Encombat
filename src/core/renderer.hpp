@@ -148,10 +148,22 @@ public:
     // r_models: when off, ModelManager draws nothing (still returns cached pointers).
     void setModelsVisible(bool on) { modelsVisible_ = on; }
     bool modelsVisible() const { return modelsVisible_; }
+    // mat_* material knobs: fog on/off, relief (bump) shading, texture detail reduction
+    // (picmip 0..3 = keep every 1/2/4/8-th texel in the software sampler) and fullbright.
+    void setFogEnabled(bool on);
+    bool fogEnabled() const { return fogEnabled_; }
+    void setBumpMap(bool on);
+    bool bumpMap() const { return bumpMap_; }
+    void setPicmip(int level);
+    int picmip() const { return picmip_; }
+    void setFullbright(bool on);
+    bool fullbright() const { return fullbright_; }
     void setVignette(float amount);
     void setBlur(bool on);
     void setFog(const Color& color, float start, float end);
-    void setLightScale(float s) { lightScale_ = s; }
+    // mat_fullbright overrides the key light scale: the setter still records the level's
+    // own value so switching fullbright back off restores the night/day lighting.
+    void setLightScale(float s) { rawLightScale_ = s; lightScale_ = fullbright_ ? 1.0f : s; }
     // Direction TOWARDS the key light (the sun / moon). Drives the diffuse term in both
     // renderers and the geometric shadow projection (shadows stretch away from the sun).
     void setLightDir(const Vec3& d);
@@ -236,7 +248,8 @@ private:
     std::map<const void*, CachedMesh> meshCache_;
     const CachedMesh& cachedMesh(const float* verts, int vertCount, const float* uvs, const float* normals, const float* cols);
     struct U3D { int model=-1, view=-1, proj=-1, tint=-1, useVC=-1, textured=-1, tex=-1, lightDir=-1,
-                 lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1;
+                 lightColor=-1, camPos=-1, fogColor=-1, fogRange=-1, card=-1, nightGain=-1,
+                 fogOn=-1, bumpMap=-1;
                  int lightCount=-1; int lightPos[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1};
                  int lightCol[kMaxPointLights] = {-1,-1,-1,-1,-1,-1,-1,-1}; } u3d_;
     // Point lights uploaded for the current frame (xyz position, w radius; colour already
@@ -264,6 +277,9 @@ private:
     float drawDistance_ = 0.0f;
     float nvgGain_ = 1.0f;
     bool modelsVisible_ = true;
+    float rawLightScale_ = 1.0f;
+    bool fogEnabled_ = true, bumpMap_ = true, fullbright_ = false;
+    int picmip_ = 0, picmipMask_ = 0;
     float damageFlash_ = 0, vignette_ = 0;
     bool blur_ = false;
     bool software_ = false;

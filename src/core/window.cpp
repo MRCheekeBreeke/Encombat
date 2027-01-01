@@ -516,6 +516,27 @@ bool Window::pollEvents() {
 #endif
 }
 
+void Window::setVSync(bool on) {
+    vsync_ = on;
+#if defined(_WIN32)
+    // WGL_EXT_swap_control: wglSwapIntervalEXT(1) enables, 0 disables. The entry point is
+    // optional (not every driver exports it), so a missing pointer just leaves the flag
+    // for the frame pacer in the main loop.
+    if (ctx_) {
+        typedef BOOL (WINAPI *SwapIntervalFn)(int);
+        SwapIntervalFn fn = (SwapIntervalFn)wglGetProcAddress("wglSwapIntervalEXT");
+        if (fn) fn(on ? 1 : 0);
+    }
+#elif defined(ENCOMBAT_X11)
+    if (ctx_) {
+        typedef void (*SwapIntervalFn)(unsigned int);
+        SwapIntervalFn fn = (SwapIntervalFn)glXGetProcAddressARB((const GLubyte*)"glXSwapIntervalMESA");
+        if (!fn) fn = (SwapIntervalFn)glXGetProcAddressARB((const GLubyte*)"glXSwapIntervalSGI");
+        if (fn) fn(on ? 1u : 0u);
+    }
+#endif
+}
+
 void Window::swapBuffers() {
 #if defined(_WIN32)
     if (handle_) {

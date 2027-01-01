@@ -10,6 +10,9 @@
 #include "log.hpp"
 #include "config.hpp"
 #include <filesystem>
+#include <fstream>
+#include <ctime>
+#include <cstring>
 
 namespace enc {
 namespace fs = std::filesystem;
@@ -44,8 +47,11 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
     // app, server for the dedicated server build.
     Log::setDefaultSource(dedicated ? "server" : "client");
     // The dedicated server keeps its own log (data/server.log) so a client session log and a
-    // server session log never overwrite each other in data/encombat.log.
-    std::string logPath = serverLogPath_.empty() ? (dataDir + "/encombat.log") : serverLogPath_;
+    // server session log never overwrite each other in data/encombat.log. fs_logfile persists
+    // its choice in config.ini ([log] file) and is read here, before the log is opened.
+    std::string logName = cfg.get("log", "file", "encombat.log");
+    if (logName.empty()) logName = "encombat.log";
+    std::string logPath = serverLogPath_.empty() ? (dataDir + "/" + logName) : serverLogPath_;
     Log::init(logPath,
               std::string("renderer: ") + (dedicated ? "dedicated-server" : (softwareRenderer ? "software" : "opengl")));
     Log::setSink([this](Log::Level l, const std::string& line) { updateConsoleFromLog(l, line); });
@@ -81,7 +87,27 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
         audio_.playAt("snd/grenade_bounce.ews", 0.8f, randf(0.9f, 1.1f), pos);
     });
     g_textureManager = new TextureManager();
-    g_textureManager->init(dataDir_);
+    {
+        // fs_assets: archive file name relative to the data directory (or an absolute path).
+        // The choice is persisted in config.ini ([fs] assets) by the cvar change handler and
+        // read back here, so a saved setting survives the restart it needs to take effect.
+        std::string epk = console_.cvarValue("fs_assets");
+        if (epk.empty() || epk == "assets.epk") {
+            std::string fromCfg = cfg.get("fs", "assets", "");
+            if (!fromCfg.empty()) epk = fromCfg;
+        }
+        if (epk.empty()) epk = "assets.epk";
+        std::string cand = (!epk.empty() && (epk[0] == '/' || (epk.size() > 1 && epk[1] == ':'))) ? epk : (dataDir_ + "/" + epk);
+        g_textureManager->init(dataDir_);
+        if (epk != "assets.epk") {
+            if (std::ifstream(cand, std::ios::binary).good()) {
+                g_textureManager->archive().load(cand);
+                LOGI_C("render", "assets archive: " + cand);
+            } else {
+                LOGW_C("render", "fs_assets: " + cand + " not readable, using assets.epk");
+            }
+        }
+    }
     g_modelManager = new ModelManager();
     g_modelManager->init(dataDir_, g_textureManager);
     // g_audio points at the live engine owned by Game: main() starts the OS audio sink on
@@ -219,10 +245,25 @@ void Game::applyCvars() {
     if (console_.hasCvar("showfps") && !console_.cvarValue("showfps").empty()) showFps_ = getI("showfps", 0) != 0;
     else if (console_.hasCvar("r_showfps") && !console_.cvarValue("r_showfps").empty()) showFps_ = getI("r_showfps", 0) != 0;
     if (console_.hasCvar("god")) god_ = getI("god", 0) != 0;
+    // ---- material / renderer options ----
+    if (g_renderer) {
+        g_renderer->setFogEnabled(getI("mat_fog", 1) != 0);
+        g_renderer->setBumpMap(getI("mat_bumpmap", 1) != 0);
+        g_renderer->setPicmip(getI("mat_picmip", 0));
+        g_renderer->setFullbright(getI("mat_fullbright", 0) != 0);
+    }
+    // ---- misc wiring ----
+    fxTracers_ = getI("fx_tracer", 1) != 0;
+    inDev_ = getI("in_developer", 1) != 0;
+    netRate_ = std::max(5, std::min(128, getI("net_rate", 30)));
+    if (g_window) g_window->setVSync(getI("r_vsync", 1) != 0);
+    // input_sensitivity / cl_sensitivity are aliases of the persisted sensitivity cvar.
     (void)getI;
 }
 
 void Game::shutdown() {
+    if (recActive_) stopRecording();
+    if (demoPlaying_) stopDemoPlayback();
     server_.stop(); client_.disconnect();
     delete g_ballistics; g_ballistics = nullptr;
     delete g_physics; g_physics = nullptr;
@@ -366,6 +407,8 @@ void Game::beginPlay(const std::string& name) {
 // physics statics + dynamic bodies, ground weapons, grenades, particles, ballistics and the
 // gameplay sound bed.  Texture/model caches stay (they are data, not level state).
 void Game::endMapSession() {
+    if (recActive_) stopRecording();
+    if (demoPlaying_) stopDemoPlayback();
     if (g_physics) g_physics->clear();
     lights_.clear();
     flashlightOn_ = false;
@@ -818,6 +861,14 @@ void Game::tick(float dt) {
         now_ += dt;
         if (g_physics) g_physics->step(dt);
         if (g_ballistics) g_ballistics->update(dt);
+        // Demo recording on the dedicated server: sample the (spawned) player pose too so
+        // `rec` produces a real file there as well.
+        if (recActive_) {
+            recTimer_ += dt;
+            const float step = 1.0f / 30.0f;
+            int guard = 0;
+            while (recTimer_ >= step && guard++ < 8) { recTimer_ -= step; writeDemoFrame(); }
+        }
         server_.pump();
         statusTimer_ += dt;
         if (statusTimer_ >= 30.0f) { statusTimer_ = 0.0f; logServerStatus(); }
@@ -923,8 +974,33 @@ void Game::tick(float dt) {
         }
         updateGrenades(dt);
         updatePickup();
+        if (demoPlaying_) updateDemoPlayback(dt);
+        // Demo recording samples the player pose at 30 Hz while a level is running.
+        if (recActive_) {
+            recTimer_ += dt;
+            const float step = 1.0f / 30.0f;
+            int guard = 0;
+            while (recTimer_ >= step && guard++ < 8) { recTimer_ -= step; writeDemoFrame(); }
+        }
         server_.pump();
         client_.pump();
+        // Server state broadcast paced by net_rate (server must be running).
+        if (server_.running()) {
+            netTimer_ -= dt;
+            if (netTimer_ <= 0.0f) {
+                netTimer_ = 1.0f / float(std::max(5, std::min(128, netRate_)));
+                NetPlayerState ps;
+                ps.id = player_.id;
+                ps.pos = player_.pos;
+                ps.vel = player_.vel;
+                ps.yaw = player_.yaw;
+                ps.pitch = player_.pitch;
+                ps.activeSlot = player_.activeSlot;
+                ps.stance = int(player_.stance);
+                std::snprintf(ps.name, sizeof(ps.name), "%s", player_.name.c_str());
+                server_.broadcastState({ps});
+            }
+        }
         if (inp.pressed(Key::F)) interactPickup();
         if (nightVisionReady_ && inp.pressed(Key::N)) player_.nightVision = !player_.nightVision;
         if (g_renderer) {
@@ -1144,6 +1220,180 @@ void Game::renderSunShadows(Renderer& r) {
     r.flushShadowBatch();
 }
 
+// --- demo recording / playback ----------------------------------------------------------
+// File layout: magic "ENCDEMO1" (8 bytes), map name (32 bytes, NUL padded), then frames of
+// { float t; float x, y, z; float yaw, pitch; int8 stance, slot; } (30 bytes) until EOF.
+static constexpr const char* kDemoMagic = "ENCDEMO1";
+
+std::string Game::demoDir() const {
+    return dataDir_ + "/demos";
+}
+
+bool Game::startRecording(const std::string& name) {
+    if (recActive_) stopRecording();
+    std::error_code ec;
+    fs::create_directories(demoDir(), ec);
+    std::string fname = name.empty() ? std::string() : name;
+    if (fname.empty()) {
+        std::time_t tt = std::time(nullptr);
+        char buf[64];
+        std::strftime(buf, sizeof(buf), "demo_%Y%m%d_%H%M%S", std::localtime(&tt));
+        fname = buf;
+    }
+    if (fname.size() < 4 || fname.substr(fname.size() - 4) != ".edm") fname += ".edm";
+    std::string path = demoDir() + "/" + fname;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { LOGW_C("game", "could not open demo file " + path); return false; }
+    char mapName[32] = {};
+    std::snprintf(mapName, sizeof(mapName), "%s", world_.currentMap().c_str());
+    std::fwrite(kDemoMagic, 1, 8, f);
+    std::fwrite(mapName, 1, 32, f);
+    recFile_ = f;
+    recActive_ = true;
+    recPath_ = path;
+    recFrames_ = 0;
+    recTimer_ = 0.0f;
+    recStart_ = now_;
+    LOGI_C("game", "recording demo " + path);
+    return true;
+}
+
+void Game::writeDemoFrame() {
+    if (!recActive_ || !recFile_) return;
+    // Frame times are relative to the moment recording started so playback can start at 0.
+    float hdr[7] = { now_ - recStart_, player_.pos.x, player_.pos.y, player_.pos.z, player_.yaw, player_.pitch, 0.0f };
+    int8_t tail[2] = { int8_t(player_.stance), int8_t(player_.activeSlot) };
+    std::fwrite(hdr, sizeof(float), 7, recFile_);
+    std::fwrite(tail, 1, 2, recFile_);
+    ++recFrames_;
+}
+
+bool Game::stopRecording() {
+    if (!recActive_) return false;
+    if (recFile_) { std::fclose(recFile_); recFile_ = nullptr; }
+    recActive_ = false;
+    LOGI_C("game", "demo recorded: " + recPath_ + " (" + std::to_string(recFrames_) + " frames)");
+    return true;
+}
+
+bool Game::loadDemo(const std::string& name, std::string& mapOut) {
+    demoFrames_.clear();
+    std::string fname = name;
+    if (fname.size() < 4 || fname.substr(fname.size() - 4) != ".edm") fname += ".edm";
+    std::string path = demoDir() + "/" + fname;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char magic[8] = {};
+    char mapName[32] = {};
+    if (std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, kDemoMagic, 8) != 0 ||
+        std::fread(mapName, 1, 32, f) != 32) {
+        std::fclose(f);
+        return false;
+    }
+    mapName[31] = 0;
+    mapOut = mapName;
+    float hdr[7];
+    while (std::fread(hdr, sizeof(float), 7, f) == 7) {
+        int8_t tail[2] = {0, 0};
+        if (std::fread(tail, 1, 2, f) != 2) break;
+        DemoFrame fr;
+        fr.t = hdr[0];
+        fr.pos = Vec3(hdr[1], hdr[2], hdr[3]);
+        fr.yaw = hdr[4];
+        fr.pitch = hdr[5];
+        fr.stance = tail[0];
+        fr.slot = tail[1];
+        demoFrames_.push_back(fr);
+    }
+    std::fclose(f);
+    return !demoFrames_.empty();
+}
+
+std::vector<std::string> Game::listDemos() const {
+    std::vector<std::string> out;
+    std::error_code ec;
+    if (!fs::exists(demoDir(), ec)) return out;
+    for (const auto& e : fs::directory_iterator(demoDir(), ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string n = e.path().filename().string();
+        if (n.size() >= 4 && n.substr(n.size() - 4) == ".edm") out.push_back(n);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void Game::applyDemoPose(const DemoFrame& f) {
+    player_.pos = f.pos;
+    player_.yaw = f.yaw;
+    player_.pitch = f.pitch;
+    player_.vel = Vec3(0);
+    if (f.stance >= 0 && f.stance <= 2) player_.stance = Stance(f.stance);
+}
+
+bool Game::startDemoPlayback(const std::string& name) {
+    if (recActive_) stopRecording();
+    if (demoPlaying_) stopDemoPlayback();
+    if (name.empty()) return false;
+    std::string mapName;
+    if (!loadDemo(name, mapName)) {
+        demoFrames_.clear();
+        return false;
+    }
+    if (!mapName.empty() && (!world_.loaded() || world_.currentMap() != mapName)) {
+        if (!startMap(mapName)) { demoFrames_.clear(); return false; }
+    }
+    // Optional map load above ended the old session (which clears the buffer list too),
+    // so re-read to be safe when a map was switched.
+    if (demoFrames_.empty() && !loadDemo(name, mapName)) return false;
+    demoName_ = name;
+    demoIdx_ = 0;
+    demoClock_ = 0.0f;
+    demoPlaying_ = true;
+    applyDemoPose(demoFrames_.front());
+    LOGI_C("game", "demo playback: " + name + " (" + std::to_string(demoFrames_.size()) + " frames)");
+    return true;
+}
+
+void Game::stopDemoPlayback() {
+    if (!demoPlaying_) return;
+    demoPlaying_ = false;
+    demoFrames_.clear();
+    demoIdx_ = 0;
+    demoClock_ = 0.0f;
+}
+
+void Game::updateDemoPlayback(float dt) {
+    if (demoFrames_.empty()) { stopDemoPlayback(); return; }
+    demoClock_ += dt;
+    // Frames stay sorted by t; advance the cursor to the frame at/after the playback clock.
+    size_t i = demoIdx_;
+    while (i + 1 < demoFrames_.size() && demoFrames_[i + 1].t <= demoClock_) ++i;
+    demoIdx_ = i;
+    if (demoClock_ >= demoFrames_.back().t) {
+        applyDemoPose(demoFrames_.back());
+        const std::string nm = demoName_;
+        stopDemoPlayback();
+        LOGI_C("game", "demo playback finished: " + nm);
+        return;
+    }
+    // Interpolate between frame i and i+1 for a smooth ghost camera.
+    if (i + 1 < demoFrames_.size()) {
+        const DemoFrame& a = demoFrames_[i];
+        const DemoFrame& b = demoFrames_[i + 1];
+        float span = std::max(1e-4f, b.t - a.t);
+        float k = clampf((demoClock_ - a.t) / span, 0.0f, 1.0f);
+        DemoFrame f = a;
+        f.pos = glm::mix(a.pos, b.pos, k);
+        f.yaw = lerpf(a.yaw, b.yaw, k);
+        f.pitch = lerpf(a.pitch, b.pitch, k);
+        // Take the stance from whichever frame is closer (discrete).
+        if (k > 0.5f) f.stance = b.stance;
+        applyDemoPose(f);
+    } else {
+        applyDemoPose(demoFrames_[i]);
+    }
+}
+
 void Game::logServerStatus() {
     LOGS_I("core", "status: uptime=" + std::to_string(int(now_)) + "s map=" +
             (world_.currentMap().empty() ? std::string("(none)") : world_.currentMap()) +
@@ -1167,7 +1417,7 @@ void Game::render() {
         Camera cam = player_.camera();
         r.setCamera(cam);
         r.setFog(Color::hex(world_.level().fogHex), world_.level().fogStart, world_.level().fogEnd);
-        r.setLightScale(world_.level().night ? 0.22f : 1.0f);
+        r.setLightScale(world_.level().night ? 0.22f : 1.0f);   // mat_fullbright overrides inside the renderer
         // The key light direction: high sun by day, a steep cold moon by night. It drives
         // both the diffuse term and the projected shadow geometry, so shadows move with it.
         if (world_.level().night) r.setLightDir(Vec3(0.22f, 0.78f, 0.58f));
@@ -1219,6 +1469,14 @@ void Game::render() {
             r.drawBox(g.pos + Vec3(0, 0.075f, 0), Vec3(0.035f), Color(0.16f, 0.16f, 0.14f));
             if (g.fuse < 1.2f && std::fmod(now_, 0.28f) < 0.14f)
                 r.drawBox(g.pos, Vec3(0.10f), Color(1.0f, 0.15f, 0.10f));
+        }
+        // fx_tracer: a short glowing streak behind every bullet in flight.
+        if (fxTracers_ && g_ballistics) {
+            for (const auto& pr : g_ballistics->projectiles()) {
+                if (pr.kind != ProjectileKind::Bullet) continue;
+                const Vec3 tail = pr.prevPos - glm::normalize(pr.vel + Vec3(1e-6f)) * 1.2f;
+                r.drawLine(tail, pr.pos, Color(1.0f, 0.82f, 0.42f, 0.85f));
+            }
         }
         particles_.renderDecals(r, cam, *g_textureManager);
         particles_.render3D(r, cam, *g_textureManager);
@@ -1409,6 +1667,13 @@ void Game::handleConsoleInput(Input& input) {
 
 void Game::handleInput(Input& input) {
     if (dedicated_) return;
+    // in_developer: log the raw mouse look deltas before anything consumes them.
+    if (inDev_) {
+        float dx = input.peekMouseDX(), dy = input.peekMouseDY();
+        if (std::abs(dx) > 0.0f || std::abs(dy) > 0.0f) {
+            LOGD_C("input", "mouse dx=" + std::to_string(dx) + " dy=" + std::to_string(dy));
+        }
+    }
     // The console swallows all game input while it is open (movement, fire, menu keys).
     handleConsoleInput(input);
     if (console_.fullOpen || console_.stripOpen) return;

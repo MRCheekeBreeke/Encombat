@@ -123,6 +123,8 @@ in vec2 vUV; in vec3 vNorm; in vec4 vTint; in vec3 vWorldPos;
 uniform sampler2D uTex; uniform bool uTextured;
 uniform vec3 uLightDir; uniform vec3 uLightColor; uniform vec3 uCamPos;
 uniform vec3 uFogColor; uniform vec2 uFogRange;
+uniform float uFogOn;       // mat_fog: 0 skips the fog blend
+uniform float uBumpMap;     // mat_bumpmap: 0 disables the light-space relief term
 uniform float uCard;
 uniform int uLightCount;
 uniform vec4 uLightPos[8];   // xyz = position, w = radius
@@ -149,7 +151,7 @@ void main(){
     float g0 = dot(texture(uTex, vUV).rgb, vec3(0.299, 0.587, 0.114));
     vec2 ldir = normalize(vec2(0.4, 0.3) - vec2(0.5));
     float g1 = dot(texture(uTex, vUV + ldir * (1.0 / 256.0)).rgb, vec3(0.299, 0.587, 0.114));
-    bump = (g0 - g1) * 2.6;
+    bump = (g0 - g1) * 2.6 * uBumpMap;
   }
   vec3 nb = normalize(n + vec3(0.9, 0.9, 0.25) * bump);
   float diff = max(dot(nb, normalize(uLightDir)), 0.0);
@@ -178,7 +180,7 @@ void main(){
   float fres = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
   col += fres * 0.08 * vTint.rgb;
   float fogT = clamp((length(uCamPos - vWorldPos) - uFogRange.x) / max(0.001, uFogRange.y - uFogRange.x), 0.0, 1.0);
-  col = mix(col, uFogColor, fogT);
+  col = mix(col, uFogColor, fogT * uFogOn);
   if (uNightGain > 0.5) {
     // NIR-weighted sensor response (leaves, fabric and skin reflect IR strongly), then an
     // intensifier stage: gain -> soft shoulder (no hard clipping) -> phosphor P43 curve.
@@ -361,6 +363,8 @@ bool Renderer::init(bool software) {
     glUseProgram(prog3D_);
     glUniform3f(u3d_.fogColor, fogColor_.r, fogColor_.g, fogColor_.b);
     glUniform2f(u3d_.fogRange, fogStart_, fogEnd_);
+    glUniform1f(u3d_.fogOn, fogEnabled_ ? 1.0f : 0.0f);
+    glUniform1f(u3d_.bumpMap, bumpMap_ ? 1.0f : 0.0f);
     glUniform3f(u3d_.lightColor, 1.0f, 1.0f, 1.0f);
     glGenVertexArrays(1, &vao_);
     glBindVertexArray(vao_);
@@ -403,6 +407,8 @@ void Renderer::resolveUniforms() {
         u3d_.fogRange = glGetUniformLocation(prog3D_, "uFogRange");
         u3d_.card = glGetUniformLocation(prog3D_, "uCard");
         u3d_.nightGain = glGetUniformLocation(prog3D_, "uNightGain");
+        u3d_.fogOn = glGetUniformLocation(prog3D_, "uFogOn");
+        u3d_.bumpMap = glGetUniformLocation(prog3D_, "uBumpMap");
         u3d_.lightCount = glGetUniformLocation(prog3D_, "uLightCount");
         for (int i = 0; i < kMaxPointLights; ++i) {
             std::string pn = "uLightPos[" + std::to_string(i) + "]";
@@ -2010,6 +2016,8 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
     const bool opaque = t.opaque;
     const float invFogSpan = 1.0f / (fogEnd_ - fogStart_);
     const float fogR = fogColor_.r * 255.0f, fogG = fogColor_.g * 255.0f, fogB = fogColor_.b * 255.0f;
+    const bool fogOn = fogEnabled_;                 // mat_fog
+    const bool relief = bumpMap_;                   // mat_bumpmap
     const float tR = t.tint.r, tG = t.tint.g, tB = t.tint.b, tA = t.tint.a;
     const int bxl = int(minx), bxr = int(maxx);
 
@@ -2077,6 +2085,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
                             int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
                             int ty = int(fv * th); if (ty >= th) ty = th - 1;
+                            if (picmipMask_) { tx &= ~picmipMask_; ty &= ~picmipMask_; }   // mat_picmip
                             const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
                             if (card && s[3] < 115) {
                                 // Foliage card: cut out the transparent texels (same rule as
@@ -2092,7 +2101,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                         // Fog from the linear eye depth (1/iw): one multiply-add instead of a
                         // divide plus two clamps in the common (closer than fogStart) case.
                         const float viewDist = ivIw(1.0f, iw);
-                        float fogT = (viewDist - fogStart_) * invFogSpan;
+                        float fogT = fogOn ? (viewDist - fogStart_) * invFogSpan : 0.0f;
                         if (fogT > 0.001f) {
                             if (fogT > 1.0f) fogT = 1.0f;
                             fr += (fogR - fr) * fogT;
@@ -2131,13 +2140,14 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                             float fv = v - float(int(v)); if (fv < 0.0f) fv += 1.0f;
                             int tx = int(fu * tw); if (tx >= tw) tx = tw - 1;
                             int ty = int(fv * th); if (ty >= th) ty = th - 1;
+                            if (picmipMask_) { tx &= ~picmipMask_; ty &= ~picmipMask_; }   // mat_picmip
                             const uint8_t* s = pix + (size_t(ty) * tw + tx) * 4;
                             sr = s[0]; sg = s[1]; sb = s[2]; sa = s[3] * (1.0f / 255.0f);
                             if (mask) { sr = sg = sb = 255.0f; }
                             // Light-space relief: brightness gradient toward the key light.
                             // Foliage cards are flat billboards — a bevel there only added a
                             // second texture fetch per leaf pixel for no visual gain.
-                            if (!card && !mask) {
+                            if (!card && !mask && relief) {
                                 int tx2 = tx + 1; if (tx2 >= tw) tx2 = 0;
                                 int ty2 = ty + 1; if (ty2 >= th) ty2 = 0;
                                 const uint8_t* s2 = pix + (size_t(ty2) * tw + tx2) * 4;
@@ -2150,7 +2160,7 @@ void Renderer::rasterizeTri(const SoftTri& t, int yFrom, int yTo) {
                         if (al <= 0.004f) { zbuf_[zi] = 1.0f; }
                         else {
                             const float viewDist = ivIw(1.0f, iw);
-                            float fogT = (viewDist - fogStart_) * invFogSpan;
+                            float fogT = fogOn ? (viewDist - fogStart_) * invFogSpan : 0.0f;
                             if (fogT > 1.0f) fogT = 1.0f;
                             const float lightB = card ? cardLight : light * (1.0f + bump * 0.42f);
                             float fr = sr * tR * lightB, fg = sg * tG * lightB, fb = sb * tB * lightB;
@@ -2318,6 +2328,32 @@ void Renderer::cpuTriangle(const Vec2& a, const Vec2& b, const Vec2& c, const Co
             fb_[i+3] = 255;
         }
     }
+}
+
+void Renderer::setFogEnabled(bool on) {
+    fogEnabled_ = on;
+    if (prog3D_) {
+        glUseProgram(prog3D_);
+        glUniform1f(u3d_.fogOn, on ? 1.0f : 0.0f);
+    }
+}
+
+void Renderer::setBumpMap(bool on) {
+    bumpMap_ = on;
+    if (prog3D_) {
+        glUseProgram(prog3D_);
+        glUniform1f(u3d_.bumpMap, on ? 1.0f : 0.0f);
+    }
+}
+
+void Renderer::setPicmip(int level) {
+    picmip_ = std::max(0, std::min(3, level));
+    picmipMask_ = (1 << picmip_) - 1;
+}
+
+void Renderer::setFullbright(bool on) {
+    fullbright_ = on;
+    lightScale_ = on ? 1.0f : rawLightScale_;
 }
 
 void Renderer::setNightVision(bool on) { nightVision_ = on; }

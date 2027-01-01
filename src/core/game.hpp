@@ -12,6 +12,7 @@
 #include "net.hpp"
 #include "audio.hpp"
 #include "log.hpp"
+#include <cstdio>
 
 namespace enc {
 
@@ -71,6 +72,24 @@ public:
     AudioEngine& audio() { return audio_; }
     bool fullscreenSetting() const { return settings_.fullscreen; }
     float sensitivitySetting() const { return settings_.sensitivity; }
+    bool debugInput() const { return inDev_; }
+    bool tracersEnabled() const { return fxTracers_; }
+    int netRate() const { return netRate_; }
+    NetServer& server() { return server_; }
+    // Demo recording / playback (rec / demo_list / demo_play / demo_stop): the player's
+    // pose is sampled at 30 Hz into data/demos/<name>.edm and can be replayed as a ghost
+    // camera path over the same level.
+    bool recording() const { return recActive_; }
+    const std::string& recordingPath() const { return recPath_; }
+    int recordedFrames() const { return recFrames_; }
+    bool demoPlaying() const { return demoPlaying_; }
+    const std::string& demoName() const { return demoName_; }
+    int demoFrameCount() const { return int(demoFrames_.size()); }
+    bool startRecording(const std::string& name = "");
+    bool stopRecording();
+    bool startDemoPlayback(const std::string& name);
+    void stopDemoPlayback();
+    std::vector<std::string> listDemos() const;
     Console& console() { return console_; }
     World& world() { return world_; }
     Player& player() { return player_; }
@@ -163,6 +182,28 @@ private:
     bool ambOn_ = true;
     float fxExplosionScale_ = 1.0f;
     float fxMuzzleLight_ = 1.0f;
+    bool fxTracers_ = true;              // fx_tracer
+    bool inDev_ = true;                  // in_developer
+    int netRate_ = 30;                   // net_rate (server state broadcast Hz)
+    float netTimer_ = 0.0f;
+    // ---- demo record / playback state ----
+    struct DemoFrame { float t = 0; Vec3 pos{0}; float yaw = 0, pitch = 0; int stance = 0, slot = 0; };
+    bool recActive_ = false;
+    FILE* recFile_ = nullptr;
+    std::string recPath_;
+    float recTimer_ = 0.0f;
+    float recStart_ = 0.0f;
+    int recFrames_ = 0;
+    bool demoPlaying_ = false;
+    std::string demoName_;
+    std::vector<DemoFrame> demoFrames_;
+    size_t demoIdx_ = 0;
+    float demoClock_ = 0.0f;
+    std::string demoDir() const;
+    void writeDemoFrame();
+    bool loadDemo(const std::string& name, std::string& mapOut);
+    void applyDemoPose(const DemoFrame& f);
+    void updateDemoPlayback(float dt);
     void saveSettings();
     void applyWindowSettings();
     void handleConsoleInput(Input& input);

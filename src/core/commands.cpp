@@ -278,9 +278,16 @@ void Game::registerCommands() {
         else player_.stance = Stance::Stand;
         return "stance " + a[0];
     });
-    C("god", "god — бессмертие", [&](auto&) { god_ = !god_; return god_ ? "god ON" : "god OFF"; });
-    C("noclip", "noclip — полёт (W/S — по взгляду, Space — вверх, Ctrl — вниз, Shift — ускорение)",
-      [&](auto&) {
+    C("god", "god — бессмертие (требует sv_cheats 1)", [&](auto&) {
+        if (console_.hasCvar("sv_cheats") && console_.cvarValue("sv_cheats") == "0")
+            return std::string("sv_cheats is 0 — cheats disabled");
+        god_ = !god_;
+        return std::string(god_ ? "god ON" : "god OFF");
+    });
+    C("noclip", "noclip — полёт (W/S — по взгляду, Space — вверх, Ctrl — вниз, Shift — ускорение; требует sv_cheats 1)",
+      [&](auto&) -> std::string {
+          if (console_.hasCvar("sv_cheats") && console_.cvarValue("sv_cheats") == "0")
+              return std::string("sv_cheats is 0 — cheats disabled");
           noclip_ = !noclip_;
           player_.noclip = noclip_;
           if (noclip_) { player_.vel = Vec3(0); player_.stance = Stance::Stand; }
@@ -540,9 +547,12 @@ void Game::registerCommands() {
     // =====================================================================================
     // Renderer / video / input
     // =====================================================================================
-    C("screenshot", "screenshot <path.png> — скриншот", [&](const std::vector<std::string>& a) -> std::string {
+    C("screenshot", "screenshot [path.png] — скриншот (по умолчанию в fs_shots)", [&](const std::vector<std::string>& a) -> std::string {
         if (!g_renderer) return "no renderer";
-        std::string p = a.empty() ? (dataDir_ + "/screenshot.png") : a[0];
+        // fs_shots: directory the default screenshot name goes into.
+        std::string shotsDir = console_.cvarValue("fs_shots");
+        if (shotsDir.empty()) shotsDir = "shots";
+        std::string p = a.empty() ? (dataDir_ + "/" + shotsDir + "/screenshot.png") : a[0];
         bool ok = g_renderer->screenshot(p);
         if (ok) LOGI_C("render", "screenshot saved to " + p);
         return ok ? "saved " + p : std::string("failed");
@@ -691,12 +701,18 @@ void Game::registerCommands() {
     // =====================================================================================
     // Networking
     // =====================================================================================
-    C("sv_start", "sv_start [port] — запустить сервер", [&](auto& a) {
-        return server_.start(uint16_t(argI(a,0,27015))) ? "server started" : "server start failed";
+    C("sv_start", "sv_start [port] — запустить сервер (по умолчанию sv_port)", [&](auto& a) {
+        int port = argI(a, 0, 0);
+        if (port <= 0) { try { port = std::stoi(console_.cvarValue("sv_port")); } catch (...) { port = 27015; } }
+        // sv_maxclients / net_timeout are read at start so a server session honours them.
+        if (console_.hasCvar("sv_maxclients")) { try { server_.setMaxClients(std::stoi(console_.cvarValue("sv_maxclients"))); } catch (...) {} }
+        if (console_.hasCvar("net_timeout")) { try { server_.setTimeout(std::stof(console_.cvarValue("net_timeout"))); } catch (...) {} }
+        return server_.start(uint16_t(port)) ? "server started" : "server start failed";
     });
     C("sv_stop", "sv_stop — остановить сервер", [&](auto&) { server_.stop(); return "server stopped"; });
     C("sv_status", "sv_status — статус сервера", [&](auto&) {
-        return "sv clients=" + std::to_string(server_.clientCount()) +
+        return "sv clients=" + std::to_string(server_.clientCount()) + "/" + std::to_string(server_.maxClients()) +
+               " refused=" + std::to_string(server_.refusedCount()) +
                " port=" + std::to_string(server_.port()) +
                " map=" + world_.currentMap() + " bodies=" + std::to_string(g_physics ? g_physics->bodyCount() : 0) +
                " source=" + (dedicated_ ? std::string("server") : std::string("client"));
@@ -1007,7 +1023,7 @@ void Game::registerCommands() {
     CV("mat_bumpmap", "1", "рельеф (0/1)", 0, 1, true);
     CV("mat_picmip", "0", "понижение текстур 0..3", 0, 3, true);
     CV("mat_fog", "1", "туман (0/1)", 0, 1, true);
-    CV("fs_assets", "data/encombat.epk", "файл ассетов");
+    CV("fs_assets", "assets.epk", "файл ассетов (относительно каталога данных)");
     CV("fs_logfile", "encombat.log", "файл журнала");
     CV("fs_shots", "shots", "каталог скриншотов");
     CV("snd_volume", "1.0", "громкость 0..1", 0, 1, true);
@@ -1055,6 +1071,33 @@ void Game::registerCommands() {
         if (name == "r_shadows") sunShadow_ = value != "0";
         // r_models 0 hides scenery/body models (debug view of raw collision boxes).
         if (name == "r_models" && g_renderer) g_renderer->setModelsVisible(value != "0");
+        // developer: verbose (debug) log level while on, info otherwise.
+        if (name == "developer") Log::setLevel(value != "0" ? Log::Level::Debug : Log::Level::Info);
+        // cl_consolefilter: hide DEBUG/TRACE mirrors from the transcript.
+        if (name == "cl_consolefilter") console_.hideDebug = value != "0";
+        // Server limits take effect on a running server immediately.
+        if (name == "net_timeout") { try { server_.setTimeout(std::stof(value)); } catch (...) {} }
+        if (name == "sv_maxclients") { try { server_.setMaxClients(std::stoi(value)); } catch (...) {} }
+        if (name == "net_maxpacket") { try { server_.setMaxPacket(size_t(std::stoul(value))); } catch (...) {} }
+        // r_software / fs_assets / fs_logfile are startup options: persist the choice in
+        // config.ini so the next launch honours it.
+        if (name == "r_software" || name == "fs_assets" || name == "fs_logfile") {
+            Config cfg; cfg.load(configPath_);
+            if (name == "r_software") cfg.set("video", "renderer", value != "0" ? "software" : "gl");
+            else if (name == "fs_assets") cfg.set("fs", "assets", value);
+            else cfg.set("log", "file", value);
+            if (cfg.save(configPath_)) LOGI_C("config", name + " = " + value + " saved (applies on next start)");
+            else LOGW_C("config", "could not save " + configPath_);
+        }
+        // input_sensitivity <-> cl_sensitivity <-> sensitivity: one persisted mouse
+        // sensitivity knob, echoed across the three cvar names.
+        if (!inCvarChange) {
+            inCvarChange = true;
+            if (name == "input_sensitivity") { console_.setCvar("sensitivity", value, true); console_.setCvar("cl_sensitivity", value, true); }
+            else if (name == "sensitivity") { console_.setCvar("input_sensitivity", value, true); console_.setCvar("cl_sensitivity", value, true); }
+            else if (name == "cl_sensitivity") { console_.setCvar("sensitivity", value, true); console_.setCvar("input_sensitivity", value, true); }
+            inCvarChange = false;
+        }
         // Everything else is read back by applyCvars() (gravity, volume, sens, gamma, fov...).
         applyCvars();
     };
@@ -1710,12 +1753,54 @@ void Game::registerCommands() {
     C("sleep", "sleep <sec> — приостановить обработку скриптов (виртуально)", [&](auto& a) -> std::string {
         return "sleep " + fmtF(clampf(argF(a, 0, 0.0f), 0.0f, 10.0f), 2) + "s (virtual)";
     });
-    C("rec", "rec <on|off> — начать/остановить запись демо-потока (заглушка)", [&](auto& a) -> std::string {
-        static bool rec = false;
-        if (!a.empty()) rec = truthy(a[0]);
-        return rec ? "recording (stub)" : "not recording";
+    C("rec", "rec [on|off|имя] — запись демо (поза игрока 30 Гц в data/demos/*.edm)", [&](auto& a) -> std::string {
+        std::string arg = a.empty() ? std::string() : lower(a[0]);
+        bool start = true;
+        std::string name;
+        if (!a.empty()) {
+            if (arg == "off" || arg == "0" || arg == "stop" || arg == "false" || arg == "no")
+                start = false;
+            else if (arg == "on" || arg == "1" || arg == "start" || arg == "true" || arg == "yes")
+                start = true;
+            else { start = true; name = a[0]; }
+        } else {
+            start = !recActive_;
+        }
+        if (!start) {
+            if (!recActive_) return std::string("not recording");
+            int n = recFrames_;
+            std::string path = recPath_;
+            stopRecording();
+            return "recording stopped: " + path + " (" + std::to_string(n) + " frames)";
+        }
+        if (recActive_) return std::string("already recording: ") + recPath_;
+        if (!startRecording(name)) return std::string("could not start recording");
+        return "recording to " + recPath_;
     });
-    C("demo_list", "demo_list — список демо-файлов (заглушка)", [](auto&) { return std::string("no demos recorded"); });
+    C("demo_list", "demo_list — список записанных демо (data/demos)", [&](auto&) -> std::string {
+        auto demos = listDemos();
+        if (demos.empty()) return std::string("no demos recorded");
+        std::string s;
+        for (auto& d : demos) {
+            std::error_code ec;
+            s += d;
+            auto bytes = fs::file_size(dataDir_ + "/demos/" + d, ec);
+            if (!ec) s += "  " + std::to_string(bytes) + " B";
+            s += "\n";
+        }
+        return s;
+    });
+    C("demo_play", "demo_play <имя> — воспроизвести демо (при необходимости загружает карту)", [&](auto& a) -> std::string {
+        if (a.empty()) return std::string("usage: demo_play <name>");
+        if (!startDemoPlayback(a[0])) return "demo not found or empty: " + a[0];
+        return "playing demo " + demoName() + " (" + std::to_string(demoFrameCount()) + " frames)";
+    });
+    C("demo_stop", "demo_stop — остановить воспроизведение/запись демо", [&](auto&) -> std::string {
+        bool did = false;
+        if (demoPlaying()) { stopDemoPlayback(); did = true; }
+        if (recording()) { stopRecording(); did = true; }
+        return did ? "demo stopped" : "nothing to stop";
+    });
     C("lan_status", "lan_status — состояние сети (локальная сессия)", [&](auto&) -> std::string {
         return std::string("net: ") + (dedicated_ ? "dedicated" : "listen/client") + " local";
     });

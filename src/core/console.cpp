@@ -197,6 +197,7 @@ void Console::pushLog(const std::string& fullLogLine) {
     if (ll == "error") { kind = 3; c = kColError; }
     else if (ll == "warn") { kind = 2; c = kColWarn; }
     else if (ll == "debug" || ll == "trace") { kind = 5; c = kColDbg; }
+    if (hideDebug && (ll == "debug" || ll == "trace")) return;   // cl_consolefilter
     if (kind == 2 || kind == 3) { unreadAlerts += fullOpen ? 0 : 1; }
     if (!filterCategory.empty() && lower(category) != lower(filterCategory)) return;
     ConsoleLine ln;

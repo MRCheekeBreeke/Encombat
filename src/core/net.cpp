@@ -24,6 +24,12 @@
 
 namespace enc {
 
+// Monotonic seconds for client timeout bookkeeping.
+static float nowSec() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+}
+
 bool UdpSocket::open(uint16_t port, bool broadcast) {
     netInit();
     fd_ = int(::socket(AF_INET, SOCK_DGRAM, 0));
@@ -137,11 +143,18 @@ void NetServer::pump() {
             continue;
         }
         int cid = -1;
-        for (auto& c : clients_) if (c.host == host && c.port == port) { cid = c.id; break; }
+        for (auto& c : clients_) if (c.host == host && c.port == port) { cid = c.id; c.lastSeen = nowSec(); break; }
         if (p.type == PacketType::Connect) {
             if (cid < 0) {
+                // sv_maxclients: refuse new connections once the server is full.
+                if (int(clients_.size()) >= maxClients_) {
+                    ++refused_;
+                    LOGW_C("net", "refused " + host + ":" + std::to_string(port) + " (server full: " +
+                           std::to_string(clients_.size()) + "/" + std::to_string(maxClients_) + ")");
+                    continue;
+                }
                 cid = nextId_++;
-                clients_.push_back({host, port, cid, 0});
+                clients_.push_back({host, port, cid, nowSec()});
             }
             std::vector<uint8_t> payload = {uint8_t(cid)};
             reply(PacketType::Accept, payload);
@@ -158,14 +171,27 @@ void NetServer::pump() {
 }
 
 void NetServer::broadcastState(const std::vector<NetPlayerState>& states) {
+    ++broadcasts_;
+    // net_timeout: drop clients that have not been heard from for too long.
+    {
+        const float now = nowSec();
+        clients_.erase(std::remove_if(clients_.begin(), clients_.end(),
+            [&](const Client& c) { return now - c.lastSeen > timeout_; }), clients_.end());
+    }
     Packet p; p.type = PacketType::State; p.seq = ++seq_;
-    uint32_t n = uint32_t(states.size());
-    p.payload.push_back(uint8_t(n));
+    size_t count = 0;
+    p.payload.push_back(0);   // patched with the number of states that fit
     for (auto& s : states) {
+        // net_maxpacket: stop adding states once the packet would exceed the limit
+        // (13 bytes of ENC1 header + payload).
+        if (13 + p.payload.size() + sizeof(NetPlayerState) > maxPacket_ && count > 0) break;
         const uint8_t* b = (const uint8_t*)&s;
         p.payload.insert(p.payload.end(), b, b + sizeof(NetPlayerState));
+        ++count;
     }
+    p.payload[0] = uint8_t(count);
     auto wire = encode(p);
+    lastBroadcastBytes_ = wire.size();
     for (auto& c : clients_) sock_.send(wire.data(), wire.size(), c.host, c.port);
 }
 

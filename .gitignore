@@ -4,8 +4,11 @@ build_*/
 *.o
 *.d
 
-# runtime logs & generated screenshots / audio dumps
-data/encombat.log
+# runtime logs, per-user settings, recorded demos & generated screenshots / audio dumps
+data/*.log
+data/*.log.previous
+data/config.ini
+data/demos/
 data/shots/
 
 # Python bytecode
@@ -14,4 +17,3 @@ __pycache__/
 
 # local cross-build dir
 build-win64/
-data/encombat.log.previous

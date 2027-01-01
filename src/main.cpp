@@ -160,6 +160,13 @@ int runClientApp(const LaunchArgs& a) {
             win.swapBuffers();
         }
         win.input().endFrame();
+        // r_vsync on the software path: the GL swap interval does not exist here, so the
+        // loop paces itself to the display rate (60 Hz) instead of spinning at 100 % CPU.
+        if (software && win.vsync()) {
+            auto frameEnd = now + std::chrono::microseconds(16667);
+            auto after = std::chrono::steady_clock::now();
+            if (after < frameEnd) std::this_thread::sleep_until(frameEnd);
+        }
     }
     LOGC_I("core", "main loop exited");
     enc::stopAudioOutput();

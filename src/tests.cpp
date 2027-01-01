@@ -905,6 +905,60 @@ int main(int argc, char** argv) {
         check(c.execute("script").find("usage:") != std::string::npos, "script without argument prints usage");
         c.execute("r_fullscreen 1");
         check(game.fullscreenSetting(), "r_fullscreen updates the window settings");
+        // --- material / renderer cvars ---
+        c.execute("mat_fog 0");
+        check(!enc::g_renderer->fogEnabled(), "mat_fog 0 disables fog in the renderer");
+        c.execute("mat_fog 1");
+        check(enc::g_renderer->fogEnabled(), "mat_fog 1 restores fog");
+        c.execute("mat_bumpmap 0");
+        check(!enc::g_renderer->bumpMap(), "mat_bumpmap 0 disables relief shading");
+        c.execute("mat_bumpmap 1");
+        c.execute("mat_picmip 2");
+        check(enc::g_renderer->picmip() == 2, "mat_picmip reaches the renderer");
+        c.execute("mat_picmip 0");
+        c.execute("mat_fullbright 1");
+        check(enc::g_renderer->fullbright(), "mat_fullbright 1 turns fullbright on");
+        c.execute("mat_fullbright 0");
+        check(!enc::g_renderer->fullbright(), "mat_fullbright 0 restores lighting");
+        c.execute("fx_tracer 0");
+        check(!game.tracersEnabled(), "fx_tracer 0 disables bullet tracers");
+        c.execute("fx_tracer 1");
+        check(game.tracersEnabled(), "fx_tracer 1 enables bullet tracers");
+        c.execute("r_vsync 0");
+        check(c.cvarValue("r_vsync") == "0", "r_vsync 0 is stored");
+        c.execute("r_vsync 1");
+        c.execute("developer 0");
+        check(enc::Log::level() == enc::Log::Level::Info, "developer 0 switches logging to info");
+        c.execute("developer 1");
+        check(enc::Log::level() == enc::Log::Level::Debug, "developer 1 switches logging to debug");
+        c.execute("in_developer 0");
+        check(!game.debugInput(), "in_developer 0 disables input diagnostics");
+        c.execute("in_developer 1");
+        check(game.debugInput(), "in_developer 1 enables input diagnostics");
+        c.execute("input_sensitivity 2");
+        check(std::abs(game.sensitivitySetting() - 2.0f) < 1e-3f && c.cvarValue("sensitivity") == "2",
+              "input_sensitivity mirrors into sensitivity");
+        c.execute("input_sensitivity 1");
+        c.execute("cl_consolefilter 1");
+        check(c.hideDebug, "cl_consolefilter 1 hides debug log lines");
+        c.execute("cl_consolefilter 0");
+        check(!c.hideDebug, "cl_consolefilter 0 shows debug log lines again");
+        c.execute("net_rate 60");
+        check(game.netRate() == 60, "net_rate reaches the game server broadcast");
+        c.execute("net_rate 30");
+        c.execute("sv_cheats 0");
+        check(c.execute("god").find("sv_cheats is 0") != std::string::npos, "sv_cheats 0 locks god mode");
+        check(c.execute("noclip").find("sv_cheats is 0") != std::string::npos, "sv_cheats 0 locks noclip");
+        c.execute("sv_cheats 1");
+        check(c.execute("god") == "god ON", "sv_cheats 1 allows god mode");
+        c.execute("god");
+        check(c.execute("fs_assets") == "assets.epk", "fs_assets is the archive file name");
+        // Server limits applied live before a session starts.
+        c.execute("net_maxpacket 900");
+        check(game.server().maxPacket() == 900, "net_maxpacket reaches the server");
+        game.server().broadcastState({});
+        check(game.server().broadcastCount() == 1, "NetServer counts state broadcasts");
+        c.execute("net_maxpacket 1400");
         c.execute("r_fullscreen 0");
         check(c.execute("status").find("source=client") != std::string::npos, "status identifies client source");
         check(c.execute("ent_count").find("bodies=") != std::string::npos, "ent_count works");
@@ -971,6 +1025,38 @@ int main(int argc, char** argv) {
         check(c.scrollBack > 0, "scrollback moves up");
         c.scrollLines(-100000);
         check(c.scrollBack == 0, "scrollback clamps at bottom");
+    }
+
+    // 12e. Demo recording + playback (rec / demo_list / demo_play / demo_stop)
+    {
+        auto& c = game.console();
+        game.startMap("proving_ground");
+        c.execute("rec demo_selftest");
+        check(game.recording(), "rec starts a demo recording");
+        // Walk forward for one second so the demo holds a real motion path.
+        game.input().pressKey(enc::Key::W);
+        for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
+        game.input().releaseKey(enc::Key::W);
+        check(game.recordedFrames() >= 25, "demo recorder samples the player at ~30 Hz");
+        check(c.execute("rec off").find("recording stopped") != std::string::npos, "rec off stops the recording");
+        check(!game.recording(), "recording flag cleared");
+        auto demos = game.listDemos();
+        check(std::find(demos.begin(), demos.end(), "demo_selftest.edm") != demos.end(), "demo file is listed");
+        check(c.execute("demo_list").find("demo_selftest.edm") != std::string::npos, "demo_list shows the new demo");
+        // Move somewhere else, then replay: playback must pull the player onto the path.
+        game.player().pos = enc::Vec3(40.0f, 5.0f, 40.0f);
+        game.player().yaw = 2.5f;
+        check(c.execute("demo_play demo_selftest").find("playing demo") != std::string::npos, "demo_play starts playback");
+        check(game.demoPlaying() && game.demoFrameCount() >= 25, "playback loaded the recorded frames");
+        for (int i = 0; i < 20; ++i) game.tick(1.0f / 60.0f);
+        check(glm::length(game.player().pos - enc::Vec3(40.0f, 5.0f, 40.0f)) > 0.2f,
+              "playback moves the camera along the demo path");
+        check(c.execute("demo_stop") == "demo stopped", "demo_stop stops playback");
+        check(!game.demoPlaying(), "playback stopped");
+        check(c.execute("demo_play nope").find("not found") != std::string::npos, "demo_play reports missing demos");
+        // Cleanup: the self-test demo is not a shipped asset.
+        std::error_code ec;
+        fs::remove(args.dataDir + "/demos/demo_selftest.edm", ec);
     }
 
     // Console screenshots: styled transcript, caret + selection, scrollback

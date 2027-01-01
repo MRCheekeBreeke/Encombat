@@ -18,6 +18,11 @@ public:
     void destroy();
     bool pollEvents();
     void swapBuffers();
+    // r_vsync: request a swap interval of 1 (on) / 0 (off) from the GL context when the
+    // platform exposes it; the software presentation path uses the same flag to pace
+    // itself to the monitor rate in the main loop.
+    void setVSync(bool on);
+    bool vsync() const { return vsync_; }
     void setTitle(const std::string& t);
     void setMouseCaptured(bool captured);
     bool mouseCaptured() const { return captured_; }
@@ -52,6 +57,7 @@ public:
     int w_ = 1280, h_ = 720;
 private:
     bool software_ = false;
+    bool vsync_ = true;
     bool cursorHidden_ = false;
     bool cursorWanted_ = true;
     std::vector<uint8_t> scratch_;   // BGRA staging buffer for GDI blits

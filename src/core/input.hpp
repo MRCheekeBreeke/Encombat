@@ -40,6 +40,10 @@ public:
     float mouseY() const { return mouseY_; }
     float mouseDX() { float v = mouseDX_; mouseDX_ = 0; return v; }
     float mouseDY() { float v = mouseDY_; mouseDY_ = 0; return v; }
+    // Non-consuming read (in_developer input diagnostics): the real delta is still
+    // available to the player look code afterwards.
+    float peekMouseDX() const { return mouseDX_; }
+    float peekMouseDY() const { return mouseDY_; }
 
     // Mouse wheel: accumulated notches (positive = wheel up / scrollback).
     void addWheel(float delta) { wheel_ += delta; }

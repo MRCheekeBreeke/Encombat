@@ -222,14 +222,38 @@ phys_cone/phys_rain`.
   `music_volume`, `sfx_volume`, `music_pause`, `sound_list`, `sound_pitch`, `sound_at_me`,
   `commands`, `nick`, `color`, `history`, `repeat`, `debug_fps`, `teleport_to`, `map_info`,
   `map_list`, `ambient`, `time`, `timestamp`, `uptime`, `relocate_props`, `respawn_all`,
-  `sin/cos/tan/sqrt/abs/min/max/clamp/lerp/rand`, `sleep`, `rec`, `demo_list`, `lan_status`,
-  `ping_me`.
+  `sin/cos/tan/sqrt/abs/min/max/clamp/lerp/rand`, `sleep`, `rec`, `demo_list`, `demo_play`,
+  `demo_stop`, `lan_status`, `ping_me`.
 
-**Cvar-ы (90+).** `r_*` (fov, quality, vsync, fullscreen, vignette…), `cl_*`
-(sensitivity, fov, crosshair…), `sv_*` (gravity, cheats, port, maxclients…), `bot_*`,
-`phys_*`, `net_*`, `ai_*`, `fx_*`, `mat_*`, `snd_*`, `fs_*`. Читаются/пишутся прямо в
-консоли: `sv_gravity`, `sv_gravity 500`, `sv_gravity +`/`-`, `clamp` по диапазону.
-Синтаксис как в Source: `;` разделяет команды в одной строке, кавычки группируют слова.
+**Демо (`rec` / `demo_list` / `demo_play` / `demo_stop`).** `rec [on|off|имя]` пишет позу
+игрока (позиция, yaw/pitch, стойка, слот) с частотой 30 Гц в `data/demos/<имя>.edm`
+(формат `ENCDEMO1` + имя карты + 30-байтные кадры), `rec off` закрывает файл,
+`demo_list` перечисляет записи, `demo_play <имя>` загружает нужную карту (если она не
+текущая) и ведёт камеру по записанной траектории с интерполяцией, `demo_stop`
+останавливает воспроизведение/запись. Запись сама останавливается при смене карты и
+выходе.
+
+**Cvar-ы (104).** `r_*` (fov, quality, vsync, fullscreen, vignette…), `cl_*`
+(sensitivity, fov, crosshair, consolefilter…), `sv_*` (gravity, cheats, port, maxclients,
+timeout…), `bot_*`, `phys_*`, `net_*` (rate/maxpacket/timeout/interp/compress), `ai_*`,
+`fx_*` (включая `fx_tracer`), `mat_*` (fog/bumpmap/picmip/fullbright), `snd_*`, `fs_*`
+(`fs_assets`, `fs_logfile`, `fs_shots`). Читаются/пишутся прямо в консоли: `sv_gravity`,
+`sv_gravity 500`, `sv_gravity +`/`-`, `clamp` по диапазону. Синтаксис как в Source: `;`
+разделяет команды в одной строке, кавычки группируют слова.
+
+Что реально подключено к движку (проверено тестами): `mat_fog`/`mat_bumpmap`/`mat_picmip`/
+`mat_fullbright` → рендерер (туман, рельефное затенение, выборка текселей, полная
+яркость), `fx_tracer` → трассеры пуль в полёте, `r_vsync` → интервал обмена GL-буфера
+и пейсер 60 Гц для программного рендерера, `r_software`/`fs_assets`/`fs_logfile` →
+сохраняются в `config.ini` и применяются при следующем запуске (`fs_logfile` — как
+`[log] file`, `fs_assets` — как имя архива), `developer` → уровень журнала
+(debug/info), `in_developer` → отладочный лог движений мыши, `cl_consolefilter` →
+скрывает DEBUG/TRACE-строки в консоли, `net_rate` → период серверной рассылки
+состояний, `net_maxpacket`/`sv_maxclients`/`net_timeout` → ограничения сервера,
+`sv_cheats` → блокировка `god`/`noclip` при 0, `input_sensitivity` ↔
+`cl_sensitivity` ↔ `sensitivity` → одна чувствительность мыши. Не подключены (нет
+соответствующих подсистем): `bot_*`, `ai_*`, `sv_bots/fraglimit/timelimit/friendlyfire/
+lan/allowconsole`, `coop`, `cl_teamchat`, `net_interp`, `net_compress`, `testmode`.
 
 ## Карты и рельеф
 

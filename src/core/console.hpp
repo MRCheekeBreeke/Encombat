@@ -68,6 +68,9 @@ public:
     bool echoToStdout = false;
     // cl_consolecolor: colour output lines by severity (off = monochrome transcript).
     bool colorByLevel = true;
+    // cl_consolefilter: hide DEBUG/TRACE log lines from the transcript (steady-state log
+    // mirrors stay readable without the per-frame diagnostics).
+    bool hideDebug = false;
     std::vector<std::string> commandNames() const;
     std::string help(const std::string& name) const;
     static std::vector<std::string> tokenize(const std::string& line);   // quote-aware split
