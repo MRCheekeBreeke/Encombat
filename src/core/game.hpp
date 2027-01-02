@@ -49,6 +49,13 @@ public:
     // `seconds` > 0 shows the loading screen for that long before the world is swapped in
     // (0 loads immediately: tests and console commands).
     void requestMap(const std::string& name, float seconds = 0.6f);
+    // Start the Special Operations survival mode: the town map in survival mode. The mode
+    // is remembered in gameMode_ so the rest of the game (HUD, scripts, tests) can tell.
+    void startSurvival();
+    // Game mode of the current/next level (SpecOps plate: survival / ops / zombies).
+    GameMode gameMode() const { return gameMode_; }
+    void setGameMode(GameMode m) { gameMode_ = m; }
+    bool survival() const { return gameMode_ == GameMode::Survival && inGame_; }
     // Which mode submenu the current (or next) level was launched from; leaving a map to
     // the menu returns there instead of the splash screen.
     void setReturnScreen(MenuScreen s) { returnScreen_ = s; }
@@ -179,6 +186,7 @@ private:
     void endMapSession();
     bool wasInGameQuiet() const;
     MenuScreen returnScreen_ = MenuScreen::Splash;   // which mode menu started the current level
+    GameMode gameMode_ = GameMode::Ops;              // mode of the current/next level
     bool paused_ = false;
     float pauseShownAt_ = 0.0f;
     float occTimer_ = 0.0f;

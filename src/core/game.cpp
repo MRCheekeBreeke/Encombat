@@ -705,11 +705,19 @@ void Game::requestMap(const std::string& name, float seconds) {
     loadTotal_ = seconds > 0.001f ? seconds : 0.001f;
     loadRemain_ = seconds;
     loadProgress_ = 1.0f - clampf(loadRemain_ / loadTotal_, 0.0f, 1.0f);
-    menus_.showLoading(name);
+    menus_.showLoading(name, *g_textureManager);
     menus_.setLoadingProgress(loadProgress_);
     if (g_window) g_window->setMouseCaptured(false);
     audio_.stopMusic();
     if (seconds <= 0.001f) finishMapLoad();
+}
+
+// Special Operations -> Survival: the arab_town map (the survival playground) through the
+// normal loading screen. The map is the only survival map for now; it carries the enemy
+// entry points along its edges (level v7 spawn sets).
+void Game::startSurvival() {
+    gameMode_ = GameMode::Survival;
+    requestMap("arab_town", 0.6f);
 }
 
 void Game::finishMapLoad() {

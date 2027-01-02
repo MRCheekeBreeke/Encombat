@@ -72,7 +72,12 @@ struct Level {
     std::vector<LevelDeco> decos;
     std::vector<LevelProp> props;
     std::vector<LevelWeapon> weapons;
-    std::vector<SpawnPoint> spawns;
+    std::vector<SpawnPoint> spawns;        // coop / default player spawns (spawn 0 = map start)
+    // Spawn sets (v7): a survival map carries its own enemy entry points (spread along the
+    // map edges so waves arrive from outside) and multiplayer player spawns (one per corner).
+    // They live in the level file next to the geometry: the engine spawns, the map decides where.
+    std::vector<SpawnPoint> enemySpawns;
+    std::vector<SpawnPoint> playerSpawns;
     std::vector<Target> targets;
     // Playable area (footprint of the solid geometry, excluding invisible boundary walls
     // and decorative scenery). Used for minimap bounds and physics limits.
@@ -119,6 +124,10 @@ public:
     std::vector<std::string> availableMaps(const std::string& dataDir) const;
     Vec3 spawnPos(int index = 0) const;
     float spawnYaw(int index = 0) const;
+    // Spawn sets (v7): the enemy entry points (survival: along the map edge) and the
+    // multiplayer player spawns (one per corner). Empty on maps that do not declare them.
+    const std::vector<SpawnPoint>& enemySpawns() const { return level_.enemySpawns; }
+    const std::vector<SpawnPoint>& playerSpawns() const { return level_.playerSpawns; }
     // Cached cast-shadow silhouettes for the scenery (trees, bushes, lamps, towers): built
     // once per map from the model's opaque triangles, drawn every frame in the shadow batch.
     // `entry[i]` belongs to level_.decos[i]; `sunKey` is the quantised key-light direction.

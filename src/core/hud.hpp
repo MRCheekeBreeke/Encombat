@@ -18,6 +18,11 @@ public:
     void setCrosshair(bool on) { crosshair_ = on; }
     float scale() const { return scale_; }
     bool crosshair() const { return crosshair_; }
+    // Compass bearing math, exposed for tests: the HUD strip shows `heading` degrees at its
+    // centre marker and a cardinal label `name` at horizontal offset `offsetX` from it.
+    // yaw 0 = north (-Z); turning right decreases yaw, so the heading is -yaw.
+    struct CompassMark { float heading; int index; const char* name; float diff; };
+    static CompassMark compassMark(float yawRad, int i);
 private:
     float lastHit_ = -100;
     std::string msg_;

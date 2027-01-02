@@ -85,7 +85,7 @@ tools/
    `tex/palm_trunk.etx`), `dome_big` (купол-зеллидж `tex/zellige_dome.etx`, барабан
    `tex/stucco_white.etx`, шпиль `tex/metal.etx`), `minaret`, `arch_gate`, `sat_dish`,
    `antenna`, `utility_pole`, `ac_unit`, `jeep`, `pallet`, `crate_stack`.
-10. **Уровни `.elvl` v6**: 7 карт (`proving_ground`, `night_proving_ground`,
+10. **Уровни `.elvl` v7**: 7 карт (`proving_ground`, `night_proving_ground`,
     `city_block`, `forest_mountain`, `winter_base`, `arab_town`, `snd_test`); `level_meta`
     задаёт небо, `fog_start/fog_end`:
 
@@ -116,7 +116,7 @@ tools/
     Печатает `packed N resources -> …/assets.epk <байт>` и словарь `levels` со счётчиками
     (число боксов/пропсов/террейн/декор) — эти же счётчики видно в логе загрузки карт.
 12. Раскладывает `maps/*.elvl` отдельными файлами в `data/maps/` (рядом с архивом).
-    Также `data/scripts/*.lua` и `data/fonts/*.ttf`, `data/art/*` остаются «россыпью»
+    Также `data/scripts/*.lua` и `data/fonts/*.ttf`, `data/art/*` (включая `loading_<карта>.png` — фоны экрана загрузки для всех 7 карт) остаются «россыпью»
     (шрифты и арт — внешние входы, не генерируются).
 
 Ожидаемый вывод (последние строки):
@@ -251,5 +251,5 @@ KU100, University of York, Apache-2.0). Инструмент: читает ле�
    `weapons defined: 76` (ассерт), без `missing texture source`.
 2. `git status data/` — перегенерированный `assets.epk` ~20.9 МБ и `maps/*.elvl`; если
    менялись только тексты — не перегенерируйте архив зря (см. `git checkout -- data`).
-3. `make test` → `488/488 checks passed` (в частности `load map snd_test`, HRTF, оружие,
+3. `make test` → `522/522 checks passed` (в частности `load map snd_test`, HRTF, оружие,
    модели, уровни — все опираются на содержимое архива).

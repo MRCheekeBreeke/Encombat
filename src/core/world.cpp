@@ -101,7 +101,7 @@ static bool parseLevel(const std::vector<uint8_t>& raw, const std::string& mapNa
     auto vec3 = [&]() -> Vec3 { float x = f32(), y = f32(), z = f32(); return Vec3(x, y, z); };
     auto bounds = [&]() { if (p + 4 > raw.size()) { p = raw.size(); return; } };
     uint32_t version = u32();
-    if (version < 1 || version > 6) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
+    if (version < 1 || version > 7) { LOGE_C("world", "unsupported level version " + std::to_string(version)); return false; }
     uint32_t strCount = u32();
     std::vector<std::string> strings(strCount);
     for (uint32_t i = 0; i < strCount; ++i) {
@@ -228,6 +228,21 @@ static bool parseLevel(const std::vector<uint8_t>& raw, const std::string& mapNa
             out.scripts.push_back(std::move(sc));
         }
     }
+    if (version >= 7) {
+        // Spawn sets: enemy entry points (survival waves arrive from the map edges) and
+        // multiplayer player spawns (one per corner). Both are plain (eye position, yaw)
+        // pairs, the same encoding as `spawns`.
+        uint32_t enemyCount = u32();
+        for (uint32_t i = 0; i < enemyCount; ++i) {
+            SpawnPoint s; s.pos = vec3(); s.yaw = f32();
+            out.enemySpawns.push_back(s);
+        }
+        uint32_t playerCount = u32();
+        for (uint32_t i = 0; i < playerCount; ++i) {
+            SpawnPoint s; s.pos = vec3(); s.yaw = f32();
+            out.playerSpawns.push_back(s);
+        }
+    }
     return true;
 }
 
@@ -250,6 +265,8 @@ static void applyOverlay(Level& base, const Level& over) {
     base.props.insert(base.props.end(), over.props.begin(), over.props.end());
     base.weapons.insert(base.weapons.end(), over.weapons.begin(), over.weapons.end());
     if (!over.spawns.empty()) base.spawns = over.spawns;
+    if (!over.enemySpawns.empty()) base.enemySpawns = over.enemySpawns;
+    if (!over.playerSpawns.empty()) base.playerSpawns = over.playerSpawns;
     base.targets.insert(base.targets.end(), over.targets.begin(), over.targets.end());
     base.scripts.insert(base.scripts.end(), over.scripts.begin(), over.scripts.end());
 }
@@ -475,6 +492,8 @@ bool World::load(const std::string& dataDir, const std::string& mapName) {
          " decoMeshes=" + std::to_string(decoMeshCount) +
          " weapons=" + std::to_string(level_.weapons.size()) +
          " spawns=" + std::to_string(level_.spawns.size()) +
+         " enemySpawns=" + std::to_string(level_.enemySpawns.size()) +
+         " playerSpawns=" + std::to_string(level_.playerSpawns.size()) +
          " targets=" + std::to_string(level_.targets.size()) +
          " layers=" + std::to_string(level_.layers.size()) +
          " scripts=" + std::to_string(level_.scripts.size()) +
@@ -868,10 +887,14 @@ bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal
 }
 
 bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float height, Vec3& resolved) const {
-    (void)from;
     resolved = to;
     if (!g_physics) return false;
     bool collided = false;
+    // The player's horizontal motion this step. A capsule that walks into a dynamic body
+    // shoves it ALONG THIS DIRECTION; that is the whole point of the contact and it is
+    // what keeps the barrel in front of the player instead of behind him.
+    Vec3 moveDir(to.x - from.x, 0.0f, to.z - from.z);
+    const float moveLen = glm::length(moveDir);
     // Iterative resolution: a capsule wedged into a corner needs a couple of passes before
     // every push-out stops overlapping anything.
     for (int iter = 0; iter < 4; ++iter) {
@@ -930,24 +953,43 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
                 any = true; collided = true;
                 continue;
             }
-            // Shove the body along the push direction (the player's momentum is implicit:
-            // the contact is resolved every frame, so walking into a barrel keeps applying
-            // the impulse until it rolls/keeps clear).  The vertical part is dropped for a
-            // side contact: walking into a barrel must roll it, not loft it.
+            // Shove the body the way the player is walking (the contact is resolved every
+            // frame, so walking into a barrel keeps feeding it momentum until it clears).
+            // `push` is the capsule's push-OUT vector: it points from the body towards the
+            // player, so the old "impulse along the push direction" drove the barrel BACK
+            // INTO the walker - the barrel chased the player and shoved him backwards
+            // ("отпор") instead of rolling away.  The body must be pushed along the
+            // capsule -> body direction (the negated horizontal push-out), or better still
+            // along the player's own movement direction when he is actually walking into it.
+            // The impulse is applied at the centre of mass: a side contact must translate
+            // the body, not spin it around the vertical axis, and carrying no vertical part
+            // means walking into a barrel slides/rolls it instead of lofting it.
             if (rb.mass > 0.01f) {
-                Vec3 flatDir(dir.x, 0.0f, dir.z);
-                float fl = glm::length(flatDir);
-                if (fl > 1e-5f) {
-                    flatDir /= fl;
+                Vec3 away(-dir.x, 0.0f, -dir.z);           // capsule -> body, horizontal
+                const float al = glm::length(away);
+                if (al > 1e-5f) {
+                    away /= al;
+                    Vec3 shove = away;
+                    if (moveLen > 1e-4f) {
+                        const Vec3 md = moveDir / moveLen;
+                        // Only when the player is closing in on the body: brushing past it
+                        // sideways or backing away must not launch it.
+                        if (glm::dot(md, away) > 0.05f) shove = md;
+                    }
                     // The impulse is capped so a 12 kg barrel does not get launched by a walk:
                     // a heavy body only takes the share of the correction it can carry.
                     const float give = std::min(1.0f, 60.0f / std::max(1.0f, rb.mass));
-                    g_physics->applyImpulseAt(rb, flatDir * (pl * rb.mass * 0.55f * give), c - flatDir * rad);
+                    if (moveLen > 1e-4f)
+                        g_physics->applyImpulseAt(rb, shove * (pl * rb.mass * 0.55f * give), c);
                 }
             }
-            // The capsule keeps the remainder of the correction: a 12 kg barrel absorbs most
-            // of it (the player walks on), a static-like heavy body absorbs almost none.
-            const float absorb = std::min(0.85f, 9.0f / std::max(1.0f, rb.mass));
+            // The capsule keeps the remainder of the correction. How much it is pushed back
+            // depends on who wins the mass contest: a 12 kg barrel barely slows the walker
+            // (it is the barrel that should move, and its impulse above does that), while a
+            // heavy body is a wall and takes almost the whole push-out.  The old formula
+            // (9/mass) was inverted - it threw the player back off a light barrel and let
+            // him sink into a heavy one.
+            const float absorb = clampf(rb.mass / (rb.mass + 80.0f), 0.05f, 0.95f);
             resolved += push * absorb;
             // A sleeping body is solid too: walking into it wakes it instead of passing
             // through (it used to be skipped entirely, so a barrel that had gone to sleep

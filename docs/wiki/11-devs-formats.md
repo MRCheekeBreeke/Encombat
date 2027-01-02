@@ -27,13 +27,13 @@
 - Генерация: `tools/make_assets.py` — `zlib.compress(blob, 9)`, если сжатие меньше — флаг 1.
   Текущий архив: **371 запись**, 45 509 448 → 25 739 975 байт тела (285 записей deflate).
 
-## 2. `.elvl` — уровень, версии 1…6 (`ENCELVL1`)
+## 2. `.elvl` — уровень, версии 1…7 (`ENCELVL1`)
 
-Читает `parseLevel` (`world.cpp:94`). Версии совместимы снизу вверх: v6 = надмножество.
+Читает `parseLevel` (`world.cpp:94`). Версии совместимы снизу вверх: v7 = надмножество.
 
 ```
 char[8]  "ENCELVL1"
-u32      version            # 1..6
+u32      version            # 1..7
 u32      strCount
          strCount × (u32 len + char[len])      # таблица строк уровня
 u32      nameIdx, authorIdx, descriptionIdx    # индексы в таблице строк
@@ -75,11 +75,20 @@ u32 depCount
 u32 scriptCount
   per script: u32 nameLen + char[nameLen],
               u32 srcLen  + char[srcLen]            # текстовая Lua-чанка
+# --- v7 ---
+u32 enemyCount
+  per enemy: 3×f32 pos (точка глаз), f32 yaw        # точки входа врагов (волны с краёв)
+u32 playerCount
+  per player: 3×f32 pos (точка глаз), f32 yaw       # кооп-спавны игроков (по углам)
 ```
 
 Семантика, которую важно знать:
 
 - **`spawn` — точка глаз** (позиция камеры), а не ног: `beginPlay` вычитает `1.7` из `y`.
+- **Спавн-наборы v7** (`enemySpawns`/`playerSpawns`) — тот же формат `(глаза, yaw)`, что и у
+  `spawns`; читаются в `Level::enemySpawns/playerSpawns`, доступны через
+  `World::enemySpawns()/playerSpawns()`. `arab_town` несёт 16 вражеских точек по периметру
+  (радиус ~50 м) и 4 игровых в углах. Файл без хвоста v7 читается как v6 (поля пустые).
 - **Флаги бокса**: `solid` (бит 0) — коллизия; `invisible` (бит 1, в коде `visible = !(bf&2)`)
   — «невидимая стена»: статический коллайдер, не рисуется, материал `-1` (звук/окклюзия его
   игнорируют).
@@ -272,7 +281,7 @@ dsp_sound.snd/tts_radio.ews = radio_room
 ## 9. Прочее
 
 - **Lua-скрипты** (`data/scripts/*.lua` и встроенные в `.elvl`) — обычный текст UTF-8.
-- **Карты уровня**: `data/maps/<имя>.elvl` — обычные файлы `.elvl` v6 (дубликат из архива).
+- **Карты уровня**: `data/maps/<имя>.elvl` — обычные файлы `.elvl` v7 (дубликат из архива).
 - **Шрифты**: `data/fonts/*.ttf` (русские Russo One, Tektur Bold, Orbitron) читаются
   `Text::loadFont` через stb_truetype; 3 шрифта загружаются в слоты 0/1/2 (дисплей, HUD,
   цифры).

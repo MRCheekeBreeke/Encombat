@@ -17,6 +17,8 @@
 #include "core/console.hpp"
 #include "core/input.hpp"
 #include <filesystem>
+#include <fstream>
+#include <cstring>
 #include <iostream>
 
 namespace fs = std::filesystem;
@@ -940,8 +942,9 @@ int main(int argc, char** argv) {
         check(barrel != nullptr, "proving ground has a dynamic barrel body");
         if (barrel) {
             const enc::Vec3 b0 = barrel->pos;
+            const float playerZ0 = b0.z + 2.4f;
             auto& p = game.player();
-            p.pos = enc::Vec3(b0.x, 0.0f, b0.z + 2.4f);
+            p.pos = enc::Vec3(b0.x, 0.0f, playerZ0);
             p.vel = enc::Vec3(0); p.yaw = 0.0f; p.onGround = true;
             for (int i = 0; i < 10; ++i) game.tick(1.0f/60.0f);
             game.input().pressKey(enc::Key::W);
@@ -952,16 +955,27 @@ int main(int argc, char** argv) {
                   "the player shoves a barrel by walking into it (barrels are tangible)");
             check(!game.world().overlapsSolid(p.pos, 0.34f, 1.8f),
                   "the player is not left standing inside the barrel after pushing it");
+            // The push direction contract: walking into a barrel (-Z here) drives it AWAY
+            // from the walker. The old code applied the impulse along the capsule's push-OUT
+            // vector, i.e. from the body towards the player, so the barrel was driven back at
+            // the walker and the player was the one knocked backwards. "The player shoves a
+            // barrel" passed anyway because the barrel moved - just the wrong way.
+            check(barrel->pos.z - b0.z < -0.5f,
+                  "walking into a barrel pushes it forward, away from the player (not back at him)");
+            check(p.vel.z < -3.0f || p.pos.z < playerZ0 - 0.5f,
+                  "the player keeps walking forward through the shove (he is not repelled by the barrel)");
         }
-        // bullet hole binds to the body it hit
+        // bullet hole binds to the body it hit. A barrel that was just shoved lies on its
+        // side, so aim the trace at the body's actual centre height, not at its upright top.
         game.particles().clearDecals();
         enc::RigidBody* tgt = nullptr;
         for (auto& b : enc::g_physics->bodiesMut())
             if (b.dynamic && b.model.find("barrel") != std::string::npos) { tgt = &b; break; }
         if (tgt) {
+            const float aimY = std::max(0.12f, std::min(0.9f, tgt->com().y + 0.05f));
             enc::Vec3 hit, hn; int mat = 0; enc::RigidBody* body = nullptr;
-            bool ok = game.traceSegment(enc::Vec3(tgt->pos.x, 0.9f, tgt->pos.z + 2.0f),
-                                        enc::Vec3(tgt->pos.x, 0.9f, tgt->pos.z - 1.0f), hit, hn, mat, &body);
+            bool ok = game.traceSegment(enc::Vec3(tgt->pos.x, aimY, tgt->pos.z + 2.0f),
+                                        enc::Vec3(tgt->pos.x, aimY, tgt->pos.z - 1.0f), hit, hn, mat, &body);
             check(ok && body != nullptr, "a trace at barrel height hits the barrel body");
             if (ok && body) {
                 enc::Mat4 xf = body->transform();
@@ -2419,6 +2433,118 @@ int main(int argc, char** argv) {
             g2.input().releaseKey(enc::Key::G);
             g2.input().endFrame();
         }
+    }
+
+    // 8f. Session 14: (a) arab_town level v7 spawn sets (16 enemy entries on the ring + 4
+    //     player spawns in the corners), (b) the HUD compass bearing contract (heading is
+    //     -yaw: facing north puts E on the right, facing NE puts N on the left), (c) the
+    //     loading screen's pre-baked map art is picked up for every shipped map, and (d)
+    //     the SpecOps mode plate (photo 26) opens over the menu, starts Survival on Enter
+    //     and cannot be bypassed into the locked rows.
+    {
+        check(game.startMap("arab_town"), "arab_town loads for the v7 spawn checks");
+        for (int i = 0; i < 10; ++i) game.tick(1.0f / 60.0f);
+        const enc::Level& lv = game.world().level();
+        check(lv.enemySpawns.size() == 16, "arab_town v7 carries 16 enemy spawn entries");
+        check(lv.playerSpawns.size() == 4, "arab_town v7 carries 4 co-op player spawns");
+        // Every entry is a real spot on the map: inside the bounds, above the floor, inside
+        // the playable ring and not buried in a solid box.
+        bool allFree = true, allInside = true, ringish = true;
+        for (const auto& sp : lv.enemySpawns) {
+            enc::Vec3 at(sp.pos.x, sp.pos.y, sp.pos.z);
+            if (game.world().overlapsSolid(enc::Vec3(at.x, 1.2f, at.z), 0.30f, 1.4f)) allFree = false;
+            if (at.x < lv.boundsMin.x || at.x > lv.boundsMax.x || at.z < lv.boundsMin.z || at.z > lv.boundsMax.z) allInside = false;
+            float r = std::sqrt(at.x * at.x + at.z * at.z);
+            if (r < 40.0f) ringish = false;                 // enemy entries hug the perimeter
+        }
+        check(allFree, "all 16 enemy spawns stand in free space");
+        check(allInside, "all 16 enemy spawns sit inside the level bounds");
+        check(ringish, "the enemy spawn ring is on the perimeter, not in the middle of town");
+        bool playersOk = true;
+        for (const auto& sp : lv.playerSpawns) {
+            if (game.world().overlapsSolid(enc::Vec3(sp.pos.x, 1.2f, sp.pos.z), 0.30f, 1.4f)) playersOk = false;
+            float r = std::sqrt(sp.pos.x * sp.pos.x + sp.pos.z * sp.pos.z);
+            if (r < 40.0f) playersOk = false;               // the four co-op corners
+        }
+        check(playersOk, "all 4 player spawns are free and tucked into the map corners");
+        // The .elvl header carries version 7 now (the parser refuses versions above it, so
+        // reading these spawn sets at all proves the file really is v7).
+        {
+            std::ifstream mf(args.dataDir + "/maps/arab_town.elvl", std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            if (raw.size() >= 12) {
+                uint32_t ver = 0; std::memcpy(&ver, raw.data() + 8, 4);
+                check(ver == 7, "arab_town.elvl is written in the v7 format");
+            } else {
+                check(false, "arab_town.elvl can be read from disk");
+            }
+        }
+
+        // (b) compass bearing: heading = -yaw, tick i is i*45 deg away from the nearest one.
+        {
+            auto n = enc::HUD::compassMark(0.0f, 0);                 // facing north
+            check(std::abs(n.heading) < 0.01f && std::string(n.name) == "N" && std::abs(n.diff) < 0.01f,
+                  "compass: yaw 0 centres on N");
+            auto e = enc::HUD::compassMark(0.0f, 1);
+            check(std::string(e.name) == "NE" && e.diff > 40.0f && e.diff < 50.0f,
+                  "compass: facing north puts NE to the right of the marker");
+            auto left = enc::HUD::compassMark(0.0f, -1);
+            check(std::string(left.name) == "NW" && left.diff < -40.0f && left.diff > -50.0f,
+                  "compass: facing north puts NW to the left of the marker");
+            // Turn RIGHT by 45 deg (yaw decreases): the heading is now 45 (NE) and E is right.
+            auto turn = enc::HUD::compassMark(-glm::radians(45.0f), 0);
+            check(std::string(turn.name) == "NE" && std::abs(turn.heading - 45.0f) < 0.1f,
+                  "compass: a right turn of 45 deg puts NE in the centre");
+            auto er = enc::HUD::compassMark(-glm::radians(45.0f), 1);
+            check(std::string(er.name) == "E" && er.diff > 40.0f, "compass: after the right turn E sits to the right");
+            // The seam: heading 359 -> the tick just past N wraps to -1 (not 359 wide).
+            auto seam = enc::HUD::compassMark(-glm::radians(359.0f), 0);
+            check(std::string(seam.name) == "N" && std::abs(seam.diff) < 2.0f,
+                  "compass: the tape is continuous across the N seam");
+        }
+        // (c) loading art: every shipped map has its baked background; the loader picks it up.
+        for (const char* m : {"arab_town", "city_block", "forest_mountain", "night_proving_ground",
+                              "proving_ground", "snd_test", "winter_base"}) {
+            check(game.menus().hasLoadingArt(m), std::string("loading art exists for ") + m);
+        }
+        game.showMenu(enc::MenuScreen::SpecOps);
+        game.requestMap("arab_town", 0.5f);
+        check(game.menus().loadingArtActive(), "loading screen swaps to the baked map shot when one exists");
+        game.tick(0.6f);
+
+        // (d) SpecOps mode plate: opens over the menu; Enter starts Survival (arab_town);
+        //     the locked banners can be highlighted but never activated.
+        game.showMenu(enc::MenuScreen::SpecOps);
+        check(game.menus().modePlateOpen(), "SpecOps opens on the mode plate");
+        check(game.menus().modeBannerEnabled(0) && !game.menus().modeBannerEnabled(1) &&
+              !game.menus().modeBannerEnabled(2), "only the Survival banner is enabled");
+        game.render();                                       // computes the banner rects
+        // Menu input is serviced by Game::handleInput(), the same entry the main loop uses.
+        auto menuKey = [&](enc::Key k) {
+            game.input().pressKey(k);
+            game.handleInput(game.input());
+            game.input().releaseKey(k);
+            game.input().endFrame();
+        };
+        menuKey(enc::Key::Down);
+        check(game.menus().modeHoverIndex() == 1, "Down moves the plate highlight to the second banner");
+        menuKey(enc::Key::Enter);
+        check(game.menus().modePlateOpen() && game.menus().screen() == enc::MenuScreen::SpecOps,
+              "Enter on a locked banner does nothing");
+        menuKey(enc::Key::Up);
+        check(game.menus().modeHoverIndex() == 0, "Up returns the highlight to Survival");
+        game.render();
+        menuKey(enc::Key::Enter);
+        check(!game.menus().modePlateOpen(), "Enter on Survival closes the plate");
+        check(game.loading() && game.world().currentMap() == "arab_town",
+              "Survival starts arab_town through the loading screen");
+        check(game.gameMode() == enc::GameMode::Survival, "the game remembers it is running Survival");
+        for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
+        check(game.inGame() && game.world().currentMap() == "arab_town", "Survival ends up playing in the town");
+        // leaving Survival returns to the SpecOps menu, with the plate closed again? The
+        // menu re-opens on the plate (show() resets it) - what matters is the screen itself.
+        game.leaveToMenu();
+        check(game.menus().screen() == enc::MenuScreen::SpecOps, "leaving Survival returns to Special Operations");
     }
 
     std::cout << "\n==== " << (g_checks - g_fails) << "/" << g_checks << " checks passed ====\n";

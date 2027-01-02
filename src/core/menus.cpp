@@ -41,10 +41,32 @@ void Menus::show(MenuScreen s) {
     screen_ = s; selected_ = 0;
     hasLayout_ = false;
     itemRects_.clear();
+    // Entering Special Operations lands on the mode plate (photo 26): Survival, Tasks,
+    // Zombies. The list of the screen stays visible, dimmed, behind the plate.
+    specOpsModes_ = (s == MenuScreen::SpecOps);
+    modeHover_ = 0;
     refreshDescription();
 }
 
 void Menus::refresh(Game& game) { rebuildItems(game); refreshDescription(); }
+
+bool Menus::hasLoadingArt(const std::string& map) const {
+    return fs::exists(dataDir_ + "/art/loading_" + map + ".png");
+}
+
+// Resolves (and caches) the pre-baked establishing shot of a map. 0 = none: the loading
+// screen then falls back to the live map view behind the overlay.
+void Menus::showLoading(const std::string& map, TextureManager& tex) {
+    loadingMap_ = map;
+    screen_ = MenuScreen::Loading;
+    loadingArt_ = 0;
+    if (!hasLoadingArt(map)) return;
+    auto it = loadingArtCache_.find(map);
+    if (it != loadingArtCache_.end()) { loadingArt_ = it->second; return; }
+    unsigned id = tex.loadPNG(dataDir_ + "/art/loading_" + map + ".png");
+    loadingArtCache_[map] = id;
+    loadingArt_ = id;
+}
 
 void Menus::refreshDescription() {
     static const char* splashKeys[3] = {"specops", "campaign", "multiplayer"};
@@ -248,6 +270,7 @@ void Menus::update(Input& input, Game& game) {
     }
 
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
+    if (screen_ == MenuScreen::SpecOps && specOpsModes_) { updateModePlate(input, game, W, H); return; }
     if (input.pressed(Key::Escape)) {
         if (screen_ == MenuScreen::Pause) { game.showMenu(MenuScreen::None); return; }
         if (game.world().loaded()) { game.leaveToMenu(); return; }
@@ -271,7 +294,12 @@ void Menus::update(Input& input, Game& game) {
 }
 
 void Menus::activate(const std::string& action, Game& game) {
-    if (action == "solo" || action == "mp_start" || action == "campaign_start") {
+    if (action == "survival") {
+        // Mode plate -> Survival: the town map in survival mode, through the loading screen.
+        game.setReturnScreen(MenuScreen::SpecOps);
+        closeModePlate();
+        game.startSurvival();
+    } else if (action == "solo" || action == "mp_start" || action == "campaign_start") {
         // Remember the mode menu this level was launched from: leaving the level returns here.
         game.setReturnScreen(screen_);
         game.requestMap(mapList_.empty() ? "proving_ground" : mapList_[0], 0.6f);
@@ -297,12 +325,129 @@ void Menus::activate(const std::string& action, Game& game) {
     }
 }
 
+// ------------------------------------------------------------------ SpecOps mode plate
+// Photo 26: a centred dark plate titled "ВЫБЕРИТЕ РЕЖИМ ИГРЫ" over three wide banner rows
+// (art strip + caption bottom-left). Survival is the only enabled row; Tasks and Zombies are
+// drawn dimmed with a ЗАБЛОКИРОВАНО tag and cannot be activated.
+void Menus::updateModePlate(Input& input, Game& game, float W, float H) {
+    (void)W; (void)H;
+    if (input.pressed(Key::Escape)) {
+        // Back to the splash: the mode plate is the top of the SpecOps menu.
+        if (game.world().loaded()) { game.leaveToMenu(); return; }
+        show(MenuScreen::Splash);
+        return;
+    }
+    if (input.pressed(Key::Up)) modeHover_ = (modeHover_ + 2) % 3;
+    if (input.pressed(Key::Down)) modeHover_ = (modeHover_ + 1) % 3;
+    // Mouse hover + click on an enabled banner.
+    float mx = input.mouseX(), my = input.mouseY();
+    bool clicked = input.peekMousePressed(MouseBtn::Left);
+    for (int i = 0; i < 3; ++i) {
+        const ModeBanner& b = modeRects_[i];
+        if (b.w <= 0 || b.h <= 0) continue;
+        if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+            modeHover_ = i;
+            if (clicked && b.enabled) {
+                input.mousePressed(MouseBtn::Left);   // consume: the click belongs to the menu
+                activate("survival", game);
+                return;
+            }
+        }
+    }
+    if (input.pressed(Key::Enter)) {
+        if (modeHover_ == 0) { activate("survival", game); return; }
+    }
+}
+
+void Menus::renderModePlate(Renderer& r, Text& text, float now) {
+    (void)now;
+    float W = float(r.width()), H = float(r.height());
+    float s = H / 720.0f;
+    Color white(0.93f, 0.95f, 0.95f), lime(0.55f, 0.87f, 0.28f), dim(0.55f, 0.58f, 0.58f);
+    // Plate geometry: centred, 58 % of the width, three 15 %-height banner rows.
+    float pw = W * 0.58f, px = (W - pw) * 0.5f;
+    float headH = 34 * s;
+    float bh = H * 0.14f, gap = 6 * s, foot = 22 * s;
+    float py = H * 0.5f - (headH + 3 * bh + 2 * gap + foot) * 0.5f;
+    // Dimmed backdrop + plate shadow frame.
+    r.drawRect2D(0, 0, W, H, Color(0.01f, 0.015f, 0.018f, 0.55f));
+    float plateH = headH + 3 * bh + 2 * gap + foot;
+    r.drawRect2D(px - 10 * s, py - 10 * s, pw + 20 * s, plateH + 20 * s, Color(0.02f, 0.028f, 0.03f, 0.92f));
+    r.drawRectOutline2D(px - 10 * s, py - 10 * s, pw + 20 * s, plateH + 20 * s, Color(0.45f, 0.55f, 0.45f, 0.5f), 1 * s);
+    // Header strip.
+    r.drawRect2D(px, py, pw, headH, Color(0.13f, 0.15f, 0.15f, 1.0f));
+    r.drawRect2D(px, py + headH - 1.5f * s, pw, 1.5f * s, lime);
+    text.drawCentered(r, W * 0.5f, py + 5 * s, "ВЫБЕРИТЕ РЕЖИМ ИГРЫ", 19 * s, white);
+    // Banner rows. Art: reuse the existing mode backdrops as their strips (no new art needed
+    // for the plate; the survival row uses the desert map key art once it exists, otherwise
+    // the SpecOps backdrop). Titles from the reference: ВЫЖИВАНИЕ / ЗАДАНИЯ / ХАОС -> здесь
+    // «Выживание» / «Оперативные Задачи» / «Зомби» (as the design asks).
+    const char* titles[3] = {"ВЫЖИВАНИЕ", "ОПЕРАТИВНЫЕ ЗАДАЧИ", "ЗОМБИ"};
+    const bool enabled[3] = {true, false, false};
+    unsigned strip[3] = {bgSpecOps_, bgMulti_, bgCampaign_};
+    for (int i = 0; i < 3; ++i) {
+        float by = py + headH + gap + i * (bh + gap);
+        ModeBanner& b = modeRects_[i];
+        b = ModeBanner{ px, by, pw, bh, enabled[i] };
+        bool hot = (i == modeHover_) && enabled[i];
+        // Strip: crop a wide slice out of the 16:9 backdrop (top band) so it reads as a
+        // cinematic banner rather than a squeezed image.
+        r.drawRect2D(px, by, pw, bh, Color(0.05f, 0.06f, 0.065f, 1.0f));
+        if (strip[i]) {
+            float v0 = 0.10f + 0.22f * i, v1 = v0 + 0.34f;
+            float u0 = 0.05f + 0.12f * i, u1 = 0.95f - 0.12f * i;
+            r.drawImageUV2D(px, by, pw, bh, strip[i], u0, v0, u1, v1,
+                            enabled[i] ? Color(0.95f, 0.95f, 0.95f, 1.0f) : Color(0.62f, 0.64f, 0.66f, 1.0f));
+        }
+        // Darken the strip a bit; brighter on hover.
+        r.drawRect2D(px, by, pw, bh, enabled[i] ? Color(0.0f, 0.0f, 0.0f, hot ? 0.28f : 0.42f)
+                                                 : Color(0.0f, 0.0f, 0.0f, 0.40f));
+        // Soft dark band behind the caption so it reads over any strip.
+        r.drawGradientH2D(px, by + bh - 46 * s, pw * 0.45f, 46 * s,
+                          Color(0.0f, 0.0f, 0.0f, 0.0f), Color(0.0f, 0.0f, 0.0f, 0.55f));
+        text.draw(r, px + 14 * s, by + bh - 30 * s, titles[i], 21 * s,
+                  enabled[i] ? (hot ? Color(1.0f, 1.0f, 1.0f) : white) : Color(0.52f, 0.54f, 0.56f));
+        if (!enabled[i]) {
+            // Locked: red ЗАБЛОКИРОВАНО tag on the right and a cross-hatch outline.
+            text.drawRight(r, px + pw - 14 * s, by + bh - 26 * s, "ЗАБЛОКИРОВАНО", 13 * s, Color(0.85f, 0.30f, 0.25f));
+            r.drawRectOutline2D(px, by, pw, bh, Color(0.40f, 0.22f, 0.20f, 0.55f), 1 * s);
+        } else {
+            r.drawRectOutline2D(px, by, pw, bh, hot ? lime : Color(0.55f, 0.60f, 0.55f, 0.55f), hot ? 2 * s : 1 * s);
+            if (hot) {
+                r.drawRect2D(px - 7 * s, by + 6 * s, 3 * s, bh - 12 * s, lime);
+                text.drawRight(r, px + pw - 14 * s, by + bh - 26 * s, "ENTER / ЛКМ", 12 * s, lime);
+            }
+        }
+    }
+    text.drawCentered(r, W * 0.5f, py + headH + 3 * bh + 2 * gap + 6 * s,
+                      "«Выживание» — старт карты «Арабский город». Остальные режимы появятся позже.", 11 * s, dim);
+}
+
 // Loading overlay: the live map view is behind; a black gradient covers the left half and
 // fades to transparent at mid-screen, with the map name above a progress bar on the left.
 void Menus::renderLoading(Renderer& r, Text& text, float now) {
     (void)now;
     float W = float(r.width()), H = float(r.height());
     float s = H / 720.0f;
+    // Pre-baked establishing shot of THIS map (data/art/loading_<map>.png): a staged,
+    // HUD-less overview rendered offline as a static texture, one per map. It covers the
+    // screen (cropped to fill, never stretched) with a slight darkening so the UI reads.
+    if (loadingArt_) {
+        float ar = W / std::max(1.0f, H);
+        float texAr = 16.0f / 9.0f;
+        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        if (ar > texAr) {                      // window wider than the art: crop top/bottom
+            float keep = texAr / ar;
+            v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0;
+        } else if (ar < texAr) {               // window taller: crop left/right
+            float keep = ar / texAr;
+            u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0;
+        }
+        r.drawImageUV2D(0, 0, W, H, loadingArt_, u0, v0, u1, v1, Color(0.92f, 0.92f, 0.92f, 1.0f));
+        // Soft vignette bars: a full-width darkening keeps the shot moody, then the left
+        // ramp carries the text block.
+        r.drawRect2D(0, 0, W, H, Color(0.015f, 0.02f, 0.022f, 0.30f));
+    }
     // Black at the left edge, feathering to fully transparent at mid-screen. Two smooth
     // passes: a solid-to-soft ramp plus a short alpha ramp so the falloff is not linear.
     r.drawGradientH2D(0, 0, W * 0.5f, H, Color(0.008f, 0.01f, 0.012f, 0.97f), Color(0.008f, 0.01f, 0.012f, 0.0f));
@@ -453,6 +598,9 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
     text.draw(r, panelW + 28*s, H - 100*s, currentDesc_, 15*s, white);
     text.draw(r, panelW + 28*s, H - 36*s, "ENTER / ЛКМ — ВЫБРАТЬ   •   ESC — НАЗАД   •   F1 — УРОВНИ", 11*s, dim);
     text.drawRight(r, W - 24*s, H - 36*s, "1.9.461 // 2082", 11*s, Color(0.7f,0.72f,0.72f,0.5f));
+    // Special Operations opens on the mode plate (photo 26): three banner rows over the
+    // dimmed menu list. Survival starts the town; the other two modes are locked.
+    if (screen_ == MenuScreen::SpecOps && specOpsModes_) renderModePlate(r, text, now);
 }
 
 } // namespace enc

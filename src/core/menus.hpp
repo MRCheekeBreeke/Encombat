@@ -6,6 +6,18 @@ namespace enc {
 
 enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, None };
 
+// Game mode of the loaded level. The SpecOps menu leads into the survival map; the other
+// two special-operations modes (tasks, zombies) are announced but disabled for now.
+enum class GameMode { Survival, Ops, Zombies };
+inline const char* gameModeName(GameMode m) {
+    switch (m) {
+        case GameMode::Survival: return "ВЫЖИВАНИЕ";
+        case GameMode::Ops:      return "ОПЕРАТИВНЫЕ ЗАДАЧИ";
+        case GameMode::Zombies:  return "ЗОМБИ";
+    }
+    return "";
+}
+
 struct MenuItem {
     std::string label;
     std::string action;
@@ -28,13 +40,25 @@ public:
     void renderPause(class Renderer& r, class TextureManager& tex, class Text& text, float now) { render(r, tex, text, now); }
     void show(MenuScreen s);
     MenuScreen screen() const { return screen_; }
-    // Loading screen: the level's own world is rendered behind, a black gradient grows from
-    // the left edge to mid-screen and fades to transparent, and the map name sits above a
-    // progress bar on the left.
-    void showLoading(const std::string& map) { loadingMap_ = map; screen_ = MenuScreen::Loading; }
+    // Loading screen: a pre-baked establishing shot of the map (`data/art/loading_<map>.png`)
+    // fills the screen, with a gradient ramp on the left, the map name and a progress bar.
+    // Maps without art fall back to the live map view behind the overlay.
+    void showLoading(const std::string& map, class TextureManager& tex);
     void setLoadingProgress(float p) { loadingProgress_ = p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p); }
-    // Draws only the loading overlay (gradient + map name + bar) over the live map view.
+    // Draws the loading overlay: the map's own art (when present) or just the ramp over the
+    // live map view, plus the map name and the progress bar.
     void renderLoading(class Renderer& r, class Text& text, float now);
+    // True when a pre-baked background exists for this map (used by tests).
+    bool hasLoadingArt(const std::string& map) const;
+    // True when the currently shown loading screen draws its own opaque background (so the
+    // live map behind it is hidden). Tests use it to check the art actually reaches the UI.
+    bool loadingArtActive() const { return loadingArt_ != 0; }
+    // SpecOps mode plate (photo 26): open state and the highlighted banner (0..2). Read by
+    // input code and tests; the plate itself is driven inside update()/render().
+    bool modePlateOpen() const { return specOpsModes_; }
+    int modeHoverIndex() const { return modeHover_; }
+    // Banner hit-rect of the mode plate (layout of the last render), for mouse hit tests.
+    bool modeBannerEnabled(int i) const { return i >= 0 && i < 3 && modeRects_[i].enabled; }
     bool isSplash() const { return screen_ == MenuScreen::Splash; }
     void refresh(class Game& game);
     const std::string& description() const { return currentDesc_; }
@@ -50,7 +74,18 @@ private:
     unsigned iconSpecOps_ = 0, iconCampaign_ = 0, iconMulti_ = 0;
     unsigned logo_ = 0;
     std::string loadingMap_;
+    unsigned loadingArt_ = 0;                      // data/art/loading_<map>.png (0 = none)
+    std::map<std::string, unsigned> loadingArtCache_;   // map name -> art texture (loaded lazily)
     float loadingProgress_ = 0.0f;
+    // SpecOps mode plate: the three mode banners (survival active, the rest locked).
+    struct ModeBanner { float x = 0, y = 0, w = 0, h = 0; bool enabled = false; };
+    ModeBanner modeRects_[3];
+    bool specOpsModes_ = false;                    // the mode plate is open over the SpecOps list
+    int modeHover_ = 0;
+    void openModePlate() { specOpsModes_ = true; modeHover_ = 0; }
+    void closeModePlate() { specOpsModes_ = false; }
+    void renderModePlate(class Renderer& r, class Text& text, float now);
+    void updateModePlate(Input& input, class Game& game, float W, float H);
     // Item rectangles for the current screen, recomputed every frame in render() so mouse
     // hit testing always matches what is actually drawn (any resolution).
     struct Rect { float x = 0, y = 0, w = 0, h = 0; };

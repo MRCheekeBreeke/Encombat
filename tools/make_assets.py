@@ -1621,7 +1621,7 @@ def watchtower_model():
 # "invisible" (bit 1) for solid boundary walls that must never be rendered.
 def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns, targets,
               sky_tex='tex/sky_day.etx', fog_start=70.0, fog_end=650.0, bounds=None, terrain=None,
-              decos=None, depends=None, scripts=None):
+              decos=None, depends=None, scripts=None, enemy_spawns=None, player_spawns=None):
     strings = []
     def sid(s):
         if s not in strings: strings.append(s)
@@ -1704,9 +1704,18 @@ def make_elvl(name, author, desc, sky, fog, flags, boxes, props, weapons, spawns
         nb = sname.encode(); sb = ssrc.encode()
         body += struct.pack('<I', len(nb)) + nb
         body += struct.pack('<I', len(sb)) + sb
+    # v7: spawn sets for the game modes that need them.  Enemy entry points (survival waves
+    # arrive from the map edge) and multiplayer player spawns (one per corner), each a plain
+    # (eye position, yaw) pair exactly like `spawns`.
+    enemy_spawns = enemy_spawns or []
+    player_spawns = player_spawns or []
+    for sp_list in (enemy_spawns, player_spawns):
+        body += struct.pack('<I', len(sp_list))
+        for pos, yaw in sp_list:
+            body += struct.pack('<4f', *pos, yaw)
     # string table is emitted after all ids have been assigned
     b = bytearray(b'ENCELVL1')
-    b += struct.pack('<II', 6, len(strings))   # v6: + overlay deps and embedded Lua scripts
+    b += struct.pack('<II', 7, len(strings))   # v7: + spawn sets (enemy / multiplayer)
     for s in strings:
         sb = s.encode(); b += struct.pack('<I', len(sb)) + sb
     b += body
@@ -3135,6 +3144,35 @@ def level_arab_town():
               ([-18.5, 1.7, 23.5], 0.7),
               ([-38.0, 1.7, -21.0], 0.0)]
 
+    # ---- spawn sets for the game modes (v7) --------------------------------------------
+    # Survival: 16 enemy entry points around the town perimeter (one per compass sector, the
+    # first standable open-air spot scanning inwards from the boundary ring). Wave enemies
+    # enter from outside the alleys and close on the player from every side. All were solved
+    # against the real geometry (open air, 1.2 m of standing room, floor at ground level);
+    # yaw faces the town centre.
+    enemy_spawns = [([0.00, 1.7, -54.50], 0.0),
+                    ([21.81, 1.7, -52.66], 2.75),
+                    ([34.29, 1.7, -34.29], 2.36),
+                    ([54.51, 1.7, -22.58], 1.96),
+                    ([54.50, 1.7, 0.00], 1.57),
+                    ([54.51, 1.7, 22.58], 1.18),
+                    ([38.54, 1.7, 38.54], 0.79),
+                    ([22.58, 1.7, 54.51], 0.39),
+                    ([0.00, 1.7, 54.50], 0.0),
+                    ([-21.62, 1.7, 52.20], -0.39),
+                    ([-44.19, 1.7, 44.19], -0.79),
+                    ([-57.74, 1.7, 23.92], -1.18),
+                    ([-54.29, 1.7, -11.54], -1.57),
+                    ([-57.74, 1.7, -23.92], -1.96),
+                    ([-34.34, 1.75, -25.88], -2.36),
+                    ([-20.66, 1.7, -49.89], -2.75)]
+    # Multiplayer: 4 player spawns, one in each corner of the town (diagonal outwards, open
+    # sky, 2.2 m of free floor all around so a fresh player is never wedged in cover).
+    player_spawns = [([-58.00, 1.7, -51.50], -0.85),
+                     ([53.50, 1.7, -51.50], 0.85),
+                     ([-58.00, 1.7, 58.00], -2.30),
+                     ([51.50, 1.7, 58.00], 2.30)]
+
     targets = []
     boxes, props, wps, spawns, targets = wrap_level(boxes, props, wps, spawns, targets,
                                                     ((-66.0, -50.0, -66.0), (66.0, 260.0, 66.0)))
@@ -3145,7 +3183,8 @@ def level_arab_town():
     for (cx_, cz_, sx_, sz_) in ((0, -300, 900, 470), (0, 300, 900, 470),
                                  (-360, 0, 180, 190), (360, 0, 180, 190)):
         boxes.append(deco(cx_, -0.62, cz_, sx_, 0.3, sz_, 'tex/sand_ground.etx', (0.94, 0.88, 0.76)))
-    return boxes, props, wps, spawns, targets
+    # res[5] is the terrain slot (None: arab_town is flat); res[6]/res[7] are the spawn sets
+    return boxes, props, wps, spawns, targets, None, enemy_spawns, player_spawns
 
 
 def make_ice_variant(src_dir):
@@ -3686,12 +3725,15 @@ def main():
         res = builder()
         boxes, props, wps, spawns, targets = res[:5]
         terrain = res[5] if len(res) > 5 else None
+        enemy_spawns = res[6] if len(res) > 6 else None
+        player_spawns = res[7] if len(res) > 7 else None
         meta = level_meta[fname]
         bmin, bmax = level_bounds(boxes)
         assets['maps/'+fname+'.elvl'] = make_elvl(name, 'Encombat', desc, sky, fog, flags, boxes, props, wps, spawns, targets,
                                                   sky_tex=meta['sky'], fog_start=meta['fog_start'], fog_end=meta['fog_end'],
                                                   bounds=(bmin, bmax), terrain=terrain, decos=list(DECOS),
-                                                  depends=depends, scripts=scripts)
+                                                  depends=depends, scripts=scripts,
+                                                  enemy_spawns=enemy_spawns, player_spawns=player_spawns)
         levels[fname] = (len(boxes), len(props), 'terrain %dx%d' % (terrain['nx'], terrain['nz']) if terrain else 'flat',
                          len(DECOS))
 

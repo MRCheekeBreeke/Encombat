@@ -8,6 +8,26 @@
 
 namespace enc {
 
+// One tick of the compass tape: `i` -3..3 picks the cardinal bearing that many steps from
+// the one nearest to the current heading. The view direction is (-sin yaw, 0, -cos yaw),
+// so yaw 0 looks NORTH (-Z; +X is east and screen-right on the north-up minimap) and a
+// mouse that turns the view RIGHT decreases yaw. Compass bearings therefore grow against
+// yaw: heading = -yaw (0=N, 90=E, 180=S, 270=W). The old strip fed +yaw straight in as the
+// heading, so a right turn slid the tape the wrong way and parked W in the centre where E
+// belonged. A bearing larger than the heading now sits to the RIGHT of the centre marker.
+// `diff` is wrapped into (-180, 180] so the tape is continuous across the N seam.
+HUD::CompassMark HUD::compassMark(float yawRad, int i) {
+    static const char* dirs[] = {"N","NE","E","SE","S","SW","W","NW"};
+    const float heading = -glm::degrees(yawRad);
+    float base = std::round(heading / 45.0f) * 45.0f;
+    float degrees = base + i * 45.0f;
+    int idx = ((int(std::round(degrees / 45.0f)) % 8) + 8) % 8;
+    float diff = degrees - heading;
+    while (diff > 180.0f) diff -= 360.0f;
+    while (diff < -180.0f) diff += 360.0f;
+    return CompassMark{heading, idx, dirs[idx], diff};
+}
+
 void HUD::render(Renderer& r, Text& text, TextureManager& tex,
                  const Player& p, const World& world, const WeaponLibrary& lib,
                  const std::string& prompt, float now) {
@@ -23,14 +43,21 @@ void HUD::render(Renderer& r, Text& text, TextureManager& tex,
     float yawDeg = glm::degrees(p.yaw);
     r.drawRect2D(cx - 240*s, 0, 480*s, 30*s, Color(0.02f,0.03f,0.04f,0.55f));
     r.drawRect2D(cx - 240*s, 30*s, 480*s, 1*s, Color(0.7f,0.85f,0.65f,0.35f));
-    static const char* dirs[] = {"N","NE","E","SE","S","SW","W","NW"};
+    // Compass strip. The view direction is (-sin yaw, 0, -cos yaw), so yaw 0 looks NORTH
+    // (-Z; +X is east and screen-right on the north-up minimap) and a mouse that turns the
+    // view RIGHT decreases yaw. Compass bearings therefore grow against yaw:
+    // heading = -yaw (0=N, 90=E, 180=S, 270=W). The old strip fed +yaw straight in as the
+    // heading, so a right turn slid the tape the wrong way and parked W in the centre where
+    // E belonged. A bearing larger than the current heading now sits to the RIGHT of the
+    // centre marker: facing N puts E on the right, facing NE puts N on the left, E on the
+    // right. Bearing labels come from the wrapped bearing itself, so the tape is continuous
+    // across the N (0/360) seam instead of jumping.
     for (int i = -3; i <= 3; ++i) {
-        float degrees = std::floor(yawDeg / 45.0f) * 45.0f + i * 45.0f;
-        int idx = ((int(std::round(degrees / 45.0f)) % 8) + 8) % 8;
-        float diff = degrees - yawDeg;
-        float x = cx + diff * 3.2f * s;
+        // The 8 cardinal bearings around the one nearest to the current heading.
+        CompassMark m = compassMark(p.yaw, i);
+        float x = cx + m.diff * 3.2f * s;
         if (x > cx - 230*s && x < cx + 230*s) {
-            text.drawCentered(r, x, 6*s, dirs[idx], 14*s, idx == 0 ? accent : white, false);
+            text.drawCentered(r, x, 6*s, m.name, 14*s, m.index == 0 ? accent : white, false);
             r.drawRect2D(x - 0.5f*s, 24*s, 1*s, 6*s, Color(0.8f,0.9f,0.8f,0.5f));
         }
     }

@@ -14,7 +14,7 @@ src/
   main.cpp, main.hpp        main(): разбор аргументов, runClientApp(), runDedicatedServer()
   app_main.cpp              main() клиента → runClientApp(...)
   server_main.cpp           main() сервера → runDedicatedServer(...)
-  tests.cpp                 автономный набор проверок (488)
+  tests.cpp                 автономный набор проверок (522)
   core/
     common.hpp              Vec3/Mat4/Quat/Color (на glm), clampf/lerpf/randf, split/trim/lower
     globals.hpp/.cpp        «глобальные» указатели подсистем (g_renderer, g_audio, g_physics,
@@ -34,7 +34,7 @@ src/
     dsp.hpp/.cpp            DSP: граф эффектов (23 типа), парсер spec, 38 пресетов
     physics.hpp/.cpp        PhysicsWorld: 6-DOF тела, широкофазная сетка, сон, капсула vs AABB
     ballistics.hpp/.cpp     Ballistics: пули, гранаты, ракеты (интегратор + колбэки)
-    world.hpp/.cpp          World: загрузка .elvl (v6), рельеф, трейсы, капсула, рендер мира
+    world.hpp/.cpp          World: загрузка .elvl (v7), рельеф, трейсы, капсула, рендер мира
     weapons.hpp/.cpp        WeaponDef/WeaponInstance/WeaponLibrary/AttachmentDef, effective()
     player.hpp/.cpp         Player: движение, стойки, оружие, view-модель, гранаты
     particles.hpp/.cpp      ParticleSystem: частицы, декали, 3D-квады, screen-effects
@@ -129,7 +129,7 @@ shutdown → Log::shutdown → saveSettings
     pass 1: view-модель игрока (свой depth-буфер) — если не loading и viewModelVisible_;
             flushPass(1)
     endFrame()
-    если loading: renderLoading (градиент, имя, полоса) → return
+    если loading: renderLoading (арт карты loading_<map>.png или живой кадр, градиент, имя, полоса) → return
     beginBatch2D: HUD (или caption скриптового уровня), 2D-частицы, FPS/время, пауза
     flushBatches2D()
 иначе (меню):
@@ -142,7 +142,7 @@ shutdown → Log::shutdown → saveSettings
 
 ```
 requestMap(name, 0.6)      # из меню/консоли: endMapSession() → world_.load() → loading_=true,
-                           # камера на spawnPos(0), menus_.showLoading(name), stopMusic()
+                           # камера на spawnPos(0), menus_.showLoading(name, tex) → арт loading_<name>.png, stopMusic()
   tick: loadRemain_ -= dt → по нулю finishMapLoad()
 finishMapLoad() → beginPlay(name)
 beginPlay(name):
