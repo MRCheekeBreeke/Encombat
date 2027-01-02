@@ -2558,6 +2558,126 @@ def level_winter_base():
     boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-60.0, -50.0, -60.0), (60.0, 260.0, 60.0)))
     return boxes, props, wps, spawns, targets, ter
 
+# ------------------------------------------------------------------ survival maps (session 17)
+def level_downturn():
+    """Ruined quarter at dusk (survival). A flat cracked-asphalt square with four blocks of
+    half-collapsed houses around a central plaza; the ring of blocks is broken open on the
+    compass diagonals so wave enemies can come in from the streets. Enemies enter from the
+    outer rim at r=56, four player spawns stand on the plaza corners."""
+    boxes = []
+    rnd = random.Random(1917)
+    boxes += [deco(0, -6.0, 0, 1000, 1.0, 1000, 'tex/asphalt_cracked.etx', (0.30, 0.30, 0.32))]
+    boxes += [deco(0, -0.05, 0, 124, 0.1, 124, 'tex/asphalt_road.etx', (0.38, 0.38, 0.40))]
+    # four blocks (centres at +-30) with a 10 m cross street between them
+    for bx in (-30.0, 30.0):
+        for bz in (-30.0, 30.0):
+            for i in range(5):
+                x = bx + rnd.uniform(-9, 9)
+                z = bz + rnd.uniform(-9, 9)
+                if abs(x) < 8 or abs(z) < 8: continue
+                w = rnd.uniform(6, 9); d = rnd.uniform(6, 9)
+                h = rnd.uniform(4.0, 11.0)
+                # a half collapsed block: the upper section is missing on some buildings
+                wall_tex = rnd.choice(('tex/facade_brick.etx', 'tex/stucco_sand.etx', 'tex/concrete_panel.etx'))
+                boxes.append(wall(x, h * 0.5, z, w, h, d, wall_tex, (0.62, 0.56, 0.50), yaw=rnd.uniform(-0.05, 0.05)))
+                # rubble and roof edge
+                boxes.append(deco(x + rnd.uniform(-w*0.4, w*0.4), 0.3, z + d*0.6, 2.0, 0.6, 1.6, 'tex/concrete.etx', (0.50, 0.48, 0.46), yaw=rnd.uniform(0, 3)))
+    # cars, barricades and crates on the cross streets (solid, low)
+    for (x, z, yaw) in [(-4, -16, 0.0), (4, 16, 1.57), (-14, 4, 0.2), (12, -4, 1.4)]:
+        add_deco(x, 0.0, z, 1.0, 'models/car_sedan.emd' if (x+z) % 2 else 'models/car_van.emd', yaw)
+    for (x, z) in [(-3.0, 3.0), (3.0, -3.0), (-5.0, -6.0)]:
+        boxes.append(wall(x, 0.6, z, 2.4, 1.2, 0.9, 'tex/damaged_concrete.etx', (0.62, 0.62, 0.62), yaw=rnd.uniform(-0.3, 0.3)))
+    for (x, z) in [(6.0, 8.0), (-9.0, -9.0), (10.0, 10.0)]:
+        boxes.append(wall(x, 0.5, z, 1.0, 1.0, 1.0, 'tex/crate.etx', (0.70, 0.60, 0.42)))
+    # street lamps on the corners of the plaza, a few dead utility poles on the rim
+    for (x, z) in [(-12, -12), (12, -12), (-12, 12), (12, 12)]:
+        add_deco(x, 0.0, z, 0.85, 'models/street_lamp.emd', 0.7)
+    for (x, z) in [(-62, -40), (62, 40), (-40, 62), (40, -62)]:
+        add_deco(x, 0.0, z, 1.0, 'models/utility_pole.emd', 0.0)
+    # fires and cold dusk silhouettes: tree line and a distant tower block beyond the rim
+    backdrop_mountains(random.Random(4242), 300, 14, 90, 170, scale=(2.0, 3.0), y=-12.0)
+    enemy_spawns = []
+    for i in range(16):
+        ang = i / 16.0 * math.pi * 2
+        x = math.sin(ang) * 56.0; z = math.cos(ang) * 56.0
+        enemy_spawns.append(([round(x, 2), 1.7, round(z, 2)], round(math.atan2(-x, -z), 2)))
+    player_spawns = [([-12.0, 1.7, -12.0], 0.78), ([12.0, 1.7, -12.0], -0.78),
+                     ([-12.0, 1.7, 12.0], 2.36), ([12.0, 1.7, 12.0], -2.36)]
+    spawns = [([0.0, 1.7, 0.0], 0.0)]
+    boxes, props, wps, spawns, targets = wrap_level(boxes, [], [], spawns, [],
+                                                    ((-66.0, -50.0, -66.0), (66.0, 260.0, 66.0)))
+    return boxes, [], wps, spawns, targets, None, enemy_spawns, player_spawns
+
+
+def level_bakaara():
+    """Desert fort (survival). A walled stucco compound 100 m square with a gate in the north
+    and south walls, corner towers, a market lane of stalls down the middle and a sand apron
+    outside. Enemies stand on the sand at r=58, the four player spawns sit in the corners
+    of the compound."""
+    boxes = []
+    rnd = random.Random(1212)
+    boxes += [deco(0, -6.0, 0, 1000, 1.0, 1000, 'tex/sand_ground.etx', (0.90, 0.82, 0.68))]
+    boxes += [deco(0, -0.05, 0, 104, 0.1, 104, 'tex/sand_street.etx', (0.84, 0.76, 0.62))]
+    W, H = 50.0, 4.2
+    T = 1.2
+    gate = 6.0   # half-width of the gates in the north and south walls
+    def run(x0, z0, x1, z1, gaps):
+        # wall segments along one side, cut by gates (gaps = list of centre coordinates)
+        if abs(z1 - z0) < 1e-6:
+            pts = sorted([x0, x1]); a, b = pts
+            cuts = sorted(g for g in gaps)
+            segs = []; cur = a
+            for g in cuts:
+                if g - gate > cur: segs.append((cur, g - gate))
+                cur = g + gate
+            if b > cur: segs.append((cur, b))
+            for (p, q) in segs:
+                boxes.append(wall((p + q) * 0.5, H * 0.5, z0, q - p, H, T, 'tex/stucco_sand.etx', (0.88, 0.80, 0.68)))
+        else:
+            pts = sorted([z0, z1]); a, b = pts
+            cuts = sorted(gaps)
+            segs = []; cur = a
+            for g in cuts:
+                if g - gate > cur: segs.append((cur, g - gate))
+                cur = g + gate
+            if b > cur: segs.append((cur, b))
+            for (p, q) in segs:
+                boxes.append(wall(x0, H * 0.5, (p + q) * 0.5, T, H, q - p, 'tex/stucco_sand.etx', (0.88, 0.80, 0.68)))
+    run(-W, -W, W, -W, [0.0])          # north wall with a gate
+    run(-W, W, W, W, [0.0])            # south wall with a gate
+    run(-W, -W, -W, W, [])             # west wall, solid
+    run(W, -W, W, W, [])               # east wall, solid
+    # corner towers (solid, taller than the walls)
+    for (x, z) in [(-W, -W), (W, -W), (-W, W), (W, W)]:
+        boxes.append(wall(x, 4.5, z, 5.0, 9.0, 5.0, 'tex/stucco_white.etx', (0.92, 0.88, 0.78)))
+        add_deco(x, 0.0, z, 1.0, 'models/minaret.emd' if (x + z) > 0 else 'models/watchtower.emd', rnd.uniform(0, 6.28))
+    # market lane: stalls (awnings over counters) and crates down the middle, open to the gates
+    for z in (-26.0, -14.0, 14.0, 26.0):
+        boxes.append(wall(-8.0, 0.9, z, 4.0, 1.8, 2.0, 'tex/wood.etx', (0.62, 0.48, 0.34)))
+        boxes.append(wall(8.0, 0.9, z, 4.0, 1.8, 2.0, 'tex/wood.etx', (0.62, 0.48, 0.34)))
+        boxes.append(wall(-8.0, 2.6, z, 4.4, 0.18, 2.6, 'tex/awning_red.etx', (0.95, 0.72, 0.62)))
+        boxes.append(wall(8.0, 2.6, z, 4.4, 0.18, 2.6, 'tex/awning_green.etx', (0.72, 0.88, 0.70)))
+    for (x, z) in [(-3.0, -6.0), (3.0, 6.0), (-4.0, 18.0), (4.5, -20.0), (0.0, 34.0)]:
+        boxes.append(wall(x, 0.5, z, 1.0, 1.0, 1.0, 'tex/crate.etx', (0.70, 0.60, 0.42), yaw=rnd.uniform(0, 1.0)))
+    for (x, z) in [(-20.0, -40.0), (20.0, 40.0), (-40.0, 20.0), (42.0, -10.0)]:
+        add_deco(x, 0.0, z, 1.0, 'models/tree_palm_a.emd', rnd.uniform(0, 6.28))
+    add_deco(-20.0, 0.0, 10.0, 1.0, 'models/jeep.emd', 1.2)
+    add_deco(22.0, 0.0, -36.0, 1.0, 'models/barrel.emd', 0.0)
+    # distant dune range and minarets beyond the apron
+    backdrop_mountains(random.Random(515), 300, 16, 70, 140, scale=(2.0, 3.0), y=-14.0)
+    enemy_spawns = []
+    for i in range(16):
+        ang = i / 16.0 * math.pi * 2 + 0.2
+        x = math.sin(ang) * 58.0; z = math.cos(ang) * 58.0
+        enemy_spawns.append(([round(x, 2), 1.7, round(z, 2)], round(math.atan2(-x, -z), 2)))
+    player_spawns = [([-40.0, 1.7, -40.0], 0.78), ([40.0, 1.7, -40.0], -0.78),
+                     ([-40.0, 1.7, 40.0], 2.36), ([40.0, 1.7, 40.0], -2.36)]
+    spawns = [([0.0, 1.7, 0.0], 0.0)]
+    boxes, props, wps, spawns, targets = wrap_level(boxes, [], [], spawns, [],
+                                                    ((-66.0, -50.0, -66.0), (66.0, 260.0, 66.0)))
+    return boxes, [], wps, spawns, targets, None, enemy_spawns, player_spawns
+
+
 # ------------------------------------------------------------------ arab town level
 def terrain_dune_none():
     return None
@@ -3704,6 +3824,8 @@ def main():
         'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
         'snd_test':             dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
         'arab_town':            dict(sky='tex/sky_desert.etx',  fog_start=105.0, fog_end=620.0),
+        'downturn':             dict(sky='tex/sky_dusk.etx',   fog_start=90.0, fog_end=520.0),
+        'bakaara':              dict(sky='tex/sky_desert.etx', fog_start=110.0, fog_end=560.0),
     }
     amb_day = open(os.path.join(ROOT, 'data', 'maps', 'ambient_day.lua'), encoding='utf-8').read()
     amb_nat = open(os.path.join(ROOT, 'data', 'maps', 'ambient_nature.lua'), encoding='utf-8').read()
@@ -3715,6 +3837,8 @@ def main():
         'forest_mountain': [('ambience', amb_day)],
         'winter_base': [('ambience', amb_day)],
         'arab_town': [('ambience', amb_day)],
+        'downturn': [('ambience', amb_day)],
+        'bakaara': [('ambience', amb_day)],
     }
     def build_level(fname, name, desc, sky, fog, flags, builder, scripts=None, depends=None):
         if scripts is None:
@@ -3764,6 +3888,8 @@ def main():
     build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
     build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
     build_level('arab_town','Арабский город','Старый город: мечеть, базар, переулки, подвал и канал. Площадка выживания',0xc9b596,0xd6c3a2,0, level_arab_town)
+    build_level('downturn','Разрушенный квартал','Разрушенные кварталы на закате. Площадка выживания',0xa88a74,0xa88a74,0, level_downturn)
+    build_level('bakaara','Пустынный форт','Пустынный форт с рынком и башнями. Площадка выживания',0xd8c2a0,0xd8c2a0,0, level_bakaara)
     snd_script = open(os.path.join(ROOT, 'data', 'maps', 'snd_test.lua'), encoding='utf-8').read()
     build_level('snd_test','Тест 3D-звука','Скриптовый тестовый уровень: 18 направлений, орбита, Доплер',0x0d1014,0x0d1014,0, level_snd_test,
                 scripts=[('snd_test', snd_script)])

@@ -865,7 +865,7 @@ int main(int argc, char** argv) {
 
     // 8. All 6 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);
-    check(maps.size() == 7, "7 level files present");
+    check(maps.size() == 9, "9 level files present");
     for (auto& m : maps) {
         bool ok = game.startMap(m);
         check(ok, "load map " + m);
@@ -2645,6 +2645,10 @@ int main(int argc, char** argv) {
         game.render();
         menuKey(enc::Key::Enter);
         check(!game.menus().modePlateOpen(), "Enter on Survival closes the plate");
+        check(game.menus().screen() == enc::MenuScreen::Survival && !game.loading(),
+              "Enter on the Survival plate opens the map list (photo 27), nothing loads yet");
+        // The list: row 0 is RESISTANCE = arab_town. Enter launches it.
+        menuKey(enc::Key::Enter);
         check(game.loading() && game.world().currentMap() == "arab_town",
               "Survival starts arab_town through the loading screen");
         check(game.gameMode() == enc::GameMode::Survival, "the game remembers it is running Survival");

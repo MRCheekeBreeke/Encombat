@@ -4,7 +4,7 @@
 
 namespace enc {
 
-enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, Settings, None };
+enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, Settings, Survival, None };
 
 // Game mode of the loaded level. The SpecOps menu leads into the survival map; the other
 // two special-operations modes (tasks, zombies) are announced but disabled for now.
@@ -72,6 +72,28 @@ public:
     // the pointer over a tile (or a mode banner) restores the native colour art.
     bool tileArtLoaded(int i) const { return i >= 0 && i < 3 && tileArt_[i] != 0; }
     bool tileGrayLoaded(int i) const { return i >= 0 && i < 3 && tileGray_[i] != 0; }
+    // ---- Survival map list (photo 27) ---------------------------------------------------
+    // Opened from the SpecOps mode plate («ВЫЖИВАНИЕ» + Enter). Left column: the survival
+    // map names; right panel: art, description, difficulty, best wave and a leaderboard
+    // stub. Playable rows carry a map key; the rest are locked placeholders (no map yet).
+    struct SurvivalEntry {
+        const char* map;         // map key ("arab_town"); empty string = locked placeholder
+        const char* title;       // list caption / panel header
+        const char* desc;        // one-line panel description
+        const char* difficulty;  // «Легко» / «Средне» / «Тяжело»
+    };
+    static int survivalCount();                          // 16 rows like the reference
+    static const SurvivalEntry& survivalEntry(int i);    // clamped
+    bool survivalListOpen() const { return screen_ == MenuScreen::Survival; }
+    int survivalSelected() const { return survivalSel_; }
+    bool survivalRowEnabled(int i) const;                // row i starts a real map
+    Rect survivalRowRect(int i) const { return (i >= 0 && i < int(survivalRects_.size())) ? survivalRects_[size_t(i)] : Rect{}; }
+    int survivalPickedIndex() const { return survivalPicked_; }   // last row Enter/click launched
+    bool survivalRowHoverMouse(int i) const { return i >= 0 && i == survivalHoverMouse_; }
+    static int survivalProfileLevel() { return 39; }     // «Ваш уровень: 39»
+    // Best wave per map (0 = no run recorded yet); Game reports finished runs.
+    int survivalBestWave(const std::string& map) const;
+    void noteSurvivalWave(const std::string& map, int wave);
     int splashHoverTile() const { return hoverTile_; }          // -1 = pointer over nothing
     int modeHoverMouseIndex() const { return modeHoverMouse_; } // -1 = pointer over nothing
     bool tileShowsColour(int i) const { return i == hoverTile_; }
@@ -154,6 +176,16 @@ private:
     void closeModePlate() { specOpsModes_ = false; }
     void renderModePlate(class Renderer& r, class Text& text, float now);
     void updateModePlate(Input& input, class Game& game, float W, float H);
+    // Survival map list state (photo 27): selected row, per-row hit rects of the last
+    // render, the row the pointer is over and the last launched row.
+    int survivalSel_ = 0;
+    int survivalHoverMouse_ = -1;
+    int survivalPicked_ = -1;
+    std::vector<Rect> survivalRects_;
+    std::map<std::string, int> survivalWaves_;      // map key -> best wave
+    std::map<std::string, unsigned> survivalArt_;   // map key -> loading art (cached)
+    void updateSurvivalList(Input& input, class Game& game, float W, float H);
+    void renderSurvivalList(class Renderer& r, class TextureManager& tex, class Text& text, float now);
     // Item rectangles for the current screen, recomputed every frame in render() so mouse
     // hit testing always matches what is actually drawn (any resolution).
     std::vector<Rect> itemRects_;

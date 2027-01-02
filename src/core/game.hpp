@@ -74,7 +74,7 @@ public:
     void requestMap(const std::string& name, float seconds = 0.6f);
     // Start the Special Operations survival mode: the town map in survival mode. The mode
     // is remembered in gameMode_ so the rest of the game (HUD, scripts, tests) can tell.
-    void startSurvival();
+    void startSurvival(const std::string& map = "arab_town");
     // Game mode of the current/next level (SpecOps plate: survival / ops / zombies).
     GameMode gameMode() const { return gameMode_; }
     void setGameMode(GameMode m) { gameMode_ = m; }

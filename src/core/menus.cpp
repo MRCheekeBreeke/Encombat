@@ -310,6 +310,270 @@ std::string Menus::settingRowCvar(int sec, int row) {
 }
 int Menus::settingsRowCount() const { return sectionRowCount(settingsSection_); }
 
+// ------------------------------------------------------------------ Survival map list
+// Photo 27: a left column of sixteen survival map names (four groups of four) with the
+// highlighted row on a soft green band, «ВЫЖИВАНИЕ» as the column header, «Ваш уровень: 39»
+// with a rank medal at the bottom and a footer of key hints on the right. A detail panel
+// (name bar, map art, description, «Сложность / Лучшая волна», a leaderboard stub with
+// РАНГ / ИГРОК / ВОЛНЫ and «БЕЗ РАНГА») sits to the right of the column. Rows bound to a
+// shipped map launch it; the rest are announced placeholders (locked).
+//
+// The row names follow the reference mock-up (RESISTANCE … BAKAARA). The maps we have are
+// slotted where they fit the list: arab_town is RESISTANCE, the forest valley is VILLAGE,
+// the urban block is INTERCHANGE, the snow base is FALLEN, the ranges are OUTPOST and
+// LOCKDOWN, and the two session-17 maps are DOWNTURN and BAKAARA.
+namespace {
+struct SurvivalRowDef {
+    const char* map;         // "" = locked placeholder (no map shipped yet)
+    const char* title;       // list caption == panel header
+    const char* desc;        // panel description used when the map has no longer text
+    const char* difficulty;  // «Легко» / «Средне» / «Тяжело»
+};
+const SurvivalRowDef kSurvivalRows[16] = {
+    {"arab_town",         "RESISTANCE",  "Переулки старого города, мечеть, базар и канал.", "Легко"},
+    {"forest_mountain",   "VILLAGE",     "Лесная долина у подножия гор, тропы и укрытия.",   "Средне"},
+    {"city_block",        "INTERCHANGE", "Городской квартал с входимыми зданиями.",         "Средне"},
+    {"",                  "UNDERGROUND", "Подземелья и туннели. Скоро.",                    "Средне"},
+    {"",                  "DOME",        "Купол под прицелом. Скоро.",                      "Средне"},
+    {"",                  "MISSION",     "Заброшенная миссия. Скоро.",                      "Средне"},
+    {"",                  "SEATOWN",     "Портовый район. Скоро.",                          "Тяжело"},
+    {"",                  "CARBON",      "Заводской цех. Скоро.",                           "Тяжело"},
+    {"",                  "BOOTLEG",     "Товарный двор. Скоро.",                           "Средне"},
+    {"",                  "HARDHAT",     "Стройплощадка. Скоро.",                           "Средне"},
+    {"winter_base",       "FALLEN",      "Зимняя база в ледяных горах.",                    "Тяжело"},
+    {"proving_ground",    "OUTPOST",     "Тренировочный лагерь и тир.",                     "Легко"},
+    {"night_proving_ground", "LOCKDOWN", "Ночной тир с ПНВ и полным арсеналом.",            "Средне"},
+    {"",                  "ARKADEN",     "Северный форпост. Скоро.",                        "Тяжело"},
+    {"downturn",          "DOWNTURN",    "Разрушенные кварталы на закате.",                 "Тяжело"},
+    {"bakaara",           "BAKAARA",     "Пустынный форт и рыночная площадь.",              "Средне"},
+};
+constexpr int kSurvivalPerGroup = 4;
+} // namespace
+
+int Menus::survivalCount() { return 16; }
+const Menus::SurvivalEntry& Menus::survivalEntry(int i) {
+    static SurvivalEntry out;
+    int k = i < 0 ? 0 : (i > 15 ? 15 : i);
+    const SurvivalRowDef& r = kSurvivalRows[k];
+    out.map = r.map; out.title = r.title; out.desc = r.desc; out.difficulty = r.difficulty;
+    return out;
+}
+bool Menus::survivalRowEnabled(int i) const {
+    if (i < 0 || i > 15) return false;
+    const char* m = kSurvivalRows[i].map;
+    return m && m[0] != '\0';
+}
+int Menus::survivalBestWave(const std::string& map) const {
+    auto it = survivalWaves_.find(map);
+    return it == survivalWaves_.end() ? 0 : it->second;
+}
+void Menus::noteSurvivalWave(const std::string& map, int wave) {
+    if (map.empty() || wave <= 0) return;
+    int& best = survivalWaves_[map];
+    if (wave > best) best = wave;
+}
+
+// Row / panel geometry shared by update() and render(): a left column 36 % of the screen,
+// four groups of four 28-px rows with a group break, and the detail panel on the right.
+namespace {
+void layoutSurvivalRects(int W, int H, std::vector<Menus::Rect>& rects) {
+    float s = float(H) / 720.0f;
+    rects.assign(16, Menus::Rect{});
+    float panelW = float(W) * 0.36f;
+    float y = 100 * s;
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0 && (i % kSurvivalPerGroup) == 0) y += 12 * s;
+        rects[size_t(i)] = Menus::Rect{ panelW - 236 * s, y - 2 * s, 216 * s, 28 * s };
+        y += 30 * s;
+    }
+}
+} // namespace
+
+void Menus::updateSurvivalList(Input& input, Game& game, float W, float H) {
+    layoutSurvivalRects(int(W), int(H), survivalRects_);
+    survivalSel_ = std::max(0, std::min(15, survivalSel_));
+    if (input.pressed(Key::Escape)) { show(MenuScreen::SpecOps); return; }
+    if (input.pressed(Key::Up)) survivalSel_ = (survivalSel_ + 15) % 16;
+    if (input.pressed(Key::Down)) survivalSel_ = (survivalSel_ + 1) % 16;
+    auto launch = [&]() {
+        if (!survivalRowEnabled(survivalSel_)) return;
+        survivalPicked_ = survivalSel_;
+        game.setReturnScreen(MenuScreen::SpecOps);
+        screen_ = MenuScreen::None;          // the list closes; loading takes over
+        survivalHoverMouse_ = -1;
+        game.startSurvival(kSurvivalRows[survivalSel_].map);
+    };
+    // Mouse: hover selects, a click on an enabled row launches it. Locked rows can be
+    // inspected (their panel says «Скоро») but never launched.
+    float mx = input.mouseX(), my = input.mouseY();
+    bool clicked = input.peekMousePressed(MouseBtn::Left);
+    survivalHoverMouse_ = -1;
+    for (int i = 0; i < 16; ++i) {
+        const Rect& rr = survivalRects_[size_t(i)];
+        if (rr.w <= 0.0f) continue;
+        if (mx >= rr.x && mx <= rr.x + rr.w && my >= rr.y && my <= rr.y + rr.h) {
+            survivalSel_ = i;
+            survivalHoverMouse_ = i;
+            if (clicked && survivalRowEnabled(i)) {
+                input.mousePressed(MouseBtn::Left);   // consume: the click belongs to the list
+                launch();
+                return;
+            }
+        }
+    }
+    if (input.pressed(Key::Enter)) { launch(); return; }
+}
+
+void Menus::renderSurvivalList(Renderer& r, TextureManager& tex, Text& text, float now) {
+    (void)now;
+    float W = float(r.width()), H = float(r.height());
+    float s = H / 720.0f;
+    Color white(0.93f, 0.95f, 0.95f), lime(0.55f, 0.87f, 0.28f), dim(0.55f, 0.58f, 0.58f);
+    float panelW = W * 0.36f;
+    // Soft dark backdrop over the SpecOps art, then the solid left column.
+    r.drawRect2D(0, 0, W, H, Color(0.02f, 0.025f, 0.028f, 0.62f));
+    r.drawRect2D(0, 0, panelW, H, Color(0.035f, 0.042f, 0.045f, 0.90f));
+    r.drawRect2D(panelW, 0, 1.5f * s, H, Color(0.7f, 0.8f, 0.7f, 0.30f));
+    // Column header (right aligned like the other sub-menus).
+    text.drawRight(r, panelW - 24 * s, 32 * s, "ВЫЖИВАНИЕ", 26 * s, white);
+    r.drawRect2D(panelW - 236 * s, 74 * s, 212 * s, 1 * s, Color(0.6f, 0.7f, 0.6f, 0.5f));
+    layoutSurvivalRects(int(W), int(H), survivalRects_);
+    for (int i = 0; i < 16; ++i) {
+        const Rect& rr = survivalRects_[size_t(i)];
+        const SurvivalRowDef& row = kSurvivalRows[i];
+        bool sel = (i == survivalSel_);
+        bool enabled = row.map && row.map[0] != '\0';
+        bool hover = (i == survivalHoverMouse_);
+        if (sel) {
+            // Soft green band fading to the right, with the lime marker at its left edge.
+            r.drawGradientH2D(rr.x, rr.y, rr.w, rr.h,
+                              Color(0.30f, 0.44f, 0.22f, 0.70f), Color(0.16f, 0.24f, 0.12f, 0.10f));
+            r.drawRect2D(rr.x, rr.y, 3 * s, rr.h, lime);
+        }
+        text.drawRight(r, rr.x + rr.w - 8 * s, rr.y + 5 * s, row.title, 17 * s,
+                       enabled ? (sel ? Color(1.0f, 1.0f, 1.0f) : (hover ? white : Color(0.82f, 0.85f, 0.85f)))
+                               : (sel ? Color(0.62f, 0.64f, 0.64f) : dim));
+    }
+    // «Ваш уровень: 39» with a small gold rank medal at the bottom of the column.
+    float ly = H - 88 * s;
+    text.draw(r, 18 * s, ly, "Ваш уровень:", 15 * s, white);
+    text.draw(r, 18 * s + text.measure("Ваш уровень: ", 15 * s), ly, "39", 15 * s, white);
+    float mx = panelW - 62 * s, my = ly - 2 * s;
+    r.drawRect2D(mx, my, 24 * s, 24 * s, Color(0.72f, 0.58f, 0.20f, 1.0f));
+    r.drawRectOutline2D(mx, my, 24 * s, 24 * s, Color(0.95f, 0.82f, 0.40f, 0.9f), 1 * s);
+    r.drawRect2D(mx + 10 * s, my + 4 * s, 4 * s, 16 * s, Color(0.35f, 0.26f, 0.08f, 0.95f));
+    r.drawRect2D(mx + 4 * s, my + 10 * s, 16 * s, 4 * s, Color(0.35f, 0.26f, 0.08f, 0.95f));
+    // Footer: key hints right-aligned along the bottom, labels white, keys lime.
+    {
+        struct Hint { const char* label; const char* key; };
+        const Hint hints[] = {{"Списки лидеров", "ПКМ/F1"}, {"Сводка по игре", "G"},
+                              {"Друзья", "F"}, {"Назад", "ESC"}};
+        float fs = 14 * s;
+        // Measure the whole strip right-to-left from the right edge.
+        float total = 0.0f;
+        for (const Hint& h : hints)
+            total += text.measure(h.label, fs) + 6 * s + text.measure(h.key, fs) + 26 * s;
+        total -= 26 * s;
+        float x = W - 22 * s - total;
+        float fy = H - 34 * s;
+        for (const Hint& h : hints) {
+            text.draw(r, x, fy, h.label, fs, white);
+            x += text.measure(h.label, fs) + 6 * s;
+            text.draw(r, x, fy, h.key, fs, lime);
+            x += text.measure(h.key, fs) + 26 * s;
+        }
+    }
+    // ---- detail panel ----------------------------------------------------------------
+    const SurvivalRowDef& row = kSurvivalRows[survivalSel_];
+    bool enabled = row.map && row.map[0] != '\0';
+    float px = W * 0.615f, pw = W * 0.30f;
+    float py = H * 0.115f;
+    float headH = 26 * s;
+    float artH = pw * 0.44f;
+    // Header bar with the map title centred.
+    r.drawRect2D(px, py, pw, headH, Color(0.07f, 0.08f, 0.085f, 0.92f));
+    r.drawRect2D(px, py + headH, pw, 1 * s, Color(0.55f, 0.87f, 0.28f, 0.55f));
+    text.drawCentered(r, px + pw * 0.5f, py + 5 * s, row.title, 16 * s, white);
+    // Map art (its own loading shot when the map is shipped, a flat card otherwise).
+    float ay = py + headH + 1 * s;
+    unsigned art = 0;
+    if (enabled) {
+        auto it = survivalArt_.find(row.map);
+        if (it != survivalArt_.end()) art = it->second;
+        else if (hasLoadingArt(row.map)) {
+            art = tex.loadPNG(dataDir_ + "/art/loading_" + row.map + ".png");
+            survivalArt_[row.map] = art;
+        }
+    }
+    r.drawRect2D(px, ay, pw, artH, Color(0.10f, 0.11f, 0.12f, 0.95f));
+    if (art) {
+        // Cover-crop the 16:9 shot into the 2.25:1 panel window.
+        float texAr = 16.0f / 9.0f, winAr = pw / std::max(1.0f, artH);
+        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        if (winAr > texAr) { float keep = texAr / winAr; v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0; }
+        r.drawImageUV2D(px, ay, pw, artH, art, u0, v0, u1, v1, Color(0.96f, 0.96f, 0.96f, 1.0f));
+    } else {
+        r.drawRect2D(px, ay, pw, artH, Color(0.08f, 0.095f, 0.10f, 0.95f));
+        r.drawRectOutline2D(px + 1 * s, ay + 1 * s, pw - 2 * s, artH - 2 * s,
+                            Color(0.40f, 0.44f, 0.42f, 0.55f), 1 * s);
+        text.drawCentered(r, px + pw * 0.5f, ay + artH * 0.5f - 8 * s,
+                          enabled ? "НЕТ КАДРА" : "КАРТА В РАЗРАБОТКЕ", 12 * s, dim);
+    }
+    // Description text block (word-wrapped to the panel width).
+    float ty = ay + artH + 14 * s;
+    float tx = px + 10 * s, maxW = pw - 20 * s;
+    {
+        std::string line, rest = row.desc ? row.desc : "";
+        auto flush = [&](bool last) {
+            if (!line.empty()) {
+                text.draw(r, tx, ty, line, 14 * s, Color(0.90f, 0.92f, 0.92f));
+                ty += 22 * s;
+                line.clear();
+            }
+            (void)last;
+        };
+        std::string word;
+        for (size_t i = 0; i <= rest.size(); ++i) {
+            char ch = i < rest.size() ? rest[i] : ' ';
+            if (ch == ' ') {
+                std::string cand = line.empty() ? word : line + " " + word;
+                if (!word.empty() && text.measure(cand, 14 * s) > maxW) flush(false);
+                if (!word.empty()) line = line.empty() ? word : line + " " + word;
+                word.clear();
+            } else word += ch;
+        }
+        if (!word.empty()) { line = line.empty() ? word : line + " " + word; }
+        if (!line.empty()) { text.draw(r, tx, ty, line, 14 * s, Color(0.90f, 0.92f, 0.92f)); ty += 22 * s; }
+    }
+    ty += 12 * s;
+    text.draw(r, tx, ty, std::string("Сложность: ") + row.difficulty, 14 * s, Color(0.90f, 0.92f, 0.92f));
+    ty += 22 * s;
+    {
+        int best = enabled ? survivalBestWave(row.map) : 0;
+        text.draw(r, tx, ty, "Лучшая волна: " + (best > 0 ? std::to_string(best) : std::string("—")),
+                  14 * s, Color(0.90f, 0.92f, 0.92f));
+    }
+    ty += 26 * s;
+    // Leaderboard stub: РАНГ / ИГРОК / ВОЛНЫ header, one «БЕЗ РАНГА» row, striped empties.
+    float lbH = 22 * s;
+    r.drawRect2D(px, ty, pw, lbH, Color(0.24f, 0.27f, 0.27f, 0.95f));
+    text.draw(r, px + 6 * s, ty + 4 * s, "РАНГ", 12 * s, Color(0.80f, 0.82f, 0.82f));
+    text.draw(r, px + pw * 0.30f, ty + 4 * s, "ИГРОК", 12 * s, Color(0.80f, 0.82f, 0.82f));
+    text.drawRight(r, px + pw - 8 * s, ty + 4 * s, "ВОЛНЫ", 12 * s, Color(0.80f, 0.82f, 0.82f));
+    ty += lbH;
+    float rowsH = 22 * s;
+    for (int i = 0; i < 4; ++i) {
+        r.drawRect2D(px, ty, pw, rowsH, Color(0.13f, 0.145f, 0.15f, i == 0 ? 0.95f : 0.75f));
+        if (i == 0)
+            text.draw(r, px + 6 * s, ty + 4 * s, "БЕЗ РАНГА", 12 * s, Color(0.72f, 0.75f, 0.75f));
+        ty += rowsH + 1 * s;
+    }
+    r.drawRect2D(px, ty + 8 * s, pw, 14 * s, Color(0.18f, 0.205f, 0.20f, 0.92f));
+    if (!enabled) {
+        text.drawCentered(r, px + pw * 0.5f, ty + 42 * s, "СКОРО", 12 * s, Color(0.85f, 0.30f, 0.25f));
+    }
+}
+
 void Menus::openSettings(Game& game) {
     // Remember where the settings were opened from so Escape returns there (the pause menu
     // stays a pause menu, the splash the splash, a mode list its list).
@@ -447,6 +711,7 @@ void Menus::update(Input& input, Game& game) {
 
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
     if (screen_ == MenuScreen::Settings) { updateSettings(input, game, W, H); return; }
+    if (screen_ == MenuScreen::Survival) { updateSurvivalList(input, game, W, H); return; }
     if (screen_ == MenuScreen::SpecOps && specOpsModes_) { updateModePlate(input, game, W, H); return; }
     hoverTile_ = -1;
     modeHoverMouse_ = -1;
@@ -474,10 +739,12 @@ void Menus::update(Input& input, Game& game) {
 
 void Menus::activate(const std::string& action, Game& game) {
     if (action == "survival") {
-        // Mode plate -> Survival: the town map in survival mode, through the loading screen.
-        game.setReturnScreen(MenuScreen::SpecOps);
+        // Mode plate -> Survival: the map list (photo 27). A row launches its map through
+        // the loading screen (updateSurvivalList).
         closeModePlate();
-        game.startSurvival();
+        survivalSel_ = 0;
+        survivalPicked_ = -1;
+        show(MenuScreen::Survival);
     } else if (action == "solo") {
         // "Одиночная игра" opens the mode plate (photo 26): Survival, Tasks, Zombies. The
         // map is only launched once a mode is picked on the plate.
@@ -892,6 +1159,7 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
     float W = float(r.width()), H = float(r.height());
     float s = H / 720.0f;
     Color white(0.93f,0.95f,0.95f), lime(0.55f,0.87f,0.28f), dim(0.55f,0.58f,0.58f);
+    if (screen_ == MenuScreen::Survival) { renderSurvivalList(r, tex, text, now); return; }
     layoutItems(W, H);
 
     if (screen_ == MenuScreen::Pause) {
