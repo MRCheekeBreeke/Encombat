@@ -73,6 +73,17 @@ bool Game::init(const std::string& dataDir, bool dedicated, bool softwareRendere
                       std::to_string(weaponLib_.attachmentCount()) + " attachments");
 
     registerCommands();
+    // Settings saved by the settings screen live in config.ini under [cvars]; applying them
+    // right after the cvars exist means the very first applyCvars() below sees them.
+    if (persistConfig_) {
+        int applied = 0;
+        for (auto& k : cfg.keys("cvars")) {
+            std::string v = cfg.get("cvars", k, "");
+            if (v.empty() || !console_.hasCvar(k)) continue;
+            if (console_.setCvar(k, v, true)) ++applied;
+        }
+        if (applied) LOGI_C("config", "applied " + std::to_string(applied) + " saved setting(s) from config.ini [cvars]");
+    }
     g_physics = new PhysicsWorld();
     g_ballistics = new Ballistics();
     g_ballistics->setQuery([this](const Vec3& a, const Vec3& b, Vec3& p, Vec3& n, int& m, RigidBody** body) {
@@ -238,6 +249,7 @@ void Game::applyCvars() {
     audio_.setOcclusionEnabled(getI("snd_occlusion", 1) != 0);
     audio_.setSpeedOfSoundDelay(getI("snd_speed_of_sound", 1) != 0);
     audio_.setDspEnabled(getI("snd_dsp", 1) != 0);
+    audio_.setEnvironmentEnabled(getI("snd_env", 1) != 0);
     settings_.sensitivity = clampf(getF("sensitivity", 1.0f), 0.1f, 5.0f);
     player_.sensScale = settings_.sensitivity;
     if (g_renderer) {
@@ -335,6 +347,85 @@ void Game::saveSettings() {
     cfg.set("video", "mode", settings_.fullscreen ? "fullscreen" : "windowed");
     if (!cfg.save(configPath_)) LOGW_C("config", "could not save " + configPath_);
     else LOGI_C("config", "settings saved to " + configPath_);
+}
+
+// ---------------------------------------------------------------------------------------
+// Settings helpers (menus.cpp Settings screen): one cvar = one setting.  The value is
+// clamped to the cvar's own range by Console::setCvar(), so the UI cannot push a knob out
+// of its declared bounds.
+// ---------------------------------------------------------------------------------------
+// Integer-valued settings: a slider on these steps in whole units (quality 0..3, picmip
+// 0..3, voice count, particle budget, decal lifetime) instead of fractions of a unit.
+static bool scopeIsIntegerCvar(const std::string& cvar) {
+    static const char* kInt[] = {"r_quality", "mat_picmip", "snd_channels", "fx_maxparticles", "fx_decal_life",
+                                 "r_fullscreen", "r_vsync", "r_showfps", "cl_showtime", "cl_showpos",
+                                 "mat_fog", "mat_bumpmap", "r_shadows", "r_models", "r_nightvision",
+                                 "r_wireframe", "snd_mute", "snd_ambient", "snd_3d", "snd_hrtf",
+                                 "snd_doppler", "snd_occlusion", "snd_speed_of_sound", "snd_dsp",
+                                 "cl_autoreload", "cl_sprinttoggle", "phys_autojump", "cl_thirdperson",
+                                 "cl_hud", "cl_crosshair", "cl_consolecolor", "cl_consolefilter",
+                                 "in_developer", "fx_tracer", "developer"};
+    for (const char* n : kInt) if (cvar == n) return true;
+    return false;
+}
+
+bool Game::setSetting(const std::string& cvar, const std::string& value) {
+    if (!console_.hasCvar(cvar)) return false;
+    bool ok = console_.setCvar(cvar, value, true);
+    if (ok) persistCvar(cvar);
+    return ok;
+}
+
+void Game::persistCvar(const std::string& cvar) {
+    if (configPath_.empty() || !persistConfig_) return;
+    Config cfg; cfg.load(configPath_);
+    std::string val = console_.cvarValue(cvar);
+    if (val == console_.cvarDefault(cvar)) cfg.erase("cvars", cvar);   // keep the file minimal
+    else cfg.set("cvars", cvar, val);
+    if (!cfg.save(configPath_)) LOGW_C("config", "could not save " + configPath_);
+}
+
+bool Game::toggleSetting(const std::string& cvar) {
+    if (!console_.hasCvar(cvar)) return false;
+    std::string cur = lower(trim(console_.cvarValue(cvar)));
+    bool on = cur == "1" || cur == "true" || cur == "yes" || cur == "on";
+    return setSetting(cvar, on ? "0" : "1");
+}
+
+bool Game::nudgeSetting(const std::string& cvar, float dir) {
+    float mn = 0.0f, mx = 0.0f;
+    if (!console_.hasCvar(cvar) || !console_.cvarRange(cvar, mn, mx)) return false;
+    float cur = 0.0f;
+    try { cur = std::stof(console_.cvarValue(cvar)); } catch (...) { return false; }
+    const float span = mx - mn;
+    const bool integerKnob = scopeIsIntegerCvar(cvar);
+    float step = span * 0.05f;                       // 5 % of the range per press
+    if (integerKnob) step = std::max(1.0f, std::round(span / 20.0f));
+    else if (span >= 100.0f) step = std::max(1.0f, std::round(span / 20.0f / 10.0f) * 10.0f);
+    float v = clampf(cur + dir * step, mn, mx);
+    char buf[32];
+    if (integerKnob) std::snprintf(buf, sizeof(buf), "%d", int(std::round(v)));
+    else std::snprintf(buf, sizeof(buf), "%.3g", v);
+    return setSetting(cvar, buf);
+}
+
+bool Game::setSettingFraction(const std::string& cvar, float frac) {
+    float mn = 0.0f, mx = 0.0f;
+    if (!console_.hasCvar(cvar) || !console_.cvarRange(cvar, mn, mx)) return false;
+    frac = clampf(frac, 0.0f, 1.0f);
+    float v = mn + (mx - mn) * frac;
+    // Integer knobs (quality 0..3, channels 1..256) snap; continuous ones keep decimals.
+    const bool integerKnob = std::fabs(mn - std::round(mn)) < 1e-4f && std::fabs(mx - std::round(mx)) < 1e-4f &&
+                             scopeIsIntegerCvar(cvar);
+    char buf[32];
+    if (integerKnob) std::snprintf(buf, sizeof(buf), "%d", int(std::round(v)));
+    else std::snprintf(buf, sizeof(buf), "%.3g", v);
+    return setSetting(cvar, buf);
+}
+
+bool Game::resetSetting(const std::string& cvar) {
+    if (!console_.hasCvar(cvar)) return false;
+    return setSetting(cvar, console_.cvarDefault(cvar));
 }
 
 void Game::persistDsp() {
@@ -1083,8 +1174,147 @@ void Game::updateAmbience(float dt) {
     ambTimer_ -= dt;
     if (ambTimer_ <= 0.0f) {
         ambTimer_ = 999.0f;   // played once as a long loop; restarted when the map changes
-        if (!ambSound_.empty()) audio_.play(ambSound_, 0.35f, 1.0f, true);
+        if (!ambSound_.empty()) audio_.playAmbience(ambSound_, 0.35f, 1.0f, true);
     }
+}
+
+// =====================================================================================
+// Environment acoustics (snd_env)
+// =====================================================================================
+// The listener stands somewhere: open sky, a corridor/alley, a room or a huge hall.  The
+// probe casts 8 horizontal rays at eye height plus one straight up (two-way traced from the
+// geometry, the same query occlusion uses) and turns the result into the acoustic room the
+// mixer reverbs into:
+//   * ceiling height + how far the nearest walls are decide the zone (corridor / room / hall),
+//   * open directions (no wall within 40 m) decide how much of the outdoor ambience leaks in
+//     and WHERE from: the leak pans toward the opening, so a shot heard through a doorway on
+//     the right puts the street ambience on the right,
+//   * a closed room also gets its own low room tone (the "indoor ambience" the room has of
+//     its own, distinct from the street bed outside).
+void Game::updateEnvironment(float dt) {
+    envTimer_ -= dt;
+    if (envTimer_ > 0.0f) return;
+    envTimer_ = 0.10f;                       // ~10 Hz, same budget class as occlusion
+    AudioEngine::Environment e;              // defaults = open sky, dry
+    e.wet = 0.0f; e.roomTone = 0.0f; e.outsideLeak = 1.0f; e.leakPan = 0.0f; e.zone = 0;
+    e.dry = 1.0f; e.tail = 0.30f; e.damp = 0.60f; e.size = 0.40f; e.predelay = 0.0f;
+    e.lowCut = 0.10f; e.brightness = 0.85f; e.roomSend = 0.0f;
+    // Outside the playable bounds there is no room (the terrain apron, the border ring).
+    EnvReport rep;
+    const auto& lvBounds = world_.level();
+    const Vec3 feet = player_.pos;
+    const bool inBounds = feet.x >= lvBounds.boundsMin.x && feet.x <= lvBounds.boundsMax.x &&
+                          feet.z >= lvBounds.boundsMin.z && feet.z <= lvBounds.boundsMax.z;
+    if (!world_.loaded() || !inGame_ || !inBounds) {
+        audio_.setEnvironment(e);            // menus / no level / outside: no room
+        envReport_ = rep;
+        return;
+    }
+    const Vec3 L = player_.camera().pos;
+    static const float kAng[8] = {0.0f, 45.0f, 90.0f, 135.0f, 180.0f, 225.0f, 270.0f, 315.0f};
+    const float kReach = 60.0f;
+    float dist[8];
+    int nOpen = 0, nNear = 0, nHit = 0;
+    float distSum = 0.0f;
+    Vec3 openSum(0.0f);
+    for (int i = 0; i < 8; ++i) {
+        float a = kAng[i] * (3.14159265f / 180.0f);
+        Vec3 dir(std::sin(a), 0.0f, std::cos(a));
+        Vec3 from = L + Vec3(0.0f, 0.10f, 0.0f);
+        Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
+        float d = kReach;
+        if (traceSegment(from, from + dir * kReach, hit, nrm, mat, &body) && mat >= 0)
+            d = glm::length(hit - from);
+        dist[i] = d;
+        if (d >= 40.0f) { ++nOpen; openSum += dir; }
+        else {
+            ++nHit; distSum += d;
+            if (d < 6.0f) ++nNear;
+        }
+    }
+    // Ceiling: straight up (also two-way is unnecessary - the roof is a real box).
+    Vec3 upHit, upN; int upMat = 0; RigidBody* upBody = nullptr;
+    float ceiling = -1.0f;
+    if (traceSegment(L + Vec3(0.0f, 0.15f, 0.0f), L + Vec3(0.0f, kReach, 0.0f), upHit, upN, upMat, &upBody) &&
+        upMat >= 0) {
+        ceiling = upHit.y - L.y;
+    }
+    // Only real walls count toward the mean depth: a probe that ran out past 40 m is "far".
+    const float depth = nHit > 0 ? distSum / float(nHit) : kReach;
+    // A real roof is at least ~1.6 m above the eyes; anything closer is the top of a box
+    // the probe is standing in (a crate, a low wall) and means "open sky".
+    const bool indoor = ceiling > 1.6f && ceiling < 18.0f;
+    int zone;                                 // 0 open, 1 corridor, 2 room, 3 hall
+    if (!indoor) {
+        if (nNear >= 5 && depth <= 9.0f) zone = 1;   // an alley between walls, sky above
+        else zone = 0;
+    } else if (ceiling >= 4.2f && depth >= 9.0f) {
+        zone = 3;                                    // a tall, wide hall (warehouse / prayer hall)
+    } else if (nNear >= 4 && depth <= 7.0f) {
+        zone = 1;                                    // a corridor: walls close on both sides
+    } else {
+        zone = 2;                                    // an ordinary room
+    }
+    // Direction of the opening relative to the listener: a door on the right must put the
+    // outdoor leak on the right (pan +1), not somewhere behind the camera.
+    float leakPan = 0.0f;
+    if (nOpen > 0) {
+        Vec3 flat = Vec3(openSum.x, 0.0f, openSum.z);
+        float len = glm::length(flat);
+        if (len > 1e-4f) {
+            flat /= len;
+            float cy = std::cos(player_.yaw), sy = std::sin(player_.yaw);
+            Vec3 right(cy, 0.0f, -sy);          // same basis as AudioEngine::computeSpatial
+            leakPan = glm::dot(flat, right);
+        }
+    }
+    // Per-zone acoustic profile.  `size` scales the reverb delays, `tail` its feedback,
+    // `damp` the high-frequency loss inside the loop, `lowCut` the low end of the return.
+    switch (zone) {
+        case 0:                               // open ground: no tail at all, a hint of far field
+            e.wet = 0.0f; e.tail = 0.30f; e.damp = 0.65f; e.size = 0.40f;
+            e.predelay = 0.0f; e.lowCut = 0.25f; e.brightness = 0.80f; e.roomTone = 0.0f;
+            break;
+        case 1:                               // corridor / alley: short bright slap, no lows
+            e.wet = 0.32f; e.tail = 0.46f; e.damp = 0.42f; e.size = 0.34f;
+            e.predelay = 5.0f; e.lowCut = 0.55f; e.brightness = 1.20f; e.roomTone = 0.18f;
+            break;
+        case 2:                               // room: tight, fairly bright decay
+            e.wet = 0.50f; e.tail = 0.60f; e.damp = 0.52f; e.size = 0.56f;
+            e.predelay = 9.0f; e.lowCut = 0.30f; e.brightness = 0.95f; e.roomTone = 0.34f;
+            break;
+        default:                              // hall: long, darker tail
+            e.wet = 0.62f; e.tail = 0.80f; e.damp = 0.30f; e.size = 0.92f;
+            e.predelay = 22.0f; e.lowCut = 0.12f; e.brightness = 1.05f; e.roomTone = 0.22f;
+            break;
+    }
+    // How much of the outdoor bed gets through: none from a sealed bunker, everything in
+    // the open, and proportionally more the more openings there are.
+    const float openFrac = float(nOpen) / 8.0f;
+    if (zone == 0) e.outsideLeak = 1.0f;
+    else if (zone == 1 && !indoor) e.outsideLeak = 0.72f;             // open alley
+    else e.outsideLeak = clampf(0.16f + 0.62f * openFrac, 0.10f, 0.85f);
+    e.leakPan = (nOpen > 0) ? clampf(leakPan, -1.0f, 1.0f) : 0.0f;
+    e.roomSend = 1.0f;
+    // A bigger measured ceiling/floor makes the hall physically bigger (longer delays).
+    if (zone == 3) e.size = clampf(0.80f + (ceiling - 4.5f) * 0.02f, 0.80f, 1.0f);
+    e.zone = zone;
+    audio_.setEnvironment(e);
+    rep.zone = zone; rep.wet = e.wet; rep.leak = e.outsideLeak; rep.leakPan = e.leakPan;
+    rep.ceiling = ceiling; rep.openFrac = openFrac; rep.depth = depth;
+    envReport_ = rep;
+}
+
+std::string Game::environmentLine() const {
+    const EnvReport& r = envReport_;
+    std::string s = std::string("env zone=") + AudioEngine::environmentZoneName(r.zone) +
+                    " wet=" + std::to_string(int(r.wet * 100.0f + 0.5f)) + "% leak=" +
+                    std::to_string(int(r.leak * 100.0f + 0.5f)) + "% leakPan=" +
+                    std::to_string(int(r.leakPan * 100.0f)) + "% ceiling=" +
+                    (r.ceiling < 0.0f ? std::string("sky") : std::to_string(r.ceiling)) +
+                    " open=" + std::to_string(int(r.openFrac * 100.0f + 0.5f)) + "% depth=" +
+                    std::to_string(r.depth);
+    return s;
 }
 
 void Game::interactPickup() {
@@ -1234,6 +1464,7 @@ void Game::tick(float dt) {
         });
     }
     updateAmbience(dt);
+    updateEnvironment(dt);
     audio_.update(dt);
     if (g_ballistics && inGame_) g_ballistics->update(dt);
     // Flying rockets: a moving 3D emitter (rocket_loop) whose pitch shifts with the Doppler
@@ -2074,8 +2305,17 @@ void Game::handleInput(Input& input) {
     handleConsoleInput(input);
     if (console_.fullOpen || console_.stripOpen) return;
 
-    if (!inGame_) { menus_.update(input, *this); return; }
-    if (paused_) { menus_.update(input, *this); return; }
+    if (!inGame_) {
+        // F2 opens the settings screen from anywhere in the menus (splash, mode lists).
+        if (input.pressed(Key::F2) && !menus_.settingsOpen()) menus_.openSettings(*this);
+        menus_.update(input, *this);
+        return;
+    }
+    if (paused_) {
+        if (input.pressed(Key::F2) && !menus_.settingsOpen()) menus_.openSettings(*this);
+        menus_.update(input, *this);
+        return;
+    }
 
     if (input.pressed(Key::Escape)) {
         // A scripted display level (snd_test) cannot be paused meaningfully: Esc leaves it

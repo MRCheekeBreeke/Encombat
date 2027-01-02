@@ -7,7 +7,7 @@
 ```bash
 make -j4                                   # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data    # пересобрать ассеты, уровни, assets.epk (~150 с)
-./build/encombat_tests --data data         # 522 проверки, ~12 с
+./build/encombat_tests --data data         # 573 проверки, ~13 с
 ./build/encombat --data data               # игра
 ```
 
@@ -85,11 +85,13 @@ Alt+Enter — полноэкранный/оконный режим, `~` — ко
 | `[audio]` | `dsp_master` | DSP-цепочка мастера (пресет или spec) |
 | `[audio]` | `dsp_global` | DSP-цепочка всех голосов |
 | `[audio]` | `dsp_sound.<имя>` | правило: цепочка для конкретного звука |
+| `[cvars]` | `<cvar> = <значение>` | всё, что менялось в экране настроек (и любой cvar через `set`/консоль): применяется на старте после `applyCvars()` |
 
 Файл создаётся/переписывается, когда что-то из этого меняется из консоли (например
-`sensitivity 1.2`, `renderer software`, `dsp_master master_punch`) — команда `config save`
-сохраняет настройки вручную, `config show` печатает. В тестовом прогоне конфиг не пишется
-(read-only сессия), поэтому `renderer` из консоли сообщает «config not saved».
+`sensitivity 1.2`, `renderer software`, `dsp_master master_punch`) или из экрана настроек
+(«Настройки» в меню, `F2`), — команда `config save` сохраняет настройки вручную,
+`config show` печатает. В тестовом прогоне конфиг не пишется (read-only сессия), поэтому
+`renderer` из консоли сообщает «config not saved».
 
 ## Звук и вывод
 

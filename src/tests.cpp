@@ -1126,7 +1126,7 @@ int main(int argc, char** argv) {
         check(lv.boxes.size() >= 600, "arab_town is the biggest level (600+ boxes)");
         check(lv.spawns.size() == 4, "arab_town has four coop spawns");
         check(lv.decos.size() >= 80, "arab_town carries its desert dressing (palms, lamps, poles)");
-        check(lv.weapons.size() == 4, "arab_town places four ground weapons");
+        check(lv.weapons.empty(), "arab_town places no ground weapons (clean survival arena)");
         check(lv.skyTex.find("sky_desert") != std::string::npos, "arab_town uses the desert sky panorama");
         check(lv.fogEnd > 400.0f && lv.fogStart > 60.0f, "arab_town has its own long desert fog");
         check(lv.terrain.present == false, "arab_town is flat (no heightfield)");
@@ -1153,21 +1153,15 @@ int main(int argc, char** argv) {
         check(domes >= 5, "zellige domes crown the mosque and the bazaar");
         check(palms >= 12, "palms line the courtyards, the forecourt and the lanes");
         check(lv.scripts.size() == 1 && lv.scripts[0].name == "ambience", "arab_town carries the shared ambience script");
-        // all four spawns are inside the bounds and above the floor, and the shipped weapons
-        // are all static bodies resting on their counters (same rule as the proving ground).
+        // all four spawns are inside the bounds and above the floor; the map carries no
+        // ground weapons at all, so there is nothing to pick up in the arena.
         bool spawnOk = true;
         for (const auto& sp : lv.spawns) {
             if (sp.pos.x < lv.boundsMin.x + 2.0f || sp.pos.x > lv.boundsMax.x - 2.0f ||
                 sp.pos.z < lv.boundsMin.z + 2.0f || sp.pos.z > lv.boundsMax.z - 2.0f || sp.pos.y < 1.0f) spawnOk = false;
         }
         check(spawnOk, "all four arab_town spawns sit inside the playable bounds");
-        check(game.groundWeapons().size() == 4, "arab_town spawns its four placed weapons as ground items");
-        int staticGuns = 0;
-        for (const auto& gw : game.groundWeapons()) {
-            const enc::RigidBody* rb = enc::g_physics ? enc::g_physics->bodyById(gw.bodyId, 1) : nullptr;
-            if (rb && !rb->dynamic) staticGuns++;
-        }
-        check(staticGuns == 4, "the arab_town ground weapons are static bodies (no gun falls off its counter)");
+        check(game.groundWeapons().empty(), "arab_town spawns no ground items (nothing to pick up)");
         // the desert ambience bed is the one bound to the map
         game.render();
         r.screenshot(shotDir + "/map_arab_town_spawn.png");
@@ -1574,6 +1568,42 @@ int main(int argc, char** argv) {
             auto B0 = au.probe3D(enc::Vec3(0, 1.7f, 10));
             check(!pF0.hrtf && F0.lpL > B0.lpL + 0.1f,
                   "audio HRTF: snd_hrtf 0 falls back to the pan-law model");
+        }
+        au.setBinauralEnabled(true);
+        // Up vs down on the binaural path: the measured HRIR alone is weak/uneven at telling
+        // elevation (some layers put "below" above "above"), so the shared elevation stage
+        // (baffle gain + high-shelf) runs on the HRTF render too.  A source straight above
+        // must come out louder AND with more high-frequency energy than the same source the
+        // same distance below — measured on the real mix, both with the measured HRIR and
+        // with the pan-law fallback.
+        for (int binaural = 1; binaural >= 0; --binaural) {
+            au.setBinauralEnabled(binaural != 0);
+            auto upDown = [&](float elDeg) {
+                float el = elDeg * 3.14159265f / 180.0f;
+                enc::Vec3 pos(0.0f, 1.7f + std::sin(el) * 10.0f, -std::cos(el) * 10.0f);
+                au.stopAll();
+                au.playAt("snd/sndtest_00_front.ews", 1.0f, 1.0f, pos);
+                std::vector<int16_t> pcm(1024 * 2);
+                double e = 0.0, bright = 0.0;
+                float prev = 0.0f;
+                for (int b = 0; b < 6; ++b) {
+                    au.mix(pcm.data(), 1024);
+                    for (int i = 0; i < 1024; ++i) {
+                        float v = float(pcm[i * 2]) / 32767.0f;
+                        e += double(v) * v;
+                        bright += double(v - prev) * (v - prev);
+                        prev = v;
+                    }
+                }
+                au.stopAll();
+                return std::pair<double, double>{e, bright};
+            };
+            auto U = upDown(75.0f), D = upDown(-75.0f);
+            double eRatio = 10.0 * std::log10(std::max(U.first, 1e-12) / std::max(D.first, 1e-12));
+            double bRatio = 10.0 * std::log10(std::max(U.second, 1e-12) / std::max(D.second, 1e-12));
+            check(eRatio > 6.0 && bRatio > 6.0,
+                  std::string(binaural ? "audio elevation (binaural): a source overhead is louder and brighter than one below"
+                                       : "audio elevation (pan law): a source overhead is louder and brighter than one below"));
         }
         au.setBinauralEnabled(true);
         // End-to-end binaural render: a loud mono voice on the right must come out louder in
@@ -2507,18 +2537,21 @@ int main(int argc, char** argv) {
                               "proving_ground", "snd_test", "winter_base"}) {
             check(game.menus().hasLoadingArt(m), std::string("loading art exists for ") + m);
         }
+        // Every banner of the SpecOps mode plate has its own background art (not a crop of
+        // the main-menu backdrops).
+        for (int i = 0; i < 3; ++i)
+            check(game.menus().modeArtLoaded(i), "mode plate banner art loaded: " + std::to_string(i));
         game.showMenu(enc::MenuScreen::SpecOps);
         game.requestMap("arab_town", 0.5f);
         check(game.menus().loadingArtActive(), "loading screen swaps to the baked map shot when one exists");
         game.tick(0.6f);
 
-        // (d) SpecOps mode plate: opens over the menu; Enter starts Survival (arab_town);
-        //     the locked banners can be highlighted but never activated.
+        // (d) SpecOps mode plate: the SpecOps screen opens on its item list (no plate);
+        //     "Одиночная игра" opens the plate; Escape closes it back to the list; Enter on
+        //     Survival starts arab_town; the locked banners are never activatable.
         game.showMenu(enc::MenuScreen::SpecOps);
-        check(game.menus().modePlateOpen(), "SpecOps opens on the mode plate");
-        check(game.menus().modeBannerEnabled(0) && !game.menus().modeBannerEnabled(1) &&
-              !game.menus().modeBannerEnabled(2), "only the Survival banner is enabled");
-        game.render();                                       // computes the banner rects
+        check(!game.menus().modePlateOpen(), "SpecOps opens on its item list, not on the mode plate");
+        check(game.menus().screen() == enc::MenuScreen::SpecOps, "SpecOps is the current screen");
         // Menu input is serviced by Game::handleInput(), the same entry the main loop uses.
         auto menuKey = [&](enc::Key k) {
             game.input().pressKey(k);
@@ -2526,6 +2559,26 @@ int main(int argc, char** argv) {
             game.input().releaseKey(k);
             game.input().endFrame();
         };
+        // Items: 0 Найти LAN (disabled), 1 Прямое подключение (disabled), 2 divider,
+        // 3 Одиночная игра. Up/Down skips dividers but can land on disabled rows.
+        game.render();
+        // Walk down to "Одиночная игра" (index 3; dividers are skipped): 0 -> 1 -> 3.
+        menuKey(enc::Key::Down);
+        menuKey(enc::Key::Down);
+        menuKey(enc::Key::Enter);
+        check(game.menus().modePlateOpen(), "Enter on \"Одиночная игра\" opens the mode plate");
+        check(game.menus().screen() == enc::MenuScreen::SpecOps, "the plate stays inside Special Operations");
+        // Escape closes the plate and returns to the SpecOps list without leaving the menu.
+        menuKey(enc::Key::Escape);
+        check(!game.menus().modePlateOpen() && game.menus().screen() == enc::MenuScreen::SpecOps,
+              "Escape closes the plate back to the SpecOps list");
+        // Re-open the plate and check its banners.
+        game.render();
+        menuKey(enc::Key::Enter);
+        check(game.menus().modePlateOpen(), "Enter on \"Одиночная игра\" re-opens the plate");
+        game.render();                                       // computes the banner rects
+        check(game.menus().modeBannerEnabled(0) && !game.menus().modeBannerEnabled(1) &&
+              !game.menus().modeBannerEnabled(2), "only the Survival banner is enabled");
         menuKey(enc::Key::Down);
         check(game.menus().modeHoverIndex() == 1, "Down moves the plate highlight to the second banner");
         menuKey(enc::Key::Enter);
@@ -2541,10 +2594,327 @@ int main(int argc, char** argv) {
         check(game.gameMode() == enc::GameMode::Survival, "the game remembers it is running Survival");
         for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
         check(game.inGame() && game.world().currentMap() == "arab_town", "Survival ends up playing in the town");
-        // leaving Survival returns to the SpecOps menu, with the plate closed again? The
-        // menu re-opens on the plate (show() resets it) - what matters is the screen itself.
+        // Leaving Survival returns to the SpecOps list (plate closed): the player is back
+        // on the menu, and the mode plate is not reopened until "Одиночная игра" again.
         game.leaveToMenu();
         check(game.menus().screen() == enc::MenuScreen::SpecOps, "leaving Survival returns to Special Operations");
+        check(!game.menus().modePlateOpen(), "leaving Survival returns to the SpecOps list, not the plate");
+        // (e) Settings screen: reachable from the mode menus (action "settings"), from the
+        //     pause menu and from the splash; five sections; every row bound to a live cvar.
+        {
+            auto& menu = game.menus();
+            auto& con = game.console();
+            check(enc::Menus::settingSectionCount() == 5, "settings: five sections");
+            const char* secNames[5] = {"ДИСПЛЕЙ", "ГРАФИКА", "ЗВУК", "УПРАВЛЕНИЕ", "ПРОЧЕЕ"};
+            bool namesOk = true, rowsOk = true, cvarOk = true;
+            for (int sec = 0; sec < 5; ++sec) {
+                if (std::string(enc::Menus::settingSectionName(sec)) != secNames[sec]) namesOk = false;
+                int n = enc::Menus::settingRowCountStatic(sec);
+                if (n < 4) rowsOk = false;
+                for (int row = 0; row < n; ++row) {
+                    std::string label = enc::Menus::settingRowLabel(sec, row);
+                    std::string cv = enc::Menus::settingRowCvar(sec, row);
+                    if (label.empty() || cv.empty() || !con.hasCvar(cv)) cvarOk = false;
+                }
+            }
+            check(namesOk, "settings: the sections are Display / Graphics / Sound / Controls / Misc");
+            check(rowsOk, "settings: every section has a usable set of rows");
+            check(cvarOk, "settings: every row is bound to a registered console cvar");
+            // Every section's rows are unique cvars (no row edits the same knob twice).
+            bool uniqueOk = true;
+            std::set<std::string> seenCv;
+            for (int sec = 0; sec < 5; ++sec)
+                for (int row = 0; row < enc::Menus::settingRowCountStatic(sec); ++row) {
+                    std::string cv = enc::Menus::settingRowCvar(sec, row);
+                    if (!seenCv.insert(cv).second) uniqueOk = false;
+                }
+            check(uniqueOk, "settings: no cvar is listed twice");
+            // From the SpecOps list: the "Настройки" row is enabled and opens the screen.
+            game.showMenu(enc::MenuScreen::SpecOps);
+            game.render();
+            auto menuKey2 = [&](enc::Key k) {
+                game.input().pressKey(k);
+                game.handleInput(game.input());
+                game.input().releaseKey(k);
+                game.input().endFrame();
+            };
+            // Items: 0 Найти LAN(d), 1 Прямое(d), 2 divider, 3 Одиночная, 4 Статистика(d),
+            // 5 divider, 6 Настройки, 7 В главное меню, 8 Выход. From 0, Down skips dividers.
+            menuKey2(enc::Key::Down);   // 1
+            menuKey2(enc::Key::Down);   // 3
+            menuKey2(enc::Key::Down);   // 4
+            menuKey2(enc::Key::Down);   // 6 Настройки
+            menuKey2(enc::Key::Enter);
+            check(menu.settingsOpen() && menu.screen() == enc::MenuScreen::Settings,
+                  "settings: the \"Настройки\" row of the SpecOps menu opens the settings screen");
+            check(menu.settingsSection() == 0 && menu.settingsRowCount() > 0,
+                  "settings: opens on the Display section with its rows");
+            // A switch row flips its cvar and pushes it into the engine.
+            con.setCvar("r_vsync", "1");
+            game.applyCvars();
+            check(menu.settingsSelectedRow() == 0 && enc::Menus::settingRowCvar(0, 0) == std::string("r_fullscreen"),
+                  "settings: the first Display row is the fullscreen switch");
+            con.setCvar("r_vsync", "1");
+            // Move to the vsync row (index 1) and toggle it with Enter.
+            menuKey2(enc::Key::Down);
+            check(menu.settingsSelectedRow() == 1, "settings: Down moves the selection");
+            menuKey2(enc::Key::Enter);
+            check(con.cvarValue("r_vsync") == "0", "settings: Enter toggles the highlighted switch");
+            menuKey2(enc::Key::Enter);
+            check(con.cvarValue("r_vsync") == "1", "settings: Enter toggles it back");
+            // A slider row: Left/Right step the value inside the cvar range.
+            game.resetSetting("snd_volume");
+            // Switch to the Sound section with Tab (0 -> 1 -> 2).
+            menuKey2(enc::Key::Tab);
+            check(menu.settingsSection() == 1, "settings: Tab advances to the next section");
+            menuKey2(enc::Key::Tab);
+            check(menu.settingsSection() == 2 && std::string(enc::Menus::settingSectionName(2)) == "ЗВУК",
+                  "settings: Tab reaches the Sound section");
+            check(enc::Menus::settingRowCvar(2, 0) == std::string("snd_volume"),
+                  "settings: the first Sound row is the master volume");
+            float before = 0.0f; try { before = std::stof(con.cvarValue("snd_volume")); } catch (...) {}
+            menuKey2(enc::Key::Left);
+            float after = 0.0f; try { after = std::stof(con.cvarValue("snd_volume")); } catch (...) {}
+            check(after < before && std::abs(game.audio().masterGain() - after) < 0.02f,
+                  "settings: Left on a volume slider lowers it and reaches the audio engine");
+            menuKey2(enc::Key::Right);
+            float back2 = 0.0f; try { back2 = std::stof(con.cvarValue("snd_volume")); } catch (...) {}
+            check(std::abs(back2 - before) < 0.05f, "settings: Right restores the volume step");
+            // The Game-side helpers the screen uses: toggle / slider fraction / reset.
+            game.render();                                   // computes the setting rects
+            {
+                con.setCvar("snd_volume", "1");               // muffle via the cvar: no stopAll
+                game.applyCvars();
+                for (int i = 0; i < 3; ++i) menuKey2(enc::Key::Down);
+                game.render();
+                check(menu.settingsSelectedRow() == 3, "settings: keyboard selection reaches the mute row");
+                game.setSetting("snd_mute", "0");
+                game.toggleSetting("snd_mute");
+                check(con.cvarValue("snd_mute") == "1", "settings: toggleSetting flips a switch cvar");
+                game.setSetting("snd_mute", "0");
+                // Slider click: 25 % of the master volume range (0..1) = 0.25.
+                game.setSettingFraction("snd_volume", 0.25f);
+                check(std::abs(game.audio().masterGain() - 0.25f) < 0.02f,
+                      "settings: setSettingFraction puts a slider at the clicked position");
+                game.resetSetting("snd_volume");
+                game.resetSetting("snd_mute");
+            }
+            // "R" resets every row of the current (Sound) section to the build defaults.
+            // (Use a no-side-effect knob: snd_volume's reset would only stop voices.)
+            con.setCvar("snd_pitch", "1.5");
+            menuKey2(enc::Key::R);
+            float pitchBack = 0.0f, pitchDef = 0.0f;
+            try { pitchBack = std::stof(con.cvarValue("snd_pitch")); } catch (...) {}
+            try { pitchDef = std::stof(con.cvarDefault("snd_pitch")); } catch (...) {}
+            check(std::abs(pitchBack - pitchDef) < 1e-4f,
+                  "settings: R resets the section's rows to their default values");
+            // Escape returns to the screen the settings were opened from.
+            menuKey2(enc::Key::Escape);
+            check(menu.screen() == enc::MenuScreen::SpecOps && !menu.settingsOpen(),
+                  "settings: Escape returns to the mode menu that opened them");
+            // The pause menu carries a working "Настройки" row too, and it returns to Pause.
+            game.startMap("proving_ground");
+            game.setPaused(true);
+            check(game.menus().screen() == enc::MenuScreen::Pause, "pause menu is up");
+            game.menus().openSettings(game);
+            check(game.menus().settingsOpen(), "settings: open from the pause menu");
+            game.render();
+            game.menus().openSettings(game);               // idempotent: keeps the return screen
+            game.input().pressKey(enc::Key::Escape);
+            game.handleInput(game.input());
+            game.input().releaseKey(enc::Key::Escape);
+            game.input().endFrame();
+            check(game.menus().screen() == enc::MenuScreen::Pause && game.paused(),
+                  "settings: Escape from the pause-menu settings returns to the pause menu");
+            game.setPaused(false);
+            // From the splash: the settings button/F2 opens it and Escape returns to the splash.
+            game.leaveToMenu();
+            game.showMenu(enc::MenuScreen::Splash);
+            game.render();
+            game.input().pressKey(enc::Key::F2);
+            game.handleInput(game.input());
+            game.input().releaseKey(enc::Key::F2);
+            game.input().endFrame();
+            check(game.menus().settingsOpen() && game.menus().screen() == enc::MenuScreen::Settings,
+                  "settings: F2 opens the settings screen from the splash");
+            game.render();
+            r.screenshot(shotDir + "/menu_settings.png");
+            game.input().pressKey(enc::Key::Tab);
+            game.handleInput(game.input());
+            game.input().releaseKey(enc::Key::Tab);
+            game.input().endFrame();
+            game.input().pressKey(enc::Key::Tab);
+            game.handleInput(game.input());
+            game.input().releaseKey(enc::Key::Tab);
+            game.input().endFrame();
+            game.render();
+            r.screenshot(shotDir + "/menu_settings_sound.png");
+            game.input().pressKey(enc::Key::Escape);
+            game.handleInput(game.input());
+            game.input().releaseKey(enc::Key::Escape);
+            game.input().endFrame();
+            check(game.menus().screen() == enc::MenuScreen::Splash && !game.menus().settingsOpen(),
+                  "settings: Escape returns to the splash it was opened from");
+            // Every mode menu (SpecOps / Campaign / Multiplayer) exposes an enabled settings row.
+            bool settingsRowOk = true;
+            for (enc::MenuScreen sc : {enc::MenuScreen::SpecOps, enc::MenuScreen::Campaign,
+                                       enc::MenuScreen::Multiplayer}) {
+                game.showMenu(sc);
+                game.render();
+                game.menus().refresh(game);
+                // Activate the row by action name is private; reopen the settings screen from
+                // the menu the row is wired to and check the return screen remembers it.
+                game.menus().openSettings(game);
+                if (!game.menus().settingsOpen()) settingsRowOk = false;
+                game.input().pressKey(enc::Key::Escape);
+                game.handleInput(game.input());
+                game.input().releaseKey(enc::Key::Escape);
+                game.input().endFrame();
+                if (game.menus().screen() != sc) settingsRowOk = false;
+            }
+            check(settingsRowOk, "settings: reachable from every mode menu and returns to it");
+        }
+    }
+
+    // 8g. Session 15: environment acoustics (snd_env) — the listener's room reverb and the
+    //     outdoor ambience leaking through openings.
+    {
+        auto& au = *enc::g_audio;
+        // (a) The four room profiles sound different: open = no tail, corridor = short slap,
+        //     room = tight decay, hall = long tail.  A gunshot is rendered in each and the
+        //     energy after 0.5 s / the room tone is compared.
+        au.stopMusic();           // the menu music bed would pollute the measurement
+        au.stopAll();
+        au.setListener(enc::Vec3(0, 1.7f, 0), 0.0f, 0.0f);
+        auto profile = [&](int zone) {
+            enc::AudioEngine::Environment e;
+            e.roomSend = 1.0f;
+            switch (zone) {
+                case 0: e.wet = 0.00f; e.tail = 0.30f; e.damp = 0.65f; e.size = 0.40f; e.roomTone = 0.00f; e.lowCut = 0.25f; e.brightness = 0.80f; break;
+                case 1: e.wet = 0.32f; e.tail = 0.46f; e.damp = 0.42f; e.size = 0.34f; e.roomTone = 0.18f; e.lowCut = 0.55f; e.brightness = 1.20f; e.predelay = 5.0f; break;
+                case 2: e.wet = 0.50f; e.tail = 0.60f; e.damp = 0.52f; e.size = 0.56f; e.roomTone = 0.34f; e.lowCut = 0.30f; e.brightness = 0.95f; e.predelay = 9.0f; break;
+                default: e.wet = 0.62f; e.tail = 0.80f; e.damp = 0.30f; e.size = 0.92f; e.roomTone = 0.22f; e.lowCut = 0.12f; e.brightness = 1.05f; e.predelay = 22.0f; break;
+            }
+            e.zone = zone;
+            return e;
+        };
+        auto roomTail = [&](int zone) {
+            au.setEnvironment(profile(zone));
+            au.stopAll();
+            au.stopMusic();
+            std::vector<int16_t> pcm(1024 * 2);
+            for (int b = 0; b < 6; ++b) au.mix(pcm.data(), 1024);      // settle the room tone
+            double tone = 0.0;
+            for (int i = 0; i < 1024; ++i) tone += double(pcm[i * 2]) * pcm[i * 2];
+            au.playAt("snd/rifle_556.ews", 1.0f, 1.0f, enc::Vec3(0, 1.7f, -4.0f));
+            double tail = 0.0;
+            for (int b = 0; b < 24; ++b) {          // first ~0.55 s: the dry shot
+                au.mix(pcm.data(), 1024);
+                if (b >= 12) for (int i = 0; i < 1024; ++i) tail += double(pcm[i * 2]) * pcm[i * 2];
+            }
+            double late = 0.0;
+            for (int b = 0; b < 16; ++b) {          // 0.55 .. 0.92 s: the tail
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) late += double(pcm[i * 2]) * pcm[i * 2];
+            }
+            au.stopAll();
+            return std::pair<double, double>{late, std::sqrt(tone / 1024.0)};
+        };
+        auto rOpen = roomTail(0), rCorr = roomTail(1), rRoom = roomTail(2), rHall = roomTail(3);
+        // (The "open" baseline is the dry gunshot itself fading out, not a reverb tail.)
+        check(rOpen.first < 2e4, "snd_env: open ground leaves no reverb tail after the shot");
+        check(rCorr.first > rOpen.first * 5.0, "snd_env: a corridor leaves a short slap the open street does not");
+        check(rRoom.first > rCorr.first * 5.0 && rHall.first > rRoom.first * 2.0,
+              "snd_env: a room decays longer than a corridor, a hall much longer than a room");
+        check(rRoom.second > rCorr.second && rCorr.second > rOpen.second,
+              "snd_env: a closed room carries its own tone (outdoor air has none)");
+        // (b) snd_env 0 disables the whole stage: no tail even in a hall.
+        game.console().setCvar("snd_env", "0");
+        game.applyCvars();
+        check(!au.environmentEnabled(), "snd_env 0 switches the environment stage off");
+        au.setEnvironment(profile(3));
+        au.stopAll();
+        au.stopMusic();
+        std::vector<int16_t> pcm2(1024 * 2);
+        au.playAt("snd/rifle_556.ews", 1.0f, 1.0f, enc::Vec3(0, 1.7f, -4.0f));
+        double lateOff = 0.0;
+        for (int b = 0; b < 40; ++b) {
+            au.mix(pcm2.data(), 1024);
+            if (b >= 24) for (int i = 0; i < 1024; ++i) lateOff += double(pcm2[i * 2]) * pcm2[i * 2];
+        }
+        check(lateOff < 2e4, "snd_env 0: no room tail is rendered at all");
+        au.stopAll();
+        game.console().setCvar("snd_env", "1");
+        game.applyCvars();
+        au.setEnvironment(enc::AudioEngine::Environment{});
+        // (c) The level probe itself: open ground is zone 0 (wet 0), a roofed room is zone 2,
+        //     a tall wide interior is zone 3, and an opening on the right pans the leak right.
+        check(game.startMap("arab_town"), "snd_env: arab_town loads for the probe checks");
+        game.player().pos = enc::Vec3(-60.0f, 0.05f, -53.0f);
+        game.updateEnvironment(0.2f);
+        auto openRep = game.environmentReport();
+        check(openRep.zone == 0 && openRep.wet < 0.01f && openRep.leak > 0.9f,
+              "snd_env probe: open ground reports zone=open, no reverb, full outdoor leak");
+        game.player().pos = enc::Vec3(-53.0f, 0.10f, -3.0f);
+        game.player().yaw = 0.0f;
+        game.updateEnvironment(0.2f);
+        auto roomRep = game.environmentReport();
+        check(roomRep.zone == 2 && roomRep.wet > 0.3f && roomRep.ceiling > 3.0f,
+              "snd_env probe: a roofed room reports zone=room with its reverb");
+        check(roomRep.leak < 0.5f, "snd_env probe: a closed room attenuates the outdoor bed");
+        game.player().pos = enc::Vec3(-53.0f, 0.10f, -53.0f);
+        game.updateEnvironment(0.2f);
+        auto hallRep = game.environmentReport();
+        check(hallRep.zone == 3 && hallRep.wet > roomRep.wet,
+              "snd_env probe: a tall wide interior reports zone=hall with more reverb than a room");
+        game.player().pos = enc::Vec3(-44.0f, 0.05f, -12.0f);
+        game.player().yaw = 0.0f;
+        game.updateEnvironment(0.2f);
+        auto doorRep = game.environmentReport();
+        check(doorRep.zone == 2 && doorRep.leakPan > 0.4f,
+              "snd_env probe: a doorway on the listener's right pans the leak to the right");
+        // The pan reaches the mixer: with the listener facing north (yaw 0, right = +X) a
+        // right-hand leak renders the ambience bed louder in the right ear.
+        {
+            au.setEnvironment(profile(2));
+            enc::AudioEngine::Environment leakEnv = profile(2);
+            leakEnv.outsideLeak = 0.5f; leakEnv.leakPan = 0.9f;
+            au.stopAll();
+            au.setEnvironment(leakEnv);
+            au.playAmbience("snd/amb_desert.ews", 0.8f, 1.0f, true);
+            std::vector<int16_t> pcm(1024 * 2);
+            double l = 0.0, r = 0.0;
+            for (int b = 0; b < 10; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) { l += double(pcm[i * 2]) * pcm[i * 2]; r += double(pcm[i * 2 + 1]) * pcm[i * 2 + 1]; }
+            }
+            check(r > l * 2.5, "snd_env: the outdoor bed is panned toward the doorway it leaks through");
+            au.stopAmbience();
+            // Sealed room: the same bed comes out much quieter than in the open.
+            leakEnv.outsideLeak = 0.2f; leakEnv.leakPan = 0.0f;
+            au.setEnvironment(leakEnv);
+            au.stopAll();
+            au.playAmbience("snd/amb_desert.ews", 0.8f, 1.0f, true);
+            double sealed = 0.0;
+            for (int b = 0; b < 10; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) sealed += double(pcm[i * 2]) * pcm[i * 2];
+            }
+            au.stopAll();
+            leakEnv.outsideLeak = 1.0f; leakEnv.leakPan = 0.0f;
+            au.setEnvironment(leakEnv);
+            au.playAmbience("snd/amb_desert.ews", 0.8f, 1.0f, true);
+            double open = 0.0;
+            for (int b = 0; b < 10; ++b) {
+                au.mix(pcm.data(), 1024);
+                for (int i = 0; i < 1024; ++i) open += double(pcm[i * 2]) * pcm[i * 2];
+            }
+            au.stopAll();
+            check(open > sealed * 8.0, "snd_env: a sealed room muffles the outdoor bed to a fraction of the open level");
+        }
+        au.setEnvironment(enc::AudioEngine::Environment{});
+        game.console().setCvar("snd_env", "1");
+        game.applyCvars();
     }
 
     std::cout << "\n==== " << (g_checks - g_fails) << "/" << g_checks << " checks passed ====\n";

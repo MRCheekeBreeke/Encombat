@@ -1153,6 +1153,7 @@ void Game::registerCommands() {
     CV("snd_occlusion", "1", "окклюзия звука стенами (0/1)", 0, 1, true);
     CV("snd_speed_of_sound", "1", "задержка звука на скорости 343 м/с (0/1)", 0, 1, true);
     CV("snd_dsp", "1", "обработка звука DSP-цепочками (0/1)", 0, 1, true);
+    CV("snd_env", "1", "акустика окружения: зоны (открыто/коридор/комната/зал) + просачивание улицы (0/1)", 0, 1, true);
     CV("snd_dsp_master", "", "DSP-цепочка мастера (пресет или spec; пусто = сухой микс)");
     CV("snd_dsp_global", "", "DSP-цепочка всех голосов (пресет или spec; пусто = нет)");
     // Debug
@@ -1189,6 +1190,7 @@ void Game::registerCommands() {
         // DSP cvars: snd_dsp gates the whole DSP stage; snd_dsp_master / snd_dsp_global carry a
         // preset name or a chain spec (quoted in config.ini / the console when it has spaces).
         if (name == "snd_dsp") audio_.setDspEnabled(value != "0");
+        if (name == "snd_env") audio_.setEnvironmentEnabled(value != "0");
         if (name == "snd_dsp_master") {
             if (trim(value).empty() || lower(trim(value)) == "off" || lower(trim(value)) == "none") audio_.clearMasterChain();
             else { std::string e; if (!audio_.setMasterChain(value, &e)) LOGW_C("audio", "snd_dsp_master: " + e); }
@@ -1721,6 +1723,9 @@ void Game::registerCommands() {
     C("drawdistance", "drawdistance [m] — дальность прорисовки", [&](auto& a) -> std::string {
         if (!a.empty()) console_.setCvar("r_drawdistance", fmtF(clampf(argF(a, 0, 650.0f), 50.0f, 2000.0f), 0));
         return "r_drawdistance " + console_.cvarValue("r_drawdistance");
+    });
+    C("env_status", "env_status — акустика окружения: зона слушателя, реверб, просачивание улицы", [&](auto&) -> std::string {
+        return environmentLine() + " | snd_env=" + console_.cvarValue("snd_env");
     });
     C("quality", "quality [0..3] — качество графики", [&](auto& a) -> std::string {
         if (!a.empty()) console_.setCvar("r_quality", std::to_string(std::max(0, std::min(3, argI(a, 0, 2)))));

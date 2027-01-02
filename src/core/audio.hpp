@@ -60,8 +60,13 @@ struct ActiveVoice {
     float lpLCur = 1.0f, lpRCur = 1.0f;
     float hpCur = 1.0f;
     float itdCur = 0.0f;             // inter-aural delay in samples, >0 = right ear late
-    float wetCur = 0.0f;             // reverb send
+    float wetCur = 0.0f;             // reverb send (distance behind: the classic far tail)
+    float roomSendCur = 0.0f;        // environment reverb send (the room the LISTENER is in)
+    float envGainCur = 0.0f;         // voice gain driving the room send (distance + occ + dir)
+    float elevTiltCur = 0.0f;        // elevation high-shelf amount (0..1, up sources brighter)
+    float elevTiltState = 0.0f;      // shelf low-pass state
     float dopplerCur = 1.0f;
+    bool ambience = false;           // the outdoor ambience bed: pans to the door leak
     // Per-channel filter state (pan-law fallback path).
     float lpLState = 0.0f, lpRState = 0.0f;
     float hpState = 0.0f, hpPrev = 0.0f;
@@ -152,6 +157,11 @@ public:
     bool load(const std::string& name, bool quiet = false);   // "snd/rifle_556.ews"
     bool has(const std::string& name);                        // loads on demand, never warns
     void play(const std::string& name, float gain = 1.0f, float pitch = 1.0f, bool loop = false);
+    // The level's ambience bed: a 2D loop that the environment stage re-pans and muffles
+    // when the listener is indoors (the outdoor sound arrives through the door / windows).
+    void playAmbience(const std::string& name, float gain = 1.0f, float pitch = 1.0f, bool loop = true);
+    // Silences the ambience-tagged voices (map change / back to menu).
+    void stopAmbience();
     void playAt(const std::string& name, float gain, float pitch, const Vec3& pos, bool loop = false);
     // Spatial voice with an explicit emitter velocity (rockets, thrown grenades). Returns a
     // handle usable with updateVoice()/stopVoice().
@@ -187,6 +197,45 @@ public:
     // Called at ~20 Hz by Game::tick.
     using OcclusionFn = std::function<float(const Vec3& from, const Vec3& to)>;
     void refreshOcclusion(const OcclusionFn& fn);
+    // ---- Environment acoustics (snd_env) ------------------------------------------------
+    // What the LISTENER stands in decides the reverb: open sky (no tail), a corridor or
+    // alley (short slap, mid tail), a small/medium room (tight bright decay), a huge hall
+    // (long dark tail).  The game measures the room every ~10 Hz from the level geometry
+    // and hands the result here; the mixer turns it into a reverb bus that the dry mix
+    // feeds, scaled by the chosen reverb amount.  One global "open-air back wall" value
+    // (reflectionReturn) makes shots fired in the open still get a faint slap.
+    struct Environment {
+        float dry = 1.0f;          // direct sound scale (1 = untouched)
+        float wet = 0.0f;          // reverb return gain, 0..1 (0 = dead open air)
+        float tail = 0.35f;        // comb feedback 0.25 (short slap) .. 0.80 (big hall)
+        float damp = 0.55f;        // comb damping 0.2 bright .. 0.8 dark
+        float size = 0.3f;         // buffer scale 0.25 (corridor) .. 1.0 (hall)
+        float predelay = 0.0f;     // milliseconds of pre-delay
+        float lowCut = 0.0f;       // extra high-pass on the reverb input (0..1)
+        float brightness = 1.0f;   // high-frequency damping of the tail (1 = flat, 0.5 = dark)
+        float outsideLeak = 0.0f;  // 0..1: how much of the open-air bed leaks into a closed room
+        float leakPan = 0.0f;      // -1..1: where the leak comes from (door on the right = +1)
+        float roomSend = 1.0f;     // how strongly the dry mix feeds the room (distance cull)
+        float roomTone = 0.0f;     // 0..1: the room's own low air/rumble bed (procedural)
+        int zone = 0;              // 0 open, 1 corridor, 2 room, 3 hall (informative)
+    };
+    static const char* environmentZoneName(int zone) {
+        switch (zone) {
+            case 0: return "open";
+            case 1: return "corridor";
+            case 2: return "room";
+            case 3: return "hall";
+            default: return "?";
+        }
+    }
+    void setEnvironment(const Environment& e);
+    Environment environment() const { std::lock_guard<std::mutex> lk(mtx_); return env_; }
+    void setEnvironmentEnabled(bool on) { std::lock_guard<std::mutex> lk(mtx_); envOn_ = on; }
+    bool environmentEnabled() const { std::lock_guard<std::mutex> lk(mtx_); return envOn_; }
+    // Current environment reverb return gain (the smoothed wet), exposed for tests.
+    float envWetGain() const { std::lock_guard<std::mutex> lk(mtx_); return envWetCur_; }
+    // The ambience bed follows the environment: outsideLeak / leakPan attenuate and pan the
+    // outdoor loop so a door on the right puts the street sound on the right.
     void setMaxVoices(size_t n) { maxVoices_ = std::max<size_t>(1, n); }
     void update(float dt);
     size_t voiceCount() const { std::lock_guard<std::mutex> lk(mtx_); return voices_.size(); }
@@ -272,6 +321,10 @@ private:
         bool hrtf = false;
         float azRad = 0.0f, elRad = 0.0f;
         float monoHz = 20000.0f;
+        float roomSend = 0.0f;    // send into the environment reverb (listener's room)
+        float envGain = 0.0f;     // total voice gain used by the room send (incl. distance/occ)
+        float elevGain = 1.0f;    // elevation baffle gain (above louder, below quieter) — BOTH paths
+        float elevTilt = 0.0f;    // elevation high-shelf 0..1 (above brighter) — BOTH paths
         float dirGain = 1.0f;     // pan-law direction shaping (elevation/rear gain)
         float gainBase = 0.0f;    // distance + base gain (no direction shaping)
         float panGain = 0.0f;     // pan-law total gain (base * shaping, pre-occlusion cut)
@@ -300,10 +353,31 @@ private:
     std::unique_ptr<MusicDec> musicDec_;
     std::string music_;
     float musicFade_ = 0.0f;          // 0..1, fades in/out
-    // Reverb bus (fed only by the spatial send, never by the dry mix).
+    // Far-field reverb bus (fed by the spatial distance/behind send, never by the dry mix).
     std::vector<float> revL_, revR_;
     size_t revIdx_ = 0;
     std::vector<float> mixAcc_, sendAcc_, dspScratch_;
+    // Environment reverb (the listener's room): its own send bus and a Schroeder network
+    // (4 combs + 2 allpass per channel).  Delay lengths and damping come from env_.size /
+    // env_.tail / env_.damp and are re-derived every block, so a room change glides.
+    Environment env_;
+    bool envOn_ = true;
+    float envSendGain_ = 1.0f;
+    float envWetCur_ = 0.0f, envToneCur_ = 0.0f;
+    float envTailCur_ = 0.35f, envDampCur_ = 0.55f, envSizeCur_ = 0.3f;
+    float envLeakCur_ = 1.0f, envLeakPanCur_ = 0.0f;
+    std::vector<float> envSend_;
+    static constexpr int kEnvRing = 8192;
+    std::vector<float> envComb_[2][4], envAp_[2][2];
+    std::vector<float> envPre_;          // pre-delay line (up to 180 ms)
+    int envCombPos_[2][4]{}, envApPos_[2][2]{};
+    float envCombLp_[2][4]{}, envOutLp_[2][2]{};
+    float envApState_[2][2]{};
+    float envHpState_[2]{};              // input high-pass memory (state, previous input)
+    float envToneLp_ = 0.0f;             // room-tone noise low-pass
+    uint32_t envNoise_ = 0x9E3779B9u;
+    uint32_t envPrePos_ = 0;
+    void ensureEnvBuffersLocked();
     // ---- DSP state (see the API block above) ----
     bool dspOn_ = true;
     DspChain masterChain_, globalChain_;

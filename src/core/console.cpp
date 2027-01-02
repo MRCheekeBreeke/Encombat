@@ -287,6 +287,14 @@ std::string Console::cvarHelp(const std::string& name) const {
     return it == cvars_.end() ? std::string() : it->second.help;
 }
 
+bool Console::cvarRange(const std::string& name, float& minV, float& maxV) const {
+    auto it = cvars_.find(lower(name));
+    if (it == cvars_.end() || !it->second.hasRange) return false;
+    minV = it->second.minV;
+    maxV = it->second.maxV;
+    return true;
+}
+
 std::vector<std::string> Console::cvarNames() const {
     std::vector<std::string> out;
     for (auto& [k, _] : cvars_) out.push_back(k);

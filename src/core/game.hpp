@@ -30,6 +30,18 @@ struct GroundWeapon {
 
 class Game {
 public:
+    // What the listener currently stands in (0 open, 1 corridor, 2 room, 3 hall), the
+    // open-air leak (0..1) and its direction (pan -1..1): the result of the environment
+    // probe that drives the room reverb and the ambience leak.
+    struct EnvReport {
+        int zone = 0;
+        float wet = 0.0f;
+        float leak = 1.0f;
+        float leakPan = 0.0f;
+        float ceiling = -1.0f;        // meters above the listener's eyes (-1 = open sky)
+        float openFrac = 1.0f;        // fraction of the 8 horizontal probes that are open
+        float depth = 0.0f;           // average distance to the walls (m, 0 = open)
+    };
     bool init(const std::string& dataDir, bool dedicated = false, bool softwareRenderer = false, bool readOnlyConfig = false);
     void shutdown();
     void tick(float dt);
@@ -38,6 +50,17 @@ public:
 
     bool startMap(const std::string& name);
     void showMenu(MenuScreen s);
+    // ---- Settings (the menu screen writes cvars through these) -------------------------
+    // setSetting() writes the console cvar (so it takes effect right away through
+    // applyCvars()) and remembers a non-default value in config.ini under [cvars], so the
+    // choice survives a restart. toggleSetting()/nudgeSetting()/setSettingFraction() are
+    // the switch / slider-step / slider-click helpers the settings screen uses.
+    bool setSetting(const std::string& cvar, const std::string& value);
+    bool toggleSetting(const std::string& cvar);
+    bool nudgeSetting(const std::string& cvar, float dir);
+    bool setSettingFraction(const std::string& cvar, float frac);
+    bool resetSetting(const std::string& cvar);
+    void persistCvar(const std::string& cvar);
     // Leave the current map: unload the world, clear physics/particles/weapons and stop the
     // gameplay audio bed, then show the menu the level was launched from (SpecOps /
     // Campaign / Multiplayer) with its music bed.
@@ -190,6 +213,8 @@ private:
     bool paused_ = false;
     float pauseShownAt_ = 0.0f;
     float occTimer_ = 0.0f;
+    float envTimer_ = 0.0f;
+    EnvReport envReport_;
     std::vector<int> rocketVoices_;      // rocket-loop voice ids kept alive this frame
     // ---- map scripts ---------------------------------------------------------------------
     bool mapScripted_ = false;          // the loaded map runs display-mode scripts
@@ -260,6 +285,13 @@ public:
     void onBulletImpact(const Vec3& pos, const Vec3& normal, int material, int ownerId, bool heavy);
     // Ambient sound bed (wind/city/forest) chosen by the level; restarted when the map changes.
     void updateAmbience(float dt);
+    // Environment acoustics (snd_env): probes the level around the listener (ceiling, open
+    // directions, door leaks) and hands the result to the audio engine, ~10 Hz.
+    void updateEnvironment(float dt);
+    // What the listener currently stands in (0 open, 1 corridor, 2 room, 3 hall) and the
+    // open-air leak (0..1) + its direction (pan -1..1).  Exposed for console/tests.
+    EnvReport environmentReport() const { return envReport_; }
+    std::string environmentLine() const;
     std::string ambSound_;
     float ambTimer_ = 4.0f;
     // Automated runs (the headless test suite, benchmarks) must neither rewrite nor read

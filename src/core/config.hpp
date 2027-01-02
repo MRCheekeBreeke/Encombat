@@ -17,6 +17,8 @@ public:
     void setInt(const std::string& section, const std::string& key, int v) { set(section, key, std::to_string(v)); }
     void setFloat(const std::string& section, const std::string& key, float v) { set(section, key, std::to_string(v)); }
     void setBool(const std::string& section, const std::string& key, bool v) { set(section, key, v ? "1" : "0"); }
+    void erase(const std::string& section, const std::string& key);
+    void eraseSection(const std::string& section);
 
     std::vector<std::string> sections() const;
     std::vector<std::string> keys(const std::string& section) const;

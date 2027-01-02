@@ -408,6 +408,43 @@ void AudioEngine::play(const std::string& name, float gain, float pitch, bool lo
     pushVoiceLocked(std::move(v));
 }
 
+void AudioEngine::playAmbience(const std::string& name, float gain, float pitch, bool loop) {
+    stopAmbience();
+    if (!load(name)) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto sit = sounds_.find(name);
+    if (sit == sounds_.end()) return;
+    ActiveVoice v;
+    v.name = name; v.sound = &sit->second;
+    v.gain = gain; v.pitch = pitch; v.loop = loop;
+    v.gainCur = gain;
+    v.spatial = false;
+    v.ambience = true;
+    attachVoiceDspLocked(v);
+    pushVoiceLocked(std::move(v));
+}
+
+void AudioEngine::stopAmbience() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto it = voices_.begin(); it != voices_.end(); )
+        it = it->ambience ? voices_.erase(it) : std::next(it);
+}
+
+void AudioEngine::setEnvironment(const Environment& e) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    env_ = e;
+}
+
+void AudioEngine::ensureEnvBuffersLocked() {
+    if (envComb_[0][0].empty()) {
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int k = 0; k < 4; ++k) envComb_[ch][k].assign(size_t(kEnvRing), 0.0f);
+            for (int k = 0; k < 2; ++k) envAp_[ch][k].assign(size_t(kEnvRing), 0.0f);
+        }
+        envPre_.assign(size_t(kEnvRing), 0.0f);
+    }
+}
+
 void AudioEngine::playAt(const std::string& name, float gain, float pitch, const Vec3& pos, bool loop) {
     if (!load(name)) return;
     std::lock_guard<std::mutex> lk(mtx_);
@@ -428,6 +465,9 @@ void AudioEngine::playAt(const std::string& name, float gain, float pitch, const
     v.hpCur = sp.hp;
     v.itdCur = sp.itd;
     v.wetCur = sp.wet;
+    v.roomSendCur = sp.roomSend;
+    v.envGainCur = sp.envGain;
+    v.elevTiltCur = sp.elevTilt;
     v.dopplerCur = 1.0f;
     v.delay = sp.delay;
     attachVoiceDspLocked(v);
@@ -453,6 +493,9 @@ int AudioEngine::playAtVel(const std::string& name, float gain, float pitch, con
     v.panLCur = sp.panL; v.panRCur = sp.panR;
     v.lpLCur = sp.lpL; v.lpRCur = sp.lpR;
     v.hpCur = sp.hp; v.itdCur = sp.itd; v.wetCur = sp.wet;
+    v.roomSendCur = sp.roomSend;
+    v.envGainCur = sp.envGain;
+    v.elevTiltCur = sp.elevTilt;
     v.dopplerCur = sp.doppler;
     v.delay = sp.delay;
     attachVoiceDspLocked(v);
@@ -538,6 +581,8 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
         out.panL = out.panR = 0.7071f;
         out.lpL = out.lpR = 1.0f;
         out.delay = 0.0f;
+        out.roomSend = 1.0f;
+        out.envGain = out.gain;
         return;
     }
 
@@ -587,18 +632,27 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
     if (dist > 10.0f) airHz = 20000.0f * std::pow(0.30f, clampf((dist - 10.0f) / 110.0f, 0.0f, 1.0f));
     // Rear sources: duller (and a little quieter) - the pinna/head shadow cue for "behind".
     float rearHz = lerpf(20000.0f, 5200.0f, behind);
-    // Elevation: above -> slightly brighter and louder (baffle gain), below -> duller/quieter.
-    float elevHz = 20000.0f;
-    float elevGain = 1.0f;
-    if (u > 0.12f) {
-        float t = clampf((u - 0.12f) / 0.88f, 0.0f, 1.0f);
-        elevHz = lerpf(20000.0f, 17000.0f, t);
-        elevGain = lerpf(1.0f, 1.18f, t);
-    } else if (u < -0.12f) {
-        float t = clampf((-u - 0.12f) / 0.88f, 0.0f, 1.0f);
-        elevHz = lerpf(20000.0f, 4800.0f, t);
-        elevGain = lerpf(1.0f, 0.72f, t);
-    }
+    // Elevation: above -> brighter and louder, below -> duller and quieter.  The torso and
+    // shoulders act as a baffle (a source above the head is unobstructed, one below it is
+    // shadowed), and the head-top reflection lifts the highs of an overhead source.  This
+    // stage runs on BOTH render paths: the measured KU100 HRIR carries only a weak and
+    // direction-dependent up/down difference once it is truncated to 48 taps (at some
+    // elevations the data set even puts "below" slightly above "above"), so the shared
+    // elevation stage is what makes up and down tell apart in the binaural render.
+    auto elevationShape = [](float uu, float& hz, float& gain, float& tilt) {
+        hz = 20000.0f; gain = 1.0f; tilt = 0.0f;
+        if (uu > 0.10f) {
+            float t = clampf((uu - 0.10f) / 0.90f, 0.0f, 1.0f);
+            gain = lerpf(1.0f, 1.20f, t);          // +1.6 dB overhead: unobstructed
+            tilt = 0.50f * t;                      // head-top reflection lifts the highs
+        } else if (uu < -0.10f) {
+            float t = clampf((-uu - 0.10f) / 0.90f, 0.0f, 1.0f);
+            hz = lerpf(20000.0f, 5500.0f, t);      // torso shadow: dull
+            gain = lerpf(1.0f, 0.70f, t);          // and ~3 dB quieter
+        }
+    };
+    float elevHz = 20000.0f, elevGain = 1.0f, elevTilt = 0.0f;
+    elevationShape(u, elevHz, elevGain, elevTilt);
     // Occlusion: a wall between listener and source => heavy gain cut + very dull.
     float occGain = 1.0f - 0.74f * clampf(occ, 0.0f, 1.0f);
     float occHz = lerpf(20000.0f, 900.0f, clampf(occ, 0.0f, 1.0f));
@@ -606,6 +660,8 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
     // Direction-dependent gain shaping of the pan-law model.  The binaural path does NOT
     // apply it: the measured HRIR already carries the real level of every direction (a
     // source overhead is louder than one below, the rear is duller than the front).
+    out.elevGain = elevGain;
+    out.elevTilt = elevTilt;
     out.dirGain = elevGain * (1.0f - 0.10f * behind);
     float common = out.gain * occGain;          // path-independent gain (distance + occlusion)
     out.gain = common * out.dirGain;            // pan-law total
@@ -637,10 +693,16 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
         float dx = glm::dot(d, right3), dy = glm::dot(d, up3), dz = glm::dot(d, fwd3);
         out.azRad = std::atan2(dx, dz);
         out.elRad = std::asin(clampf(dy, -1.0f, 1.0f));
-        out.monoHz = std::min(airHz, occHz);
-        // The HRIR carries the direction; only the common gain is applied on top.
-        out.gain = common;
+        out.monoHz = std::min(std::min(airHz, occHz), elevHz);
+        // The HRIR carries the azimuth + the pinna detail; the elevation stage adds what the
+        // truncated data set misses: the baffle gain (above louder, below quieter) and the
+        // high-shelf for overhead sources.  elevationShape() already folded both into
+        // `elevHz` (inside monoHz) and `elevGain` (below).
+        out.elevGain = elevGain;
+        out.elevTilt = elevTilt;
+        out.gain = common * elevGain;
         if (out.gain < 0.0004f) out.gain = 0.0f;
+        out.envGain = out.gain;
     }
 
     // --- Doppler ---
@@ -655,6 +717,12 @@ void AudioEngine::computeSpatial(const Vec3& pos, const Vec3& srcVel, float base
 
     // --- Reverb send: distant spatial events sit in a room; near ones stay dry ---
     out.wet = clampf(dist / 120.0f, 0.0f, 1.0f) * 0.35f * (0.35f + 0.65f * behind);
+    // --- Room send (environment acoustics): every audible voice feeds the reverb of the
+    // room the LISTENER is in.  Distance only scales how much of its energy reaches the
+    // room (a shot 100 m away has little left to reverberate), the size/decay of the tail
+    // comes from the environment itself, not from the source distance.
+    out.roomSend = clampf(0.30f + 0.70f / (1.0f + std::max(0.0f, dist - 4.0f) * 0.035f), 0.0f, 1.0f);
+    out.envGain = out.gain;
 }
 
 AudioEngine::Probe AudioEngine::probe3D(const Vec3& pos, const Vec3& vel, float baseGain) const {
@@ -768,6 +836,22 @@ void AudioEngine::mix(int16_t* out, int frames) {
     // Re-evaluate the spatial parameters once per block (~23 ms per 1024-frame block).
     if (sendAcc_.size() < size_t(frames)) sendAcc_.resize(size_t(frames));
     std::fill(sendAcc_.begin(), sendAcc_.begin() + frames, 0.0f);
+    // Environment acoustics: the room sets the reverb network, so its parameters glide per
+    // block (a door opening / a step into an alley must not click).
+    ensureEnvBuffersLocked();
+    if (envOn_) {
+        envWetCur_ += (clampf(env_.wet, 0.0f, 1.0f) - envWetCur_) * 0.25f;
+        envToneCur_ += (clampf(env_.roomTone, 0.0f, 1.0f) - envToneCur_) * 0.25f;
+        envTailCur_ += (clampf(env_.tail, 0.15f, 0.92f) - envTailCur_) * 0.25f;
+        envDampCur_ += (clampf(env_.damp, 0.05f, 0.95f) - envDampCur_) * 0.25f;
+        envSizeCur_ += (clampf(env_.size, 0.2f, 1.0f) - envSizeCur_) * 0.25f;
+        envLeakCur_ += (clampf(env_.outsideLeak, 0.0f, 1.0f) - envLeakCur_) * 0.25f;
+        envLeakPanCur_ += (clampf(env_.leakPan, -1.0f, 1.0f) - envLeakPanCur_) * 0.25f;
+    } else {
+        envWetCur_ = 0.0f; envToneCur_ = 0.0f; envLeakCur_ = 1.0f; envLeakPanCur_ = 0.0f;
+    }
+    if (envSend_.size() < size_t(frames)) envSend_.resize(size_t(frames));
+    std::fill(envSend_.begin(), envSend_.begin() + frames, 0.0f);
 
     for (auto it = voices_.begin(); it != voices_.end(); ) {
         ActiveVoice& v = *it;
@@ -777,6 +861,41 @@ void AudioEngine::mix(int16_t* out, int frames) {
         const size_t total = s.mono.size();
         if (total == 0) { it = voices_.erase(it); continue; }
 
+        if (v.ambience && !v.spatial) {
+            // The outdoor bed heard from inside a room: attenuated by the leak factor and
+            // panned toward the door/window it comes through (set by the environment stage).
+            const float g = v.gain * mg * sfxGain_ * envLeakCur_;
+            const float theta = (clampf(envLeakPanCur_, -1.0f, 1.0f) * 0.5f + 0.5f) * (kPi * 0.5f);
+            const float aL = std::cos(theta) * 1.4142f, aR = std::sin(theta) * 1.4142f;
+            const double stepA = double(s.sampleRate) / 44100.0 * double(v.pitch) * double(pitchScale_);
+            const float hpk = clampf(v.hpCur, 0.0f, 0.99995f);
+            if (dspScratch_.size() < size_t(frames)) dspScratch_.resize(size_t(frames));
+            int nA = 0;
+            bool finishedA = false;
+            for (int i = 0; i < frames; ++i) {
+                if (v.pos >= double(total)) {
+                    if (v.loop) v.pos = std::fmod(v.pos, double(total));
+                    else { finishedA = true; break; }
+                }
+                size_t i0 = size_t(v.pos);
+                size_t i1 = std::min(total - 1, i0 + 1);
+                float frac = float(v.pos - double(i0));
+                float smp = s.mono[i0] + (s.mono[i1] - s.mono[i0]) * frac;
+                float hpOut = hpk * (v.hpState + smp - v.hpPrev);
+                v.hpPrev = smp; v.hpState = hpOut;
+                dspScratch_[size_t(nA++)] = hpOut;
+                v.pos += stepA;
+            }
+            if (nA > 0 && dspOn_ && !v.dsp.empty()) v.dsp.process(dspScratch_.data(), nA, 1);
+            for (int i = 0; i < nA; ++i) {
+                size_t o = size_t(i) * 2;
+                acc[o]     += dspScratch_[size_t(i)] * g * aL;
+                acc[o + 1] += dspScratch_[size_t(i)] * g * aR;
+            }
+            if (finishedA) it = voices_.erase(it);
+            else ++it;
+            continue;
+        }
         bool useHrtf = false;
         if (v.spatial) {
             Spatial sp;
@@ -791,6 +910,9 @@ void AudioEngine::mix(int16_t* out, int frames) {
             v.hpCur = sp.hp;
             v.itdCur += (sp.itd - v.itdCur) * k;
             v.wetCur += (sp.wet - v.wetCur) * k;
+            v.roomSendCur += (sp.roomSend - v.roomSendCur) * k;
+            v.envGainCur += (sp.envGain - v.envGainCur) * k;
+            v.elevTiltCur += (sp.elevTilt - v.elevTiltCur) * k;
             v.dopplerCur += (sp.doppler - v.dopplerCur) * k;
             useHrtf = sp.hrtf;
             if (useHrtf) {
@@ -868,8 +990,15 @@ void AudioEngine::mix(int16_t* out, int frames) {
                 float hpOut = dspScratch_[size_t(i)];
                 // Air absorption + occlusion low-pass on the mono stream.
                 v.lpMonoState += lpMono * (hpOut - v.lpMonoState);
+                // Elevation high-shelf: a source above the listener gets a lifted top end
+                // (head-top reflection), which is the brightness half of the up/down cue.
+                float monoIn = v.lpMonoState;
+                if (v.elevTiltCur > 0.0001f) {
+                    v.elevTiltState += 0.30f * (monoIn - v.elevTiltState);   // ~2.3 kHz corner
+                    monoIn += v.elevTiltCur * (monoIn - v.elevTiltState);
+                }
                 const uint32_t w = v.hPos & mask;
-                v.hIn[w] = v.lpMonoState;
+                v.hIn[w] = monoIn;
                 // Fractional ear propagation delays (the ITD lives in the delays).
                 {
                     uint32_t aL = (w - uint32_t(dLi)) & mask, bL = (w - uint32_t(dLi) - 1u) & mask;
@@ -905,6 +1034,11 @@ void AudioEngine::mix(int16_t* out, int frames) {
                 acc[o + 1] += yR * gBin;
                 if (wet > 0.0001f)
                     sendAcc_[size_t(i)] += 0.5f * (yL + yR) * gBin * wet / std::max(normGain, 0.001f);
+                // Room send: the binaural output feeds the listener's room reverb.  The dry
+                // level is unchanged (the room adds to the direct sound, it does not replace
+                // it); envGainCur carries the same distance/occlusion scale as the dry path.
+                if (v.roomSendCur > 0.0001f && envWetCur_ > 0.0001f)
+                    envSend_[size_t(i)] += 0.5f * (yL + yR) * gBin * v.roomSendCur;
                 v.hPos++;
             }
             if (finished) it = voices_.erase(it);
@@ -917,8 +1051,14 @@ void AudioEngine::mix(int16_t* out, int frames) {
         const float lpR = clampf(v.lpRCur, 0.002f, 1.0f);
         const float itd = v.itdCur;
         const float wet = v.wetCur;
+        const float elevTilt = v.elevTiltCur;
         for (int i = 0; i < nGen; ++i) {
             float hpOut = dspScratch_[size_t(i)];
+            // Same elevation high-shelf as the binaural path (keeps the two models in step).
+            if (elevTilt > 0.0001f) {
+                v.elevTiltState += 0.30f * (hpOut - v.elevTiltState);
+                hpOut += elevTilt * (hpOut - v.elevTiltState);
+            }
             // ITD ring buffer: write the current sample, read the delayed copy for the far ear.
             v.itdBuf[v.itdIdx & 63] = hpOut;
             float delayed = itdRead(v.itdBuf, v.itdIdx & 63, std::fabs(itd));
@@ -935,6 +1075,10 @@ void AudioEngine::mix(int16_t* out, int frames) {
             acc[o + 1] += v.lpRState * gR;
             // Reverb send: only spatial voices feed the bus, scaled by distance/behind.
             if (wet > 0.0001f) sendAcc_[size_t(i)] += 0.5f * (v.lpLState + v.lpRState) * wet;
+            // Room send (pan law): the heard stereo signal feeds the room, so the reverb
+            // level is a fixed fraction of the dry level regardless of the master volume.
+            if (v.roomSendCur > 0.0001f && envWetCur_ > 0.0001f)
+                envSend_[size_t(i)] += (gL * v.lpLState + gR * v.lpRState) * 0.5f * v.roomSendCur;
         }
         if (finished) it = voices_.erase(it);
         else ++it;
@@ -955,6 +1099,81 @@ void AudioEngine::mix(int16_t* out, int frames) {
         acc[o + 1] += yR * 0.30f;
     }
     revIdx_ = (revIdx_ + size_t(frames)) % revL_.size();
+
+    // ---- Environment reverb: the reverb of the room the listener is standing in ----------
+    // A small Schroeder network (4 combs + 2 allpass per channel).  Its delay lengths and
+    // damping come from the measured room (size / tail / damp / brightness), so an open
+    // street is dry, a corridor is a short bright slap, a small room is a tight bright
+    // decay and a hall is a long dark tail.  The input is the room send of every audible
+    // voice plus a procedural low room-tone (an empty room is never digitally silent).
+    if (envWetCur_ > 0.0005f) {
+        const float size = clampf(envSizeCur_, 0.2f, 1.0f);
+        const float tail = clampf(envTailCur_, 0.15f, 0.92f);
+        const float damp = clampf(envDampCur_, 0.05f, 0.95f);
+        const float bright = clampf(env_.brightness, 0.2f, 1.5f);
+        static const float kCombMs[4] = {29.7f, 37.1f, 41.1f, 43.7f};
+        static const float kApMs[2] = {5.0f, 1.7f};
+        static const float kStereo[2] = {0.0f, 0.9f};
+        int combLen[2][4], apLen[2][2];
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int k = 0; k < 4; ++k)
+                combLen[ch][k] = std::max(16, int((kCombMs[k] * (0.55f + 0.9f * size) + kStereo[ch]) * 44.1f)) & (kEnvRing - 1);
+            for (int k = 0; k < 2; ++k)
+                apLen[ch][k] = std::max(8, int((kApMs[k] * (0.7f + 0.5f * size) + kStereo[ch] * 0.5f) * 44.1f)) & (kEnvRing - 1);
+        }
+        const int preSamples = int(clampf(env_.predelay, 0.0f, 180.0f) * 44.1f) & (kEnvRing - 1);
+        const float dampK = clampf(0.12f + damp * 0.75f, 0.05f, 0.95f);   // comb-loop damping coefficient
+        const float hpK = clampf(env_.lowCut, 0.0f, 0.95f);                // input high-pass
+        const float tone = envToneCur_;
+        const float retK = clampf(0.10f + 0.75f * bright * (1.0f - damp * 0.30f), 0.03f, 0.95f); // return low-pass
+        for (int i = 0; i < frames; ++i) {
+            float in = envSend_[size_t(i)];
+            // pre-delay (0 ms = straight through)
+            if (preSamples > 0) {
+                envPre_[size_t(envPrePos_)] = in;
+                in = envPre_[size_t((envPrePos_ + uint32_t(kEnvRing) - uint32_t(preSamples)) & uint32_t(kEnvRing - 1))];
+            }
+            envPrePos_ = (envPrePos_ + 1u) & uint32_t(kEnvRing - 1);
+            // room tone: low-passed noise (the room's own air), scaled by the room size
+            envNoise_ = envNoise_ * 1664525u + 1013904223u;
+            float nz = float(int32_t(envNoise_)) / 2147483648.0f;
+            envToneLp_ += 0.045f * (nz - envToneLp_);
+            in += envToneLp_ * tone * (0.35f + 0.65f * size) * 0.30f;
+            // input high-pass (corridor / alley: the lows do not bounce)
+            envHpState_[0] = (1.0f - hpK) * (envHpState_[0] + in - envHpState_[1]);
+            envHpState_[1] = in;
+            const float sig = envHpState_[0];
+            float out[2] = {0.0f, 0.0f};
+            for (int ch = 0; ch < 2; ++ch) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    int& pos = envCombPos_[ch][k];
+                    int rp = (pos + kEnvRing - combLen[ch][k]) & (kEnvRing - 1);
+                    float y = envComb_[ch][k][size_t(rp)];
+                    envCombLp_[ch][k] += (1.0f - dampK) * (y - envCombLp_[ch][k]);
+                    envComb_[ch][k][size_t(pos)] = sig + envCombLp_[ch][k] * tail;
+                    pos = (pos + 1) & (kEnvRing - 1);
+                    sum += y;
+                }
+                sum *= 0.25f;
+                for (int k = 0; k < 2; ++k) {
+                    int& pos = envApPos_[ch][k];
+                    int rp = (pos + kEnvRing - apLen[ch][k]) & (kEnvRing - 1);
+                    float delayed = envAp_[ch][k][size_t(rp)];
+                    float v = sum + delayed * 0.5f;
+                    envAp_[ch][k][size_t(pos)] = v;
+                    pos = (pos + 1) & (kEnvRing - 1);
+                    sum = delayed - v * 0.5f;
+                }
+                // return low-pass: brightness of the tail
+                envOutLp_[ch][0] += retK * (sum - envOutLp_[ch][0]);
+                out[ch] = envOutLp_[ch][0];
+            }
+            size_t o = size_t(i) * 2;
+            acc[o]     += out[0] * envWetCur_ * 1.15f;
+            acc[o + 1] += out[1] * envWetCur_ * 1.15f;
+        }
+    }
 
     // ---- Music bed (2D, bypasses the spatial path and the reverb) ----
     mixMusicLocked(acc, frames);

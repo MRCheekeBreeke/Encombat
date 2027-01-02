@@ -3132,11 +3132,9 @@ def level_arab_town():
         add_deco(math.sin(ang) * r, 0.0, math.cos(ang) * r, rnd.uniform(1.0, 1.3), 'models/minaret.emd', rnd.uniform(0, 6.28))
     backdrop_mountains(rnd, 300, 16, 20, 46, scale=(0.55, 0.95), y=-8.0)
 
-    # ground weapons placed for pickup tests (supported by counters/crates below them)
-    wps = [([-4.4, 1.42, 2.0], 'AK-M82', []),
-           ([-9.6, 1.55, -40.5], 'Kestrel .45', []),
-           ([23.0, 0.95, 22.0], 'M870-B', []),
-           ([7.6, 1.05, 38.6], 'AK-M82', [])]
+    # No ground weapons on this map: the player starts with the issued kit, the town is
+    # played as a survival arena and nothing lies around to pick up.
+    wps = []
 
     # four coop spawns (eye positions; the engine drops the player 1.7 m to the ground)
     spawns = [([0.0, 1.7, 8.4], 0.0),

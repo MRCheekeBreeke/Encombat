@@ -2,9 +2,9 @@
 
 ## Общая картина
 
-Encombat — один исполняемый движок (`src/core/*.cpp` + `*.hpp`, 50 файлов, 20 729 строк; весь `src/` — 22 957) и три
+Encombat — один исполняемый движок (`src/core/*.cpp` + `*.hpp`, 53 файла, 25 204 строки; весь `src/` — 28 420) и три
 тонких входа: клиент (`src/app_main.cpp`), сервер (`src/server_main.cpp`), тесты
-(`src/tests.cpp`, 2248 строк). Никаких сторонних SDK: OpenGL 3.3 объявлен руками
+(`src/tests.cpp`, 2905 строк). Никаких сторонних SDK: OpenGL 3.3 объявлен руками
 (`third_party/gl_api.cpp` + `third_party/gl_headless/GL/gl.h` для сборки без GL), Lua 5.4
 (onelua), glm, miniz (deflate), minimp3, stb_image / stb_image_write / stb_truetype — всё
 лежит в `third_party/`.
@@ -14,14 +14,14 @@ src/
   main.cpp, main.hpp        main(): разбор аргументов, runClientApp(), runDedicatedServer()
   app_main.cpp              main() клиента → runClientApp(...)
   server_main.cpp           main() сервера → runDedicatedServer(...)
-  tests.cpp                 автономный набор проверок (522)
+  tests.cpp                 автономный набор проверок (573)
   core/
     common.hpp              Vec3/Mat4/Quat/Color (на glm), clampf/lerpf/randf, split/trim/lower
     globals.hpp/.cpp        «глобальные» указатели подсистем (g_renderer, g_audio, g_physics,
                             g_particles, g_ballistics, g_console, g_script, g_game, g_window, …)
     game.hpp/.cpp           Game: композиция ВСЕХ подсистем + логика сессии/карты/тика/рендера
     console.hpp/.cpp        Console: команды, cvar-ы, редактор строки, вывод, стили
-    commands.cpp            Game::registerCommands(): 256 регистраций команд + 108 cvar-ов
+    commands.cpp            Game::registerCommands(): 258 регистраций команд + 109 cvar-ов
     config.hpp/.cpp         Config: INI-парсер (read/write/keys)
     log.hpp/.cpp            Log: уровни, файл сессии, ротация, краш-хендлеры, повторные строки
     window.hpp/.cpp         Window: Win32 / X11 / headless, ввод, клавиатура/мышь, курсор
@@ -40,7 +40,7 @@ src/
     particles.hpp/.cpp      ParticleSystem: частицы, декали, 3D-квады, screen-effects
     lights.hpp/.cpp         LightSystem: статические и динамические точечные источники
     hud.hpp/.cpp            HUD: компас, миникарта, оптика, патроны, промпты
-    menus.hpp/.cpp          Menus: сплэш, подменю, пауза, загрузка, F1-тест уровней
+    menus.hpp/.cpp          Menus: сплэш, подменю, плитка режимов, пауза, загрузка, настройки, F1-тест уровней
     net.hpp/.cpp            NetServer/NetClient: UDP, ENC1-пакеты, Query/Info
     script.hpp/.cpp         Script: Lua-мост (глобалы, API уровня, хуки, weaponDefs)
 ```
@@ -180,7 +180,7 @@ leaveToMenu()   — endMapSession + showMenu(returnScreen_) (Спецопера�
 - История (`history`), автодополнение (`complete`), `exec file.cfg` — построчно.
 - **`g_console` один для всего**: `script.cpp` использует общий `enc::g_console` из
   `globals.hpp` (раньше там был свой `static g_console`, из-за чего `register_command` из Lua
-  молча ничего не регистрировал — исправлено; теперь в логе `registered 256 commands`).
+  молча ничего не регистрировал — исправлено; теперь в логе `registered 258 commands`).
   Аналогично `g_script` — общий указатель из `globals.hpp`, `Script::init()` его больше не
   затеняет.
 

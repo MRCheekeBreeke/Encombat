@@ -29,10 +29,20 @@ bool Config::save(const std::string& path) const {
     if (!f) return false;
     f << "# Encombat config\n";
     for (auto& [sec, kv] : data_) {
+        if (kv.empty()) continue;                  // emptied sections are dropped, not written blank
         f << "\n[" << sec << "]\n";
         for (auto& [k, v] : kv) f << k << " = " << v << "\n";
     }
     return true;
+}
+
+void Config::erase(const std::string& section, const std::string& key) {
+    auto it = data_.find(lower(section));
+    if (it != data_.end()) it->second.erase(lower(key));
+}
+
+void Config::eraseSection(const std::string& section) {
+    data_.erase(lower(section));
 }
 
 std::string Config::get(const std::string& section, const std::string& key, const std::string& def) const {

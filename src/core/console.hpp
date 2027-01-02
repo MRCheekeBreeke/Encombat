@@ -60,6 +60,9 @@ public:
     bool setCvar(const std::string& name, const std::string& value, bool clampRange = true);
     std::vector<std::string> cvarNames() const;
     std::string cvarHelp(const std::string& name) const;
+    // Register range of a numeric cvar (false when the cvar is unknown or not a ranged number).
+    // The settings screen turns a range into a slider and mouse clicks into fractions of it.
+    bool cvarRange(const std::string& name, float& minV, float& maxV) const;
     std::function<void(const std::string& name, const std::string& value)> onCvarChange;
 
     std::string execute(const std::string& line);

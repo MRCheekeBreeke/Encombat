@@ -23,6 +23,9 @@ bool Menus::init(const std::string& dataDir, TextureManager& tex, Text& text) {
     bgSpecOps_ = loadArt("specops_bg.png");
     bgCampaign_ = loadArt("campaign_bg.png");
     bgMulti_ = loadArt("multiplayer_bg.png");
+    modeArt_[0] = loadArt("mode_survival.png");
+    modeArt_[1] = loadArt("mode_tasks.png");
+    modeArt_[2] = loadArt("mode_zombies.png");
     iconSpecOps_ = loadArt("icon_specops.png");
     iconCampaign_ = loadArt("icon_campaign.png");
     iconMulti_ = loadArt("icon_multiplayer.png");
@@ -41,14 +44,15 @@ void Menus::show(MenuScreen s) {
     screen_ = s; selected_ = 0;
     hasLayout_ = false;
     itemRects_.clear();
-    // Entering Special Operations lands on the mode plate (photo 26): Survival, Tasks,
-    // Zombies. The list of the screen stays visible, dimmed, behind the plate.
-    specOpsModes_ = (s == MenuScreen::SpecOps);
+    // The mode plate is NOT opened on entry: Special Operations shows its list (Find LAN,
+    // Direct connect, Single player, Statistics, Settings, Back, Quit) and the plate with the
+    // three game modes (Survival / Tasks / Zombies) opens when "Одиночная игра" is chosen.
+    specOpsModes_ = false;
     modeHover_ = 0;
     refreshDescription();
 }
 
-void Menus::refresh(Game& game) { rebuildItems(game); refreshDescription(); }
+void Menus::refresh(Game& game) { lastGame_ = &game; rebuildItems(game); refreshDescription(); }
 
 bool Menus::hasLoadingArt(const std::string& map) const {
     return fs::exists(dataDir_ + "/art/loading_" + map + ".png");
@@ -80,7 +84,7 @@ void Menus::refreshDescription() {
         {"solo", "Одиночная игра на тестовой карте — локальный сервер запускается автоматически."},
         {"mp_start", "Создать LAN-матч на тестовой карте."},
         {"campaign_start", "Новая игра: тестовый уровень кампании."},
-        {"settings", "Настройки графики и управления."},
+        {"settings", "Настройки: дисплей, графика, звук, управление, прочее."},
         {"splash", "Вернуться к выбору типа игры."},
         {"quit", "Выйти из игры."},
         {"resume", "Вернуться в бой с того же места."},
@@ -101,7 +105,7 @@ void Menus::rebuildItems(Game& game) {
                 {"Одиночная игра", "solo", false, false},
                 {"Статистика", "", false, true},
                 {"", "", true, true},
-                {"Настройки", "settings", false, true},
+                {"Настройки", "settings", false, false},
                 {"В главное меню", "splash", false, false},
                 {"Выход", "quit", false, false},
             };
@@ -110,7 +114,7 @@ void Menus::rebuildItems(Game& game) {
             items_ = {
                 {"Продолжить", "resume", false, false},
                 {"", "", true, true},
-                {"Настройки", "", false, true},
+                {"Настройки", "settings", false, false},
                 {"В главное меню", "splash", false, false},
                 {"Выход из игры", "quit", false, false},
             };
@@ -123,7 +127,7 @@ void Menus::rebuildItems(Game& game) {
                 {"Выбор уровня", "", false, true},
                 {"Статистика", "", false, true},
                 {"", "", true, true},
-                {"Настройки", "settings", false, true},
+                {"Настройки", "settings", false, false},
                 {"В главное меню", "splash", false, false},
                 {"Выход", "quit", false, false},
             };
@@ -137,7 +141,7 @@ void Menus::rebuildItems(Game& game) {
                 {"Казармы", "", false, true},
                 {"Статистика", "", false, true},
                 {"", "", true, true},
-                {"Настройки", "settings", false, true},
+                {"Настройки", "settings", false, false},
                 {"В главное меню", "splash", false, false},
                 {"Выход", "quit", false, false},
             };
@@ -171,6 +175,7 @@ void Menus::layoutItems(float W, float H) {
         tileRects_[i] = Rect{ tx, ty, tw, th };
     }
     debugButtonRect_ = Rect{ W - 200 * s, 28 * s, 170 * s, 66 * s };
+    settingsButtonRect_ = Rect{ W - 388 * s, 28 * s, 170 * s, 66 * s };
 }
 
 Menus::Hit Menus::hitTest(float mx, float my, float screenW, float screenH) const {
@@ -192,6 +197,160 @@ Menus::Hit Menus::hitTest(float mx, float my, float screenW, float screenH) cons
     return h;
 }
 
+// ------------------------------------------------------------------ Settings screen
+// Five sections, every row a console cvar.  The table is the single source of truth for
+// both the UI and the tests: the renderer reads the value live from the console, the
+// keyboard/mouse handlers write it through Game::setSetting() (cvar + config.ini).
+namespace {
+struct SetRow {
+    const char* label;    // what the player reads
+    const char* cvar;     // console cvar this row drives
+    int kind;             // 0 = switch, 1 = float slider, 2 = integer slider
+};
+// kind: 0 = switch (Enter/Space/click), 1 = float slider, 2 = integer slider.
+const SetRow kSetRows[5][15] = {
+    // ---- Дисплей ----
+    {{"Полноэкранный режим", "r_fullscreen", 0},
+     {"Вертикальная синхронизация", "r_vsync", 0},
+     {"Показывать FPS", "r_showfps", 0},
+     {"Качество графики", "r_quality", 2},
+     {"Гамма", "r_gamma", 1},
+     {"Виньетка", "r_vignette", 1},
+     {"Яркость ПНВ", "r_nvg_gain", 1},
+     {"Показывать время сессии", "cl_showtime", 0},
+     {"Показывать позицию", "cl_showpos", 0},
+     {nullptr, nullptr, 0}},
+    // ---- Графика ----
+    {{"Дальность прорисовки", "r_drawdistance", 1},
+     {"Угол обзора", "cl_fov", 1},
+     {"Туман", "mat_fog", 0},
+     {"Рельеф (bump map)", "mat_bumpmap", 0},
+     {"Понижение текстур (picmip)", "mat_picmip", 2},
+     {"Тени от солнца", "r_shadows", 0},
+     {"Модели", "r_models", 0},
+     {"Ночное видение", "r_nightvision", 0},
+     {"Каркасный режим", "r_wireframe", 0},
+     {"Зум камеры", "r_zoom", 1},
+     {nullptr, nullptr, 0}},
+    // ---- Звук ----
+    {{"Общая громкость", "snd_volume", 1},
+     {"Громкость эффектов", "snd_sfxvolume", 1},
+     {"Громкость музыки", "snd_musicvolume", 1},
+     {"Выключить звук", "snd_mute", 0},
+     {"Эмбиент", "snd_ambient", 0},
+     {"Тон / питч", "snd_pitch", 1},
+     {"Голосов микшера", "snd_channels", 2},
+     {"3D-звук", "snd_3d", 0},
+     {"Бинауральный HRTF", "snd_hrtf", 0},
+     {"Эффект Доплера", "snd_doppler", 0},
+     {"Окклюзия стенами", "snd_occlusion", 0},
+     {"Задержка скорости звука", "snd_speed_of_sound", 0},
+     {"DSP-обработка", "snd_dsp", 0},
+     {"Окружение (реверб)", "snd_env", 0},
+     {nullptr, nullptr, 0}},
+    // ---- Управление ----
+    {{"Чувствительность мыши", "sensitivity", 1},
+     {"Автоперезарядка", "cl_autoreload", 0},
+     {"Спринт по нажатию", "cl_sprinttoggle", 0},
+     {"Автопрыжок", "phys_autojump", 0},
+     {"Вид от третьего лица", "cl_thirdperson", 0},
+     {nullptr, nullptr, 0}},
+    // ---- Прочее ----
+    {{"Показ HUD", "cl_hud", 0},
+     {"Масштаб HUD", "cl_hudscale", 1},
+     {"Прицел", "cl_crosshair", 0},
+     {"Цвета консоли", "cl_consolecolor", 0},
+     {"Фильтр консоли (debug)", "cl_consolefilter", 0},
+     {"Отладочные сообщения ввода", "in_developer", 0},
+     {"Трассеры", "fx_tracer", 0},
+     {"Максимум частиц", "fx_maxparticles", 2},
+     {"Масштаб взрывов", "fx_explosionscale", 1},
+     {"Время жизни следов (с)", "fx_decal_life", 2},
+     {"Журнал (developer)", "developer", 0},
+     {nullptr, nullptr, 0}},
+};
+const char* kSetSectionNames[5] = {"ДИСПЛЕЙ", "ГРАФИКА", "ЗВУК", "УПРАВЛЕНИЕ", "ПРОЧЕЕ"};
+const char* kSetSectionTags[5] = {"МОНИТОР, СИСТЕМА, HUD", "МИР, СВЕТ, МОДЕЛИ", "МИКШЕР, HRTF, DSP",
+                                  "МЫШЬ, ДВИЖЕНИЕ", "ИНТЕРФЕЙС, ОТЛАДКА"};
+int sectionRowCount(int sec) {
+    int n = 0;
+    if (sec < 0 || sec >= 5) return 0;
+    while (n < 14 && kSetRows[sec][n].label) ++n;
+    return n;
+}
+bool cvarIsOn(const std::string& v) {
+    std::string l = lower(trim(v));
+    return l == "1" || l == "true" || l == "yes" || l == "on";
+}
+} // namespace
+
+int Menus::settingSectionCount() { return 5; }
+const char* Menus::settingSectionName(int sec) {
+    return (sec >= 0 && sec < 5) ? kSetSectionNames[sec] : "";
+}
+int Menus::settingRowCountStatic(int sec) { return sectionRowCount(sec); }
+std::string Menus::settingRowLabel(int sec, int row) {
+    if (sec < 0 || sec >= 5 || row < 0) return "";
+    const SetRow& r = kSetRows[sec][row];
+    return r.label ? r.label : "";
+}
+std::string Menus::settingRowCvar(int sec, int row) {
+    if (sec < 0 || sec >= 5 || row < 0) return "";
+    const SetRow& r = kSetRows[sec][row];
+    return r.cvar ? r.cvar : "";
+}
+int Menus::settingsRowCount() const { return sectionRowCount(settingsSection_); }
+
+void Menus::openSettings(Game& game) {
+    // Remember where the settings were opened from so Escape returns there (the pause menu
+    // stays a pause menu, the splash the splash, a mode list its list).
+    settingsReturn_ = (screen_ == MenuScreen::Settings) ? settingsReturn_ : screen_;
+    screen_ = MenuScreen::Settings;
+    settingsSection_ = 0;
+    settingsSel_ = 0;
+    settingsScroll_ = 0;
+    settingsDragRow_ = -1;
+    settingsNotice_ = 0.0f;
+    hasLayout_ = false;
+    (void)game;
+}
+
+// One step of a setting: dir = +1/-1 from a key, or `chipFrac` (0..1) from a mouse click on
+// the value chip.  Switches flip; sliders step by 5 % of their range (or jump to the click).
+void Menus::adjustSetting(Game& game, int row, int dir) {
+    const SetRow* r = nullptr;
+    if (settingsSection_ >= 0 && settingsSection_ < 5 && row >= 0 && row < 14) r = &kSetRows[settingsSection_][row];
+    if (!r || !r->cvar) return;
+    std::string name = r->cvar;
+    if (!game.console().hasCvar(name)) return;
+    if (r->kind == 0) { game.toggleSetting(name); return; }
+    // Slider: nudge by one step (5 % of the range).  The cvar table clamps to its own range.
+    game.nudgeSetting(name, float(dir) * 0.05f);
+}
+
+void Menus::activateSetting(Game& game, int row, float chipFrac) {
+    const SetRow* r = nullptr;
+    if (settingsSection_ >= 0 && settingsSection_ < 5 && row >= 0 && row < 14) r = &kSetRows[settingsSection_][row];
+    if (!r || !r->cvar) return;
+    std::string name = r->cvar;
+    if (!game.console().hasCvar(name)) return;
+    if (r->kind == 0) { game.toggleSetting(name); return; }
+    game.setSettingFraction(name, chipFrac);
+}
+
+void Menus::resetSettings(Game& game) {
+    // Back to the build defaults: every cvar of every section returns to its default value.
+    for (int sec = 0; sec < 5; ++sec)
+        for (int row = 0; row < sectionRowCount(sec); ++row)
+            game.resetSetting(kSetRows[sec][row].cvar);
+    settingsNotice_ = 2.5f;
+}
+
+void Menus::fillSettingRects() {
+    settingRowRects_.assign(size_t(settingsRowCount()), Rect{});
+    settingChipRects_.assign(size_t(settingsRowCount()), Rect{});
+}
+
 void Menus::updateMouse(Input& input, Game& game, float W, float H) {
     float mx = input.mouseX(), my = input.mouseY();
     // Pending click edge is consumed here when it lands on a menu item.
@@ -201,6 +360,12 @@ void Menus::updateMouse(Input& input, Game& game, float W, float H) {
             my >= debugButtonRect_.y && my <= debugButtonRect_.y + debugButtonRect_.h) {
             input.mousePressed(MouseBtn::Left);   // consume
             debugOpen_ = true;
+            return;
+        }
+        if (clicked && mx >= settingsButtonRect_.x && mx <= settingsButtonRect_.x + settingsButtonRect_.w &&
+            my >= settingsButtonRect_.y && my <= settingsButtonRect_.y + settingsButtonRect_.h) {
+            input.mousePressed(MouseBtn::Left);   // consume
+            openSettings(game);
             return;
         }
         Hit hit = hitTest(mx, my, W, H);
@@ -257,6 +422,7 @@ void Menus::update(Input& input, Game& game) {
     if (screen_ == MenuScreen::Splash) {
         if (input.peekPressed(Key::Escape)) { game.requestQuit(); return; }
         if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
+        if (input.pressed(Key::F2)) { openSettings(game); return; }
         static const MenuScreen order[3] = {MenuScreen::SpecOps, MenuScreen::Campaign, MenuScreen::Multiplayer};
         if (input.pressed(Key::Left)) selected_ = (selected_ + 2) % 3;
         if (input.pressed(Key::Right)) selected_ = (selected_ + 1) % 3;
@@ -270,6 +436,7 @@ void Menus::update(Input& input, Game& game) {
     }
 
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
+    if (screen_ == MenuScreen::Settings) { updateSettings(input, game, W, H); return; }
     if (screen_ == MenuScreen::SpecOps && specOpsModes_) { updateModePlate(input, game, W, H); return; }
     if (input.pressed(Key::Escape)) {
         if (screen_ == MenuScreen::Pause) { game.showMenu(MenuScreen::None); return; }
@@ -299,7 +466,11 @@ void Menus::activate(const std::string& action, Game& game) {
         game.setReturnScreen(MenuScreen::SpecOps);
         closeModePlate();
         game.startSurvival();
-    } else if (action == "solo" || action == "mp_start" || action == "campaign_start") {
+    } else if (action == "solo") {
+        // "Одиночная игра" opens the mode plate (photo 26): Survival, Tasks, Zombies. The
+        // map is only launched once a mode is picked on the plate.
+        openModePlate();
+    } else if (action == "mp_start" || action == "campaign_start") {
         // Remember the mode menu this level was launched from: leaving the level returns here.
         game.setReturnScreen(screen_);
         game.requestMap(mapList_.empty() ? "proving_ground" : mapList_[0], 0.6f);
@@ -319,10 +490,228 @@ void Menus::activate(const std::string& action, Game& game) {
     } else if (action == "quit") {
         game.requestQuit();
     } else if (action == "settings") {
-        game.console().execute("help");
+        openSettings(game);
     } else if (action == "resume") {
         game.showMenu(MenuScreen::None);
     }
+}
+
+// ------------------------------------------------------------------ Settings screen
+namespace {
+std::string trimNumber(const std::string& v) {
+    // "75.000" -> "75", "0.450" -> "0.45": the stored precision is trimmed for the chip.
+    std::string t = trim(v);
+    if (t.find('.') == std::string::npos) return t;
+    while (!t.empty() && t.back() == '0') t.pop_back();
+    if (!t.empty() && t.back() == '.') t.pop_back();
+    return t;
+}
+} // namespace
+
+void Menus::layoutSettings(float W, float H) {
+    // Every rect of the settings screen (tabs, rows, chips, footer buttons) from the current
+    // resolution.  Called from update() AND render() so mouse hit tests never lag a frame.
+    float s = H / 720.0f;
+    float px = W * 0.10f, py = H * 0.085f, pw = W * 0.80f, ph = H * 0.83f;
+    float headH = 44 * s;
+    float tabY = py + headH + 8 * s, tabH = 32 * s;
+    float tabW = (pw - 24 * s - 6 * 6 * s) / 5.0f;
+    for (int t = 0; t < 5; ++t)
+        settingsTabRects_[t] = Rect{ px + 12 * s + t * (tabW + 6 * s), tabY, tabW, tabH };
+    float listX = px + 12 * s, listY = tabY + tabH + 24 * s;   // room for the section tag line
+    float listW = pw - 24 * s;
+    float rowH = 30 * s, rowGap = 3 * s;
+    float footerH = 30 * s;
+    float listBottom = py + ph - footerH - 6 * s;
+    int visRows = std::max(1, int((listBottom - listY) / (rowH + rowGap)));
+    settingsVisibleRows_ = visRows;
+    const int rows = settingsRowCount();
+    int maxScroll = std::max(0, rows - visRows);
+    settingsScroll_ = std::max(0, std::min(maxScroll, settingsScroll_));
+    int first = settingsScroll_;
+    int last = std::min(rows, first + visRows);
+    settingRowRects_.assign(size_t(rows), Rect{});
+    settingChipRects_.assign(size_t(rows), Rect{});
+    for (int r = first; r < last; ++r) {
+        float ry = listY + (r - first) * (rowH + rowGap);
+        settingRowRects_[size_t(r)] = Rect{ listX, ry, listW, rowH };
+        float chipW = 300 * s, chipH = rowH - 8 * s;
+        settingChipRects_[size_t(r)] = Rect{ listX + listW - chipW - 10 * s, ry + 4 * s, chipW, chipH };
+    }
+    settingsBackRect_ = Rect{ px + 12 * s, py + ph - footerH, 150 * s, footerH - 6 * s };
+    settingsResetRect_ = Rect{ px + pw - 12 * s - 190 * s, py + ph - footerH, 190 * s, footerH - 6 * s };
+}
+
+void Menus::updateSettings(Input& input, Game& game, float W, float H) {
+    layoutSettings(W, H);
+    if (settingsNotice_ > 0.0f) settingsNotice_ -= 1.0f / 60.0f;
+    const int rows = settingsRowCount();
+    if (settingsSel_ >= rows) settingsSel_ = std::max(0, rows - 1);
+    if (settingsSel_ < 0) settingsSel_ = 0;
+    float mx = input.mouseX(), my = input.mouseY();
+    bool clicked = input.peekMousePressed(MouseBtn::Left);
+    auto inside = [&](const Rect& r) {
+        return r.w > 0 && r.h > 0 && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+    };
+    // Tabs first: a click on a tab must not also tick a row behind it.
+    for (int t = 0; t < 5; ++t) {
+        if (!inside(settingsTabRects_[t])) continue;
+        if (clicked) {
+            input.mousePressed(MouseBtn::Left);       // consume
+            if (settingsSection_ != t) {
+                settingsSection_ = t;
+                settingsSel_ = 0;
+                settingsScroll_ = 0;
+                settingsDragRow_ = -1;
+            }
+        }
+        return;
+    }
+    if (clicked && inside(settingsBackRect_)) { input.mousePressed(MouseBtn::Left); show(settingsReturn_); return; }
+    if (clicked && inside(settingsResetRect_)) { input.mousePressed(MouseBtn::Left); resetSettings(game); return; }
+    // Rows: hover selects, a click edits the row under the cursor, slider chips drag.
+    if (settingRowRects_.size() == size_t(rows)) {
+        for (int r = 0; r < rows; ++r) {
+            if (settingRowRects_[size_t(r)].w <= 0) continue;      // scrolled out of view
+            if (!inside(settingRowRects_[size_t(r)])) continue;
+            settingsSel_ = r;
+            const SetRow& def = kSetRows[settingsSection_][r];
+            if (clicked) {
+                input.mousePressed(MouseBtn::Left);
+                if (def.kind == 0) adjustSetting(game, r, 0);
+                else {
+                    settingsDragRow_ = r;
+                    const Rect& chip = settingChipRects_[size_t(r)];
+                    float frac = chip.w > 1.0f ? (mx - chip.x) / chip.w : 0.5f;
+                    activateSetting(game, r, clampf(frac, 0.0f, 1.0f));
+                }
+                return;
+            }
+            if (settingsDragRow_ == r && input.mouseDown(MouseBtn::Left)) {
+                const Rect& chip = settingChipRects_[size_t(r)];
+                float frac = chip.w > 1.0f ? (mx - chip.x) / chip.w : 0.5f;
+                activateSetting(game, r, clampf(frac, 0.0f, 1.0f));
+                return;
+            }
+        }
+    }
+    if (!input.mouseDown(MouseBtn::Left)) settingsDragRow_ = -1;
+    // Keyboard.
+    if (input.pressed(Key::Escape) || input.pressed(Key::F2)) {
+        settingsDragRow_ = -1;
+        show(settingsReturn_);
+        return;
+    }
+    if (input.pressed(Key::Tab) || input.pressed(Key::PageDown)) {
+        settingsSection_ = (settingsSection_ + 1) % 5;
+        settingsSel_ = 0; settingsScroll_ = 0; settingsDragRow_ = -1;
+        return;
+    }
+    if (input.pressed(Key::Up) && rows > 0) settingsSel_ = (settingsSel_ - 1 + rows) % rows;
+    if (input.pressed(Key::Down) && rows > 0) settingsSel_ = (settingsSel_ + 1) % rows;
+    if (input.pressed(Key::Left)) adjustSetting(game, settingsSel_, -1);
+    if (input.pressed(Key::Right)) adjustSetting(game, settingsSel_, +1);
+    if (input.pressed(Key::Enter) || input.pressed(Key::Space)) {
+        int r = std::max(0, std::min(13, settingsSel_));
+        if (r < rows) adjustSetting(game, r, 0);
+    }
+    if (input.pressed(Key::R)) { resetSettings(game); return; }
+    float wheel = input.takeWheel();
+    if (wheel != 0.0f) settingsScroll_ -= int(wheel > 0.0f ? 1 : -1);
+    const int vis = std::max(1, settingsVisibleRows_);
+    int maxScroll = std::max(0, rows - vis);
+    if (settingsSel_ < settingsScroll_) settingsScroll_ = settingsSel_;
+    if (settingsSel_ >= settingsScroll_ + vis) settingsScroll_ = settingsSel_ - vis + 1;
+    settingsScroll_ = std::max(0, std::min(maxScroll, settingsScroll_));
+}
+
+void Menus::renderSettings(Renderer& r, Text& text, float now) {
+    (void)now;
+    float W = float(r.width()), H = float(r.height());
+    float s = H / 720.0f;
+    Color white(0.93f, 0.95f, 0.95f), lime(0.55f, 0.87f, 0.28f), dim(0.55f, 0.58f, 0.58f);
+    layoutSettings(W, H);
+    // Dim the opener's backdrop; the panel is the only bright thing on screen.
+    r.drawRect2D(0, 0, W, H, Color(0.01f, 0.015f, 0.018f, 0.72f));
+    float px = W * 0.10f, py = H * 0.085f, pw = W * 0.80f, ph = H * 0.83f;
+    r.drawRect2D(px, py, pw, ph, Color(0.035f, 0.045f, 0.048f, 0.96f));
+    r.drawRectOutline2D(px, py, pw, ph, Color(0.45f, 0.55f, 0.45f, 0.55f), 1.5f * s);
+    float headH = 44 * s;
+    r.drawRect2D(px, py, pw, headH, Color(0.10f, 0.125f, 0.125f, 1.0f));
+    r.drawRect2D(px, py + headH - 2 * s, pw, 2 * s, lime);
+    text.draw(r, px + 18 * s, py + 10 * s, "НАСТРОЙКИ", 22 * s, white);
+    text.drawRight(r, px + pw - 18 * s, py + 16 * s, "ENCOMBAT // 2082", 12 * s, Color(0.55f, 0.87f, 0.28f, 0.85f));
+    r.drawRect2D(px + 12 * s, py + headH + 2 * s, pw - 24 * s, 1 * s, Color(0.35f, 0.45f, 0.38f, 0.45f));
+    // Tabs.
+    for (int t = 0; t < 5; ++t) {
+        const Rect& tr = settingsTabRects_[t];
+        bool cur = (t == settingsSection_);
+        r.drawRect2D(tr.x, tr.y, tr.w, tr.h, cur ? Color(0.13f, 0.20f, 0.11f, 1.0f) : Color(0.06f, 0.075f, 0.078f, 0.95f));
+        r.drawRectOutline2D(tr.x, tr.y, tr.w, tr.h, cur ? lime : Color(0.35f, 0.40f, 0.38f, 0.6f), cur ? 1.5f * s : 1 * s);
+        text.drawCentered(r, tr.x + tr.w * 0.5f, tr.y + 8 * s, kSetSectionNames[t], 13 * s,
+                          cur ? white : Color(0.70f, 0.73f, 0.73f));
+    }
+    // Section tag (what this tab is about) under the tabs, right-aligned.
+    float tagY = settingsTabRects_[0].y + settingsTabRects_[0].h + 4 * s;
+    text.drawRight(r, px + pw - 16 * s, tagY, kSetSectionTags[std::max(0, std::min(4, settingsSection_))], 11 * s, dim);
+    // Rows.
+    const int rows = settingsRowCount();
+    for (int row = 0; row < rows; ++row) {
+        const Rect& rr = settingRowRects_[size_t(row)];
+        if (rr.w <= 0) continue;
+        const SetRow& def = kSetRows[settingsSection_][row];
+        bool sel = (row == settingsSel_);
+        r.drawRect2D(rr.x, rr.y, rr.w, rr.h,
+                     sel ? Color(0.16f, 0.24f, 0.12f, 0.95f)
+                         : ((row & 1) ? Color(0.05f, 0.062f, 0.065f, 0.9f) : Color(0.065f, 0.078f, 0.08f, 0.9f)));
+        if (sel) r.drawRect2D(rr.x, rr.y, 3 * s, rr.h, lime);
+        text.draw(r, rr.x + 14 * s, rr.y + 7 * s, def.label, 15 * s, sel ? white : Color(0.80f, 0.83f, 0.83f));
+        const Rect& chip = settingChipRects_[size_t(row)];
+        std::string name = def.cvar ? def.cvar : "";
+        std::string val = (name.empty() || !lastGame_) ? "" : lastGame_->console().cvarValue(name);
+        if (def.kind == 0) {
+            bool on = cvarIsOn(val);
+            r.drawRect2D(chip.x, chip.y, chip.w, chip.h, on ? Color(0.22f, 0.34f, 0.14f, 0.95f) : Color(0.10f, 0.11f, 0.12f, 0.95f));
+            r.drawRectOutline2D(chip.x, chip.y, chip.w, chip.h, on ? lime : Color(0.40f, 0.44f, 0.42f, 0.7f), 1 * s);
+            text.drawRight(r, chip.x + chip.w - 12 * s, chip.y + 5 * s, on ? "ВКЛ" : "ВЫКЛ", 13 * s,
+                           on ? white : Color(0.62f, 0.65f, 0.65f));
+            // Switch knob on the left of the chip.
+            float kw = chip.h * 1.2f;
+            r.drawRect2D(chip.x + 6 * s, chip.y + 3 * s, kw, chip.h - 6 * s,
+                         on ? Color(0.55f, 0.87f, 0.28f, 0.85f) : Color(0.25f, 0.27f, 0.28f, 0.9f));
+        } else {
+            float mn = 0.0f, mx = 0.0f, cur = 0.0f;
+            bool ranged = lastGame_ && lastGame_->console().cvarRange(name, mn, mx);
+            try { cur = std::stof(val); } catch (...) { cur = mn; }
+            float frac = ranged && mx > mn ? clampf((cur - mn) / (mx - mn), 0.0f, 1.0f) : 0.0f;
+            r.drawRect2D(chip.x, chip.y, chip.w, chip.h, Color(0.075f, 0.09f, 0.095f, 0.95f));
+            r.drawRectOutline2D(chip.x, chip.y, chip.w, chip.h, Color(0.40f, 0.44f, 0.42f, 0.7f), 1 * s);
+            r.drawRect2D(chip.x + 2 * s, chip.y + 2 * s, std::max(0.0f, (chip.w - 4 * s) * frac), chip.h - 4 * s,
+                         Color(0.42f, 0.68f, 0.22f, 0.85f));
+            text.drawRight(r, chip.x + chip.w - 10 * s, chip.y + 5 * s, trimNumber(val), 13 * s, white);
+        }
+    }
+    // Scroll hint when a section is longer than the list area.
+    if (rows > settingsVisibleRows_) {
+        float y0 = settingsTabRects_[0].y + settingsTabRects_[0].h + 20 * s;
+        float y1 = py + ph - 36 * s;
+        text.draw(r, px + pw - 22 * s, y0, "▲", 11 * s, settingsScroll_ > 0 ? lime : Color(0.3f, 0.32f, 0.32f));
+        text.draw(r, px + pw - 22 * s, y1 - 12 * s, "▼", 11 * s,
+                  settingsScroll_ < rows - settingsVisibleRows_ ? lime : Color(0.3f, 0.32f, 0.32f));
+    }
+    // Footer: back, reset, help line.
+    const Rect& br = settingsBackRect_;
+    r.drawRect2D(br.x, br.y, br.w, br.h, Color(0.08f, 0.10f, 0.10f, 0.95f));
+    r.drawRectOutline2D(br.x, br.y, br.w, br.h, Color(0.45f, 0.5f, 0.48f, 0.6f), 1 * s);
+    text.drawCentered(r, br.x + br.w * 0.5f, br.y + 5 * s, "НАЗАД (ESC)", 12 * s, white);
+    const Rect& rs = settingsResetRect_;
+    r.drawRect2D(rs.x, rs.y, rs.w, rs.h, Color(0.10f, 0.085f, 0.08f, 0.95f));
+    r.drawRectOutline2D(rs.x, rs.y, rs.w, rs.h, Color(0.55f, 0.40f, 0.35f, 0.6f), 1 * s);
+    text.drawCentered(r, rs.x + rs.w * 0.5f, rs.y + 5 * s, "СБРОСИТЬ РАЗДЕЛ (R)", 12 * s, white);
+    text.draw(r, px + 12 * s + 170 * s, py + ph - 26 * s,
+              "↑↓ — строка   ←→ — значение   TAB — раздел   ENTER — переключить", 11 * s, dim);
+    if (settingsNotice_ > 0.0f)
+        text.drawCentered(r, px + pw * 0.5f, py + ph - 60 * s, "ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ ВОССТАНОВЛЕНЫ", 12 * s, lime);
 }
 
 // ------------------------------------------------------------------ SpecOps mode plate
@@ -332,9 +721,9 @@ void Menus::activate(const std::string& action, Game& game) {
 void Menus::updateModePlate(Input& input, Game& game, float W, float H) {
     (void)W; (void)H;
     if (input.pressed(Key::Escape)) {
-        // Back to the splash: the mode plate is the top of the SpecOps menu.
-        if (game.world().loaded()) { game.leaveToMenu(); return; }
-        show(MenuScreen::Splash);
+        // Escape closes the plate and returns to the Special Operations list it was opened
+        // from (the plate is a sub-dialog of "Одиночная игра", not a screen of its own).
+        closeModePlate();
         return;
     }
     if (input.pressed(Key::Up)) modeHover_ = (modeHover_ + 2) % 3;
@@ -390,18 +779,23 @@ void Menus::renderModePlate(Renderer& r, Text& text, float now) {
         ModeBanner& b = modeRects_[i];
         b = ModeBanner{ px, by, pw, bh, enabled[i] };
         bool hot = (i == modeHover_) && enabled[i];
-        // Strip: crop a wide slice out of the 16:9 backdrop (top band) so it reads as a
-        // cinematic banner rather than a squeezed image.
+        // Own banner art when present (data/art/mode_*.png, already the row's aspect
+        // ratio, so it is drawn whole); otherwise a wide slice cropped out of the
+        // corresponding menu backdrop so it still reads as a cinematic banner.
         r.drawRect2D(px, by, pw, bh, Color(0.05f, 0.06f, 0.065f, 1.0f));
-        if (strip[i]) {
+        if (modeArt_[i]) {
+            r.drawImageUV2D(px, by, pw, bh, modeArt_[i], 0.0f, 0.0f, 1.0f, 1.0f,
+                            enabled[i] ? Color(1.0f, 1.0f, 1.0f, 1.0f) : Color(0.74f, 0.76f, 0.78f, 1.0f));
+        } else if (strip[i]) {
             float v0 = 0.10f + 0.22f * i, v1 = v0 + 0.34f;
             float u0 = 0.05f + 0.12f * i, u1 = 0.95f - 0.12f * i;
             r.drawImageUV2D(px, by, pw, bh, strip[i], u0, v0, u1, v1,
                             enabled[i] ? Color(0.95f, 0.95f, 0.95f, 1.0f) : Color(0.62f, 0.64f, 0.66f, 1.0f));
         }
-        // Darken the strip a bit; brighter on hover.
-        r.drawRect2D(px, by, pw, bh, enabled[i] ? Color(0.0f, 0.0f, 0.0f, hot ? 0.28f : 0.42f)
-                                                 : Color(0.0f, 0.0f, 0.0f, 0.40f));
+        // Darken the strip a bit; brighter on hover. Locked rows get only a light touch so
+        // their art (already dimmed by the tint above) stays readable.
+        r.drawRect2D(px, by, pw, bh, enabled[i] ? Color(0.0f, 0.0f, 0.0f, hot ? 0.26f : 0.40f)
+                                                 : Color(0.0f, 0.0f, 0.0f, 0.26f));
         // Soft dark band behind the caption so it reads over any strip.
         r.drawGradientH2D(px, by + bh - 46 * s, pw * 0.45f, 46 * s,
                           Color(0.0f, 0.0f, 0.0f, 0.0f), Color(0.0f, 0.0f, 0.0f, 0.55f));
@@ -513,9 +907,20 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
     if (screen_ == MenuScreen::SpecOps) bg = bgSpecOps_;
     else if (screen_ == MenuScreen::Campaign) bg = bgCampaign_;
     else if (screen_ == MenuScreen::Multiplayer) bg = bgMulti_;
+    if (screen_ == MenuScreen::Settings) {
+        // The settings screen keeps its opener's backdrop (dimmed) so it never looks like a
+        // different part of the game: the modal panel sits on top of it.
+        MenuScreen back = settingsReturn_;
+        if (back == MenuScreen::SpecOps) bg = bgSpecOps_;
+        else if (back == MenuScreen::Campaign) bg = bgCampaign_;
+        else if (back == MenuScreen::Multiplayer) bg = bgMulti_;
+    }
     r.drawGradient2D(0, 0, W, H, Color(0.10f,0.11f,0.11f), Color(0.02f,0.03f,0.03f));
     if (bg) r.drawImage2D(0, 0, W, H, bg, Color(0.78f,0.78f,0.78f,1.0f));
     r.drawRect2D(0, 0, W, H, Color(0.0f,0.0f,0.0f,0.35f));
+    // Settings is a modal panel over the opener's backdrop: it draws itself and nothing of
+    // the list/new-screen layout below applies to it.
+    if (screen_ == MenuScreen::Settings) { renderSettings(r, text, now); return; }
 
     if (debugOpen_) {
         r.drawRect2D(W*0.2f, H*0.15f, W*0.6f, H*0.7f, Color(0.03f,0.05f,0.05f,0.95f));
@@ -538,7 +943,11 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
             text.draw(r, 42*s, 118*s, "TACTICAL OPERATIONS // 2082", 14*s, lime);
             r.drawRect2D(40*s, 145*s, 240*s, 3*s, lime);
         }
-        // Debug level select button top-right
+        // Settings + debug level select buttons top-right
+        r.drawRect2D(W - 388*s, 28*s, 170*s, 66*s, Color(0.05f,0.07f,0.07f,0.8f));
+        r.drawRectOutline2D(W - 388*s, 28*s, 170*s, 66*s, Color(0.55f,0.87f,0.28f,0.55f), 1*s);
+        text.drawCentered(r, W - 303*s, 38*s, "НАСТРОЙКИ", 12*s, white);
+        text.drawCentered(r, W - 303*s, 60*s, "F2", 14*s, lime);
         r.drawRect2D(W - 200*s, 28*s, 170*s, 66*s, Color(0.05f,0.07f,0.07f,0.8f));
         r.drawRectOutline2D(W - 200*s, 28*s, 170*s, 66*s, dim, 1*s);
         text.drawCentered(r, W - 115*s, 38*s, "ТЕСТ УРОВНЕЙ", 12*s, white);
@@ -564,7 +973,7 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
         r.drawRect2D(W*0.22f, H*0.77f, W*0.56f, 66*s, Color(0.02f,0.03f,0.03f,0.82f));
         r.drawRectOutline2D(W*0.22f, H*0.77f, W*0.56f, 66*s, dim, 1*s);
         text.drawCentered(r, W*0.5f, H*0.79f, currentDesc_, 15*s, white);
-        text.drawCentered(r, W*0.5f, H*0.94f, "ENTER / ЛКМ — ВЫБОР   •   F1 — ТЕСТОВЫЕ УРОВНИ", 11*s, dim);
+        text.drawCentered(r, W*0.5f, H*0.94f, "ENTER / ЛКМ — ВЫБОР   •   F1 — ТЕСТОВЫЕ УРОВНИ   •   F2 — НАСТРОЙКИ", 11*s, dim);
         (void)mode; (void)now;
         return;
     }

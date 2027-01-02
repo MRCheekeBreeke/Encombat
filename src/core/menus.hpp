@@ -4,7 +4,7 @@
 
 namespace enc {
 
-enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, None };
+enum class MenuScreen { Splash, SpecOps, Campaign, Multiplayer, Loading, Pause, Settings, None };
 
 // Game mode of the loaded level. The SpecOps menu leads into the survival map; the other
 // two special-operations modes (tasks, zombies) are announced but disabled for now.
@@ -28,6 +28,7 @@ struct MenuItem {
 
 class Menus {
 public:
+    struct Rect { float x = 0, y = 0, w = 0, h = 0; };
     bool init(const std::string& dataDir, class TextureManager& tex, class Text& text);
     void update(Input& input, class Game& game);
     // Mouse hit testing in screen pixels. Returns true when the pointer is over a selectable
@@ -59,9 +60,30 @@ public:
     int modeHoverIndex() const { return modeHover_; }
     // Banner hit-rect of the mode plate (layout of the last render), for mouse hit tests.
     bool modeBannerEnabled(int i) const { return i >= 0 && i < 3 && modeRects_[i].enabled; }
+    // True when banner i has its own background art loaded (data/art/mode_*.png).
+    bool modeArtLoaded(int i) const { return i >= 0 && i < 3 && modeArt_[i] != 0; }
     bool isSplash() const { return screen_ == MenuScreen::Splash; }
     void refresh(class Game& game);
     const std::string& description() const { return currentDesc_; }
+    // ---- Settings screen (Дисплей / Графика / Звук / Управление / Прочее) --------------
+    // Reachable from every mode menu, the splash (F2 / кнопка) and the pause menu. Each row
+    // is bound to a console cvar: applying it goes through Game::setSetting(), which writes
+    // the cvar (so applyCvars() pushes it into the engine immediately) and remembers it in
+    // config.ini ([cvars]) for the next launch.
+    bool settingsOpen() const { return screen_ == MenuScreen::Settings; }
+    int settingsSection() const { return settingsSection_; }
+    int settingsRowCount() const;              // rows of the current section
+    int settingsSelectedRow() const { return settingsSel_; }
+    int settingsScroll() const { return settingsScroll_; }
+    int settingsVisibleRows() const { return settingsVisibleRows_; }
+    static int settingSectionCount();          // 5
+    static const char* settingSectionName(int sec);
+    static int settingRowCountStatic(int sec);
+    static std::string settingRowLabel(int sec, int row);
+    static std::string settingRowCvar(int sec, int row);
+    // Opens the settings screen from wherever the menu currently is (remembers the screen
+    // it returns to on Escape).
+    void openSettings(class Game& game);
 private:
     MenuScreen screen_ = MenuScreen::Splash;
     int selected_ = 0;
@@ -71,6 +93,9 @@ private:
     std::vector<std::string> mapList_;
     std::string dataDir_;
     unsigned bgSplash_ = 0, bgSpecOps_ = 0, bgCampaign_ = 0, bgMulti_ = 0;
+    // Per-banner backgrounds of the SpecOps mode plate (data/art/mode_*.png). 0 = fall
+    // back to a crop of the corresponding menu backdrop.
+    unsigned modeArt_[3] = {0, 0, 0};
     unsigned iconSpecOps_ = 0, iconCampaign_ = 0, iconMulti_ = 0;
     unsigned logo_ = 0;
     std::string loadingMap_;
@@ -82,13 +107,35 @@ private:
     ModeBanner modeRects_[3];
     bool specOpsModes_ = false;                    // the mode plate is open over the SpecOps list
     int modeHover_ = 0;
+    // Settings screen state: which screen Escape returns to, the active section (tab), the
+    // highlighted row, the scroll offset and the hit rectangles of the last layout pass.
+    MenuScreen settingsReturn_ = MenuScreen::Splash;
+    int settingsSection_ = 0;
+    int settingsSel_ = 0;
+    int settingsScroll_ = 0;
+    int settingsVisibleRows_ = 12;
+    std::vector<Rect> settingRowRects_;            // one per row of the current section
+    std::vector<Rect> settingChipRects_;           // value chip of each row (sliders are dragged)
+    Rect settingsTabRects_[5];
+    Rect settingsBackRect_;
+    Rect settingsResetRect_;
+    Rect settingsButtonRect_;                      // splash: the "НАСТРОЙКИ" button
+    int settingsDragRow_ = -1;                     // slider being dragged with the mouse
+    float settingsNotice_ = 0.0f;                  // seconds left for the "сброшено" note
+    class Game* lastGame_ = nullptr;               // set in refresh(): render() reads cvars from it
+    void layoutSettings(float W, float H);
+    void updateSettings(Input& input, class Game& game, float W, float H);
+    void renderSettings(class Renderer& r, class Text& text, float now);
+    void adjustSetting(class Game& game, int row, int dir);
+    void activateSetting(class Game& game, int row, float chipFrac);
+    void resetSettings(class Game& game);
+    void fillSettingRects();
     void openModePlate() { specOpsModes_ = true; modeHover_ = 0; }
     void closeModePlate() { specOpsModes_ = false; }
     void renderModePlate(class Renderer& r, class Text& text, float now);
     void updateModePlate(Input& input, class Game& game, float W, float H);
     // Item rectangles for the current screen, recomputed every frame in render() so mouse
     // hit testing always matches what is actually drawn (any resolution).
-    struct Rect { float x = 0, y = 0, w = 0, h = 0; };
     std::vector<Rect> itemRects_;
     Rect tileRects_[3];
     Rect debugButtonRect_;
