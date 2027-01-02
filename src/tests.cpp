@@ -2672,10 +2672,51 @@ int main(int argc, char** argv) {
         game.startSurvival("city_block");
         for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
         check(game.survivalRun() && game.world().currentMap() == "city_block", "Survival runs on the city block");
-        check(game.survivalMode().enemies().size() == 4, "the city block's first wave has 4 opponents");
+        check(game.survivalMode().enemies().size() == 3, "the light district's first wave has 3 opponents");
         check(game.player().active() && game.player().active()->defName == "Mantis-7",
               "the light difficulty starts with the light pistol");
         game.leaveToMenu();
+        // Wave tables from the brief (counts of each kind, by wave number).
+        {
+            auto count = [](const std::vector<enc::SpawnGroup>& g, enc::EnemyType t) {
+                int n = 0; for (const auto& x : g) if (x.type == t) n += x.count; return n;
+            };
+            using T = enc::EnemyType; using D = enc::SurvivalDifficulty;
+            auto L = [&](int w) { return enc::wavePlan(D::Light, w); };
+            auto M = [&](int w) { return enc::wavePlan(D::Medium, w); };
+            check(count(L(3), T::Dog) == 2 && count(L(2), T::Dog) == 0, "light: dogs from wave 3");
+            check(count(L(6), T::Helicopter) == 2 && count(L(6), T::SmgGunner) == 0, "light wave 6: helicopters only");
+            check(count(L(7), T::Suicide) > 0 && count(L(9), T::Dog) == 3, "light: suicide bombers from 7, dogs on 9");
+            check(count(L(10), T::JuggLight) == 1 && count(L(10), T::SmgGunner) == 0, "light wave 10: a light juggernaut, no infantry");
+            check(count(L(11), T::RifleLight) > 0 && count(L(16), T::RifleMid) > 0, "light: weak rifles from 11, medium rifles from 16");
+            check(count(L(15), T::JuggLight) == 2 && count(L(15), T::Helicopter) == 2, "light wave 15: two helicopters drop two light juggernauts");
+            check(count(L(20), T::JuggLight) == 3, "light wave 20: three light juggernauts");
+            check(count(L(21), T::Armored) == 4 && count(L(30), T::Armored) == 4, "light: armoured infantry from 21, fixed size");
+            check(count(L(25), T::JuggLight) == 2 && count(L(25), T::JuggArmored) == 1, "light wave 25: two light, one armoured juggernaut");
+            check(count(L(29), T::JuggLight) == 2 && count(L(27), T::Armored) == 4 && count(L(29), T::Armored) == 0,
+                  "light: juggernauts on every 4th wave after 25 (29), infantry otherwise");
+            check(count(M(6), T::Helicopter) == 2 && count(M(9), T::JuggLight) == 1 && count(M(9), T::SmgGunner) == 0,
+                  "medium: helicopters on 6, a juggernaut alone on 9");
+            check(count(M(12), T::JuggLight) == 2 && count(M(15), T::Helicopter) == 2, "medium: 2 juggernauts on 12, 2 helicopters on 15");
+            check(count(M(18), T::JuggLight) == 1 && count(M(18), T::JuggArmored) == 1, "medium wave 18: light and armoured juggernauts");
+            check(count(M(21), T::JuggLight) == 3 && count(M(24), T::Helicopter) == 3, "medium: 3 juggernauts on 21, 3 helicopters on 24");
+            check(count(M(25), T::Armored) == 4 && count(M(29), T::JuggArmored) == 2 && count(M(29), T::Helicopter) == 1,
+                  "medium: infantry waves then helicopter with three juggernauts");
+            check(count(M(22), T::DogC4) == 2, "medium: C4 dogs from 19+");
+        }
+        // Navigation grid: a wall across the map is walked around, not through.
+        {
+            enc::NavGrid nav;
+            std::vector<enc::NavBox> walls = {{-10.0f, 0.0f, -2.0f, 10.0f, 3.0f, -1.0f}};
+            nav.build(walls, enc::Vec3(-30, 0, -30), enc::Vec3(30, 0, 30), 1.0f, 0.45f);
+            std::vector<enc::Vec3> path;
+            bool ok = nav.findPath(enc::Vec3(0, 0, -10), enc::Vec3(0, 0, 10), path);
+            bool around = ok;
+            for (const auto& p : path) if (std::abs(p.z + 1.5f) < 0.6f && std::abs(p.x) < 11.0f) around = false;
+            check(ok && around && !path.empty(), "a path around a wall exists and stays clear of it");
+            check(!nav.walkableAt(enc::Vec3(0, 0, -1.5f)), "the wall blocks its own cells");
+            check(nav.walkableAt(enc::Vec3(20, 0, 20)), "open ground stays walkable");
+        }
         // Survival rules, without a level: waves, payout, break and the shop state machine.
         {
             enc::SurvivalMode sm;
@@ -2699,7 +2740,7 @@ int main(int argc, char** argv) {
             check(sm.money() == 150 + 50 * 1 + 6 * (40 + 5), "payout: wave bonus plus kills");
             check(sm.spend(100) && sm.money() == 470 - 100 && !sm.spend(100000), "spending takes money, never goes negative");
             sm.update(31.0f, 0.0f, false);
-            check(sm.wave() == 2 && !sm.onBreak() && sm.aliveCount() == 8, "after the 30 s break wave 2 has 8 opponents");
+            check(sm.wave() == 2 && !sm.onBreak() && sm.aliveCount() == 7, "after the 30 s break wave 2 has 7 opponents");
             sm.update(0.1f, 0.0f, false);
             for (int pass = 0; pass < 20 && sm.aliveCount() > 0; ++pass)
                 for (size_t i = 0; i < sm.enemies().size(); ++i) {
@@ -2709,7 +2750,7 @@ int main(int argc, char** argv) {
             sm.update(0.1f, 0.0f, false);
             check(sm.onBreak(), "clearing wave 2 starts its break");
             sm.update(0.1f, 0.0f, true);
-            check(sm.wave() == 3 && sm.aliveCount() == 10, "F5 skips the break: wave 3 has 10 opponents");
+            check(sm.wave() == 3 && sm.aliveCount() == 9, "F5 skips the break: wave 3 has 9 (7 riflemen + 2 dogs)");
             // shop: categories, then a weapon of the category, then back and close
             sm.openShop();
             check(sm.shopOpen() && sm.shopLevel() == 0, "the shop opens on the category list");

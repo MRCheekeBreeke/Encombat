@@ -2,6 +2,8 @@
 #include "common.hpp"
 #include "input.hpp"
 #include "weapons.hpp"
+#include "nav.hpp"
+#include <functional>
 
 namespace enc {
 
@@ -18,15 +20,51 @@ class Player;
 // weapon shop (the laptop crate, F) is open from the end of wave 1 on.
 enum class SurvivalDifficulty { Light, Medium };
 
+// Opponent kinds. Stats live in survival.cpp (typeStats). Helicopters are scheduled by the
+// wave tables but have no flight model yet; they are counted and skipped.
+enum class EnemyType {
+    Shotgunner, SmgGunner, RifleLight, RifleMid, Armored, Miner,
+    Suicide, Dog, DogC4, JuggLight, JuggArmored, Helicopter
+};
+// Who a unit fights. Only Hostile units are spawned today; Friendly units (allies) will
+// ignore the player as a target and fight the hostiles. The hook is in place, no allies yet.
+enum class Faction { Hostile, Friendly };
+
+struct SpawnGroup { EnemyType type; int count; };
+// Wave composition for a difficulty (tables from the level design brief). Waves beyond the
+// tables repeat their cycle; counts of infantry stop growing once the brief says so.
+std::vector<SpawnGroup> wavePlan(SurvivalDifficulty d, int wave);
+const char* enemyTypeName(EnemyType t);
+
 struct SurvivalEnemy {
+    EnemyType type = EnemyType::Shotgunner;
+    Faction faction = Faction::Hostile;
     Vec3 home{0};          // spawn point (feet)
     Vec3 pos{0};           // feet position
     Vec3 target{0};        // current wander target
     float yaw = 0.0f;
     float hp = 100.0f;
+    float maxHp = 100.0f;
+    float scale = 1.0f;    // drawn size (juggernauts are bigger, dogs smaller)
+    float speed = 1.5f;    // m/s when chasing
+    float sight = 30.0f;   // m
+    float range = 20.0f;   // m, firing distance
+    float interval = 0.5f; // s between shots / bites
+    float cooldown = 0.0f;
     float targetT = 0.0f;  // seconds until a new wander target
+    float alertT = 0.0f;   // seconds of chase left after the player was seen
+    float repathT = 0.0f;
+    std::vector<Vec3> path;
+    size_t pathIdx = 0;
     float deadT = 0.0f;    // time since death (body stays for a moment)
     bool alive = true;
+};
+
+// What the AI needs from the player each frame.
+struct SurvivalTarget {
+    bool present = false;
+    Vec3 pos{0};                                       // feet
+    std::function<bool(Vec3, Vec3)> clearLine;         // true when nothing solid is between
 };
 
 class SurvivalMode {
@@ -35,6 +73,9 @@ public:
     // the shop position. Wave 1 begins immediately.
     void begin(const std::string& map, SurvivalDifficulty diff, const std::vector<Vec3>& entryPoints,
                Vec3 shopPos, float now);
+    // Walkable grid for the opponents (built by the game from the level's solid boxes).
+    void setNavigation(const NavGrid& nav) { nav_ = nav; }
+    bool hasNavigation() const { return nav_.built(); }
     void end();
     bool active() const { return active_; }
     const std::string& map() const { return map_; }
@@ -42,6 +83,11 @@ public:
 
     // Advances waves, wandering and the loading fade. `skipBreak` is the F5 press.
     void update(float dt, float now, bool skipBreak);
+    // Full step: the AI chases and fires at the target, queues damage for the player.
+    void update(float dt, float now, bool skipBreak, const SurvivalTarget& target);
+    // Damage the opponents dealt since the last call (the game applies it to the player).
+    float drainPlayerDamage() { float d = pendingDamage_; pendingDamage_ = 0.0f; return d; }
+    int helicoptersSkipped() const { return helisSkipped_; }
 
     // A hitscan shot from `origin` along `dir`; `maxDist` is the distance to the nearest
     // world hit. Returns true if an opponent was hit (damage/kill rewards applied inside).
@@ -85,7 +131,12 @@ private:
     enum class Phase { Fight, Break };
     void spawnWave();
     void wander(SurvivalEnemy& e, float dt);
+    void think(SurvivalEnemy& e, float dt, const SurvivalTarget& t);
     void clearDead();
+    NavGrid nav_;
+    float pendingDamage_ = 0.0f;
+    bool waveSpawned_ = false;
+    int helisSkipped_ = 0;
 
     bool active_ = false;
     std::string map_;

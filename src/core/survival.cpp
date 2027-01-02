@@ -4,18 +4,16 @@
 #include "log.hpp"
 #include <algorithm>
 #include <cmath>
+#include "nav.hpp"
 
 namespace enc {
 
 namespace {
 constexpr float kBreakTime = 30.0f;          // seconds between waves
 constexpr float kFadeTime = 1.5f;            // black-screen fade after loading
-constexpr float kWanderSpeed = 0.8f;         // m/s, a slow stroll
-constexpr float kWanderRadius = 5.0f;        // how far an opponent strays from its entry point
 constexpr float kBodyTime = 2.5f;            // how long a dead opponent stays on the ground
 constexpr float kShopRange = 2.4f;           // XZ distance for the F prompt
 constexpr int kMaxWave = 30;
-constexpr int kMaxEnemies = 30;
 } // namespace
 
 float SurvivalMode::rand01() {
@@ -64,6 +62,7 @@ void SurvivalMode::begin(const std::string& map, SurvivalDifficulty diff, const 
     entry_ = entryPoints;
     shopPos_ = shopPos;
     enemies_.clear();
+    waveSpawned_ = false;
     phase_ = Phase::Fight;
     wave_ = 0;
     clearedWaves_ = 0;
@@ -89,32 +88,181 @@ void SurvivalMode::end() {
     shopOpen_ = false;
 }
 
+const char* enemyTypeName(EnemyType t) {
+    switch (t) {
+        case EnemyType::Shotgunner: return "Боец с дробовиком";
+        case EnemyType::SmgGunner: return "Боец с ПП";
+        case EnemyType::RifleLight: return "Боец со штурмовой винтовкой";
+        case EnemyType::RifleMid: return "Боец со средней винтовкой";
+        case EnemyType::Armored: return "Бронированный боец";
+        case EnemyType::Miner: return "Минёр";
+        case EnemyType::Suicide: return "Смертник";
+        case EnemyType::Dog: return "Собака";
+        case EnemyType::DogC4: return "Собака с C4";
+        case EnemyType::JuggLight: return "Лёгкий джаггернаут";
+        case EnemyType::JuggArmored: return "Бронированный джаггернаут";
+        case EnemyType::Helicopter: return "Боевой вертолёт";
+    }
+    return "?";
+}
+
+namespace {
+void add(std::vector<SpawnGroup>& g, EnemyType t, int c) { if (c > 0) g.push_back({t, c}); }
+}
+
+// Waves from the level design brief. Light and medium follow the same skeleton with their
+// own wave numbers; `med` adds two infantry to every infantry group on the medium level.
+std::vector<SpawnGroup> wavePlan(SurvivalDifficulty d, int w) {
+    std::vector<SpawnGroup> g;
+    const bool med = d == SurvivalDifficulty::Medium;
+    const int bonus = med ? 2 : 0;
+    if (!med) {
+        if (w <= 3) { add(g, EnemyType::Shotgunner, 3 + w / 2 + bonus); if (w == 3) add(g, EnemyType::Dog, 2); }
+        else if (w <= 9) {
+            if (w == 6) add(g, EnemyType::Helicopter, 2);
+            else add(g, EnemyType::SmgGunner, 3 + w / 2 + bonus);
+            if (w >= 7) add(g, EnemyType::Suicide, 2 + (w - 6) / 2);
+            if (w == 9) add(g, EnemyType::Dog, 3);
+        }
+        else if (w == 10) add(g, EnemyType::JuggLight, 1);
+        else if (w <= 14) {
+            add(g, EnemyType::RifleLight, 3 + (w - 10) / 2 + bonus);
+            if (w >= 13) add(g, EnemyType::Suicide, 2);
+            if (w == 14) add(g, EnemyType::Dog, 2);
+        }
+        else if (w == 15) { add(g, EnemyType::Helicopter, 2); add(g, EnemyType::JuggLight, 2); }
+        else if (w <= 19) {
+            add(g, EnemyType::RifleMid, 3 + (w - 15) / 2 + bonus);
+            if (w >= 18) add(g, EnemyType::Suicide, 2);
+            if (w == 19) add(g, EnemyType::Dog, 3);
+        }
+        else if (w == 20) add(g, EnemyType::JuggLight, 3);
+        else if (w < 25 || (w > 25 && (w - 26) % 4 != 3)) {
+            // 21+: armoured infantry (fixed size), then miners, suicide and C4 dogs join
+            add(g, EnemyType::Armored, 4);
+            if (w >= 22) { add(g, EnemyType::Miner, 2); add(g, EnemyType::Helicopter, 1); }
+            if (w >= 23) add(g, EnemyType::Suicide, 2);
+            if (w >= 24) add(g, EnemyType::DogC4, 2);
+        }
+        else { add(g, EnemyType::JuggLight, 2); add(g, EnemyType::JuggArmored, 1); }   // 25, then every 4th
+        return g;
+    }
+    // medium
+    if (w <= 3) { add(g, EnemyType::Shotgunner, 4 + w / 2 + bonus); if (w == 3) add(g, EnemyType::Dog, 2); }
+    else if (w <= 8) {
+        if (w == 6) add(g, EnemyType::Helicopter, 2);
+        else add(g, EnemyType::SmgGunner, 4 + w / 2 + bonus);
+        if (w >= 7) add(g, EnemyType::Suicide, 2);
+        if (w == 8) add(g, EnemyType::Dog, 2);
+    }
+    else if (w == 9) add(g, EnemyType::JuggLight, 1);
+    else if (w <= 11) {
+        add(g, EnemyType::RifleLight, 3 + (w - 10) + bonus);
+        if (w == 11) { add(g, EnemyType::Suicide, 2); add(g, EnemyType::Dog, 2); }
+    }
+    else if (w == 12) add(g, EnemyType::JuggLight, 2);
+    else if (w <= 14) {
+        add(g, EnemyType::RifleLight, 3 + bonus);
+        add(g, EnemyType::Miner, 2);
+        add(g, EnemyType::Suicide, 2);
+        add(g, EnemyType::Dog, 2);
+    }
+    else if (w == 15) add(g, EnemyType::Helicopter, 2);
+    else if (w <= 17) add(g, EnemyType::RifleMid, 3 + (w - 16) + bonus);
+    else if (w == 18) { add(g, EnemyType::JuggLight, 1); add(g, EnemyType::JuggArmored, 1); }
+    else if (w <= 20) {
+        add(g, EnemyType::RifleMid, 3 + bonus);
+        add(g, EnemyType::Suicide, 2);
+        add(g, EnemyType::DogC4, 2);
+    }
+    else if (w == 21) add(g, EnemyType::JuggLight, 3);
+    else if (w <= 23) {
+        add(g, EnemyType::Armored, 4);
+        add(g, EnemyType::DogC4, 2);
+        add(g, EnemyType::Miner, 2);
+        add(g, EnemyType::Suicide, 2);
+    }
+    else if (w == 24) add(g, EnemyType::Helicopter, 3);
+    else {
+        // 25+: four infantry waves (each with a helicopter), then a helicopter with three juggernauts
+        if ((w - 25) % 5 == 4) { add(g, EnemyType::Helicopter, 1); add(g, EnemyType::JuggArmored, 2); add(g, EnemyType::JuggLight, 1); }
+        else {
+            add(g, EnemyType::Armored, 4);
+            add(g, EnemyType::DogC4, 2);
+            add(g, EnemyType::Miner, 2);
+            add(g, EnemyType::Suicide, 2);
+            add(g, EnemyType::Helicopter, 1);
+        }
+    }
+    return g;
+}
+
+namespace {
+struct TypeStats {
+    float hp, speed, sight, range, interval, scale;
+    float nearDist, dmgNear, dmgFar;   // shots: full damage inside nearDist, dmgFar beyond
+    bool melee, exploder;
+};
+TypeStats statsOf(EnemyType t) {
+    switch (t) {
+        case EnemyType::Shotgunner:  return {60, 2.0f, 26, 12, 1.4f, 1.0f, 8, 14, 5, false, false};
+        case EnemyType::SmgGunner:   return {60, 2.6f, 28, 18, 0.14f, 1.0f, 10, 6, 5, false, false};
+        case EnemyType::RifleLight:  return {80, 2.2f, 34, 32, 0.38f, 1.0f, 20, 8, 7, false, false};
+        case EnemyType::RifleMid:    return {100, 2.2f, 36, 36, 0.24f, 1.0f, 20, 10, 8, false, false};
+        case EnemyType::Armored:     return {170, 2.0f, 36, 36, 0.20f, 1.0f, 20, 10, 9, false, false};
+        case EnemyType::Miner:       return {80, 2.0f, 30, 30, 0.40f, 1.0f, 20, 8, 7, false, false};
+        case EnemyType::Suicide:     return {50, 4.2f, 40, 1.6f, 0.0f, 1.0f, 0, 0, 0, false, true};
+        case EnemyType::Dog:         return {40, 5.5f, 30, 1.5f, 0.9f, 0.55f, 0, 18, 18, true, false};
+        case EnemyType::DogC4:       return {40, 5.5f, 30, 1.6f, 0.0f, 0.55f, 0, 0, 0, false, true};
+        case EnemyType::JuggLight:   return {450, 1.3f, 30, 30, 0.15f, 1.9f, 20, 12, 12, false, false};
+        case EnemyType::JuggArmored: return {700, 1.2f, 30, 30, 0.15f, 2.0f, 20, 14, 14, false, false};
+        case EnemyType::Helicopter:  return {300, 0.0f, 0, 0, 1.0f, 1.0f, 0, 0, 0, false, false};
+    }
+    return {60, 2.0f, 30, 20, 1.0f, 1.0f, 10, 8, 5, false, false};
+}
+} // namespace
+
 void SurvivalMode::spawnWave() {
-    int n = 4 + 2 * (wave_ - 1) + (diff_ == SurvivalDifficulty::Medium ? 2 : 0);
-    n = std::min(n, kMaxEnemies);
-    if (wave_ > kMaxWave) n = kMaxEnemies;
     enemies_.clear();
     spawnedThisWave_ = 0;
+    waveSpawned_ = true;
     if (entry_.empty()) return;
-    for (int i = 0; i < n; ++i) {
-        Vec3 e = entry_[size_t(std::min(int(rand01() * float(entry_.size())), int(entry_.size()) - 1))];
-        SurvivalEnemy en;
-        en.home = Vec3(e.x, e.y - 1.7f, e.z);      // entry points are eye height
-        en.pos = en.home + Vec3((rand01() - 0.5f) * 2.0f, 0.0f, (rand01() - 0.5f) * 2.0f);
-        en.target = en.pos;
-        en.yaw = std::atan2(-en.home.x, -en.home.z);  // face the middle of the map
-        en.targetT = 1.0f + rand01() * 3.0f;
-        enemies_.push_back(en);
+    for (const SpawnGroup& grp : wavePlan(diff_, wave_)) {
+        if (grp.type == EnemyType::Helicopter) {
+            // No flight model yet: the helicopters of this wave are counted and skipped.
+            helisSkipped_ += grp.count;
+            continue;
+        }
+        const TypeStats st = statsOf(grp.type);
+        for (int i = 0; i < grp.count; ++i) {
+            Vec3 e = entry_[size_t(std::min(int(rand01() * float(entry_.size())), int(entry_.size()) - 1))];
+            SurvivalEnemy en;
+            en.type = grp.type;
+            en.faction = Faction::Hostile;
+            en.home = Vec3(e.x, e.y - 1.7f, e.z);      // entry points are eye height
+            en.pos = en.home + Vec3((rand01() - 0.5f) * 2.0f, 0.0f, (rand01() - 0.5f) * 2.0f);
+            en.target = en.pos;
+            en.yaw = std::atan2(-en.home.x, -en.home.z);  // face the middle of the map
+            en.targetT = 1.0f + rand01() * 3.0f;
+            en.hp = en.maxHp = st.hp;
+            en.speed = st.speed;
+            en.sight = st.sight;
+            en.range = st.range;
+            en.interval = st.interval;
+            en.scale = st.scale;
+            enemies_.push_back(en);
+        }
+        spawnedThisWave_ += grp.count;
     }
-    spawnedThisWave_ = n;
     noteWaveRecord(wave_);
-    LOGI_C("survival", "wave " + std::to_string(wave_) + ": " + std::to_string(n) + " opponents");
+    LOGI_C("survival", "wave " + std::to_string(wave_) + ": " + std::to_string(enemies_.size()) + " units");
 }
 
 void SurvivalMode::wander(SurvivalEnemy& e, float dt) {
+    // Patrol: a slow stroll around the entry point (units that have not noticed the player).
     e.targetT -= dt;
     if (e.targetT <= 0.0f) {
-        float a = rand01() * 6.2831853f, r = rand01() * kWanderRadius;
+        float a = rand01() * 6.2831853f, r = rand01() * 5.0f;
         e.target = e.home + Vec3(std::sin(a) * r, 0.0f, std::cos(a) * r);
         e.targetT = 3.0f + rand01() * 3.0f;
     }
@@ -122,21 +270,80 @@ void SurvivalMode::wander(SurvivalEnemy& e, float dt) {
     d.y = 0.0f;
     float len = std::sqrt(d.x * d.x + d.z * d.z);
     if (len < 0.05f) return;
-    float step = std::min(len, kWanderSpeed * dt);
+    float step = std::min(len, 0.8f * dt);
     e.pos += Vec3(d.x / len * step, 0.0f, d.z / len * step);
     e.yaw = std::atan2(-d.x, -d.z);
 }
 
+void SurvivalMode::think(SurvivalEnemy& e, float dt, const SurvivalTarget& t) {
+    const TypeStats st = statsOf(e.type);
+    if (e.faction != Faction::Hostile) return;   // friendly AI: not yet (no allies spawn)
+    const Vec3 eyeP = t.pos + Vec3(0, 1.6f, 0);
+    const Vec3 eyeE = e.pos + Vec3(0, 1.5f, 0);
+    Vec3 dd = t.pos - e.pos; dd.y = 0.0f;
+    const float dist = std::sqrt(dd.x * dd.x + dd.z * dd.z);
+    const bool seen = dist < e.sight && t.clearLine && t.clearLine(eyeE, eyeP);
+    if (seen) e.alertT = 8.0f;
+    if (e.alertT <= 0.0f) { wander(e, dt); return; }
+    e.alertT -= dt;
+    e.cooldown -= dt;
+    e.yaw = std::atan2(-dd.x, -dd.z);
+    // Close enough to act: exploders detonate, biters bite, shooters fire.
+    if (st.exploder && dist <= st.range) {
+        // smash into the player: damage falls off to zero at 4 m
+        float dmg = (e.type == EnemyType::DogC4 ? 60.0f : 70.0f) * std::max(0.0f, 1.0f - dist / 4.0f);
+        pendingDamage_ += dmg;
+        e.alive = false; e.deadT = 0.0f; e.hp = 0.0f;
+        return;
+    }
+    if (st.melee && dist <= st.range) {
+        if (e.cooldown <= 0.0f) { pendingDamage_ += st.dmgNear; e.cooldown = e.interval; }
+        return;
+    }
+    if (!st.melee && st.interval > 0.0f && dist <= e.range && seen) {
+        if (e.cooldown <= 0.0f) {
+            // aim: hit chance falls with range; a burst of misses at long range is normal
+            float acc = std::max(0.15f, std::min(0.85f, 1.0f - dist / (e.range * 1.2f)));
+            if (rand01() < acc) pendingDamage_ += dist <= st.nearDist ? st.dmgNear : st.dmgFar;
+            e.cooldown = e.interval * (0.8f + 0.4f * rand01());
+        }
+        return;
+    }
+    // move: follow the navigation path, re-planned every 0.6 s
+    if (e.speed <= 0.0f) return;
+    e.repathT -= dt;
+    if (e.repathT <= 0.0f || e.pathIdx >= e.path.size()) {
+        e.repathT = 0.6f;
+        if (nav_.built() && nav_.findPath(e.pos, t.pos, e.path)) e.pathIdx = 0;
+        else { e.path.clear(); e.pathIdx = 0; }
+    }
+    Vec3 goal = (e.pathIdx < e.path.size()) ? e.path[e.pathIdx] : t.pos;
+    Vec3 step = goal - e.pos; step.y = 0.0f;
+    float len = std::sqrt(step.x * step.x + step.z * step.z);
+    if (len < 0.3f && e.pathIdx < e.path.size()) { e.pathIdx++; return; }
+    if (len < 1e-3f) return;
+    float mv = std::min(len, e.speed * dt);
+    e.pos += Vec3(step.x / len * mv, 0.0f, step.z / len * mv);
+    e.yaw = std::atan2(-step.x, -step.z);
+}
+
 void SurvivalMode::update(float dt, float now, bool skipBreak) {
+    SurvivalTarget none;
+    update(dt, now, skipBreak, none);
+}
+
+void SurvivalMode::update(float dt, float now, bool skipBreak, const SurvivalTarget& target) {
     (void)now;
     if (!active_) return;
     fadeT_ = std::max(0.0f, fadeT_ - dt);
     for (auto& e : enemies_) {
-        if (e.alive) wander(e, dt);
-        else e.deadT += dt;
+        if (!e.alive) { e.deadT += dt; continue; }
+        if (target.present) think(e, dt, target);
+        else wander(e, dt);
     }
     if (phase_ == Phase::Fight) {
-        if (spawnedThisWave_ > 0 && aliveCount() == 0) {
+        // a wave of helicopters alone has no ground units: it clears at once
+        if (waveSpawned_ && aliveCount() == 0) {
             // Wave cleared: payout, then the break before the next one.
             int bonus = 150 + 50 * wave_;
             money_ += bonus;

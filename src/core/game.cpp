@@ -554,6 +554,19 @@ void Game::beginPlay(const std::string& name) {
         if (const WeaponDef* pd = weaponLib_.get(pistol)) player_.reserve[pd->ammoName] = 200;
         std::vector<Vec3> entries;
         for (const auto& sp : world_.enemySpawns()) entries.push_back(sp.pos);
+        // Walkable grid for the opponents: every solid box of the level that stands in the
+        // walking band blocks the ground (the invisible boundary walls are included).
+        std::vector<NavBox> navBoxes;
+        for (const auto& b : world_.level().boxes) {
+            if (!b.solid) continue;
+            navBoxes.push_back({b.pos.x - b.size.x * 0.5f, b.pos.y - b.size.y * 0.5f, b.pos.z - b.size.z * 0.5f,
+                                b.pos.x + b.size.x * 0.5f, b.pos.y + b.size.y * 0.5f, b.pos.z + b.size.z * 0.5f});
+        }
+        NavGrid nav;
+        const Vec3 bmin = world_.level().hasBounds ? world_.level().boundsMin : Vec3(-70.0f, 0.0f, -70.0f);
+        const Vec3 bmax = world_.level().hasBounds ? world_.level().boundsMax : Vec3(70.0f, 0.0f, 70.0f);
+        nav.build(navBoxes, bmin, bmax);
+        survival_.setNavigation(nav);
         survival_.begin(name, d, entries, survivalShopFor(name), now_);
         survivalLastWave_ = survival_.wave();
         menus_.noteSurvivalWave(name, survivalLastWave_);
@@ -1567,7 +1580,17 @@ void Game::tick(float dt) {
         updateGrenades(dt);
         updatePickup();
         if (survival_.active()) {
-            survival_.update(dt, now_, inp.pressed(Key::F5));
+            // Opponents see the player through the level geometry; their damage lands here.
+            SurvivalTarget tgt;
+            tgt.present = true;
+            tgt.pos = player_.pos;
+            tgt.clearLine = [this](Vec3 a, Vec3 b) {
+                Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
+                return !world_.traceSegment(a, b, hit, nrm, mat, &body);
+            };
+            survival_.update(dt, now_, inp.pressed(Key::F5), tgt);
+            const float incoming = survival_.drainPlayerDamage();
+            if (incoming > 0.0f && !god_) player_.takeDamage(incoming, now_, &particles_);
             if (survival_.wave() != survivalLastWave_) {
                 survivalLastWave_ = survival_.wave();
                 menus_.noteSurvivalWave(survival_.map(), survivalLastWave_);
@@ -2143,6 +2166,7 @@ void Game::render() {
             for (const auto& e : survival_.enemies()) {
                 Mat4 m = glm::translate(glm::identity<Mat4>(), e.pos);
                 m = glm::rotate(m, e.yaw, Vec3(0, 1, 0));
+                m = glm::scale(m, Vec3(e.scale));
                 if (!e.alive) m = glm::rotate(m, std::min(1.0f, e.deadT / 0.5f) * 1.45f, Vec3(1, 0, 0));
                 if (sm) g_modelManager->draw(sm, m);
             }
