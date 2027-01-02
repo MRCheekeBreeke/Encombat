@@ -322,10 +322,13 @@ struct SurvivalRowDef {
     const char* desc;        // panel description
     const char* difficulty;  // «Легко» / «Средне» / «Тяжело»
 };
+// Grouped by difficulty: the light district first, the desert town in the medium group.
 const SurvivalRowDef kSurvivalRows[] = {
-    {"arab_town", "АРАБСКИЙ ГОРОД", "Старый город: мечеть, базар, переулки, подвал и канал.", "Легко"},
-    {"bakaara",   "ПУСТЫННЫЙ ФОРТ", "Пустынный форт с рынком, башнями и открытым песчаным подходом.", "Средне"},
+    {"city_block", "Городской квартал", "Кварталы жилых домов, переулки и внутренние дворы.", "Лёгкая"},
+    {"arab_town",  "Арабский город",    "Старый город: мечеть, базар, переулки, подвал и канал.", "Средняя"},
 };
+// Group captions drawn above the first row of each difficulty.
+const char* const kSurvivalGroupCaption[] = {"ЛЁГКАЯ", "СРЕДНЯЯ"};
 constexpr int kSurvivalCount = int(sizeof(kSurvivalRows) / sizeof(kSurvivalRows[0]));
 } // namespace
 
@@ -355,8 +358,12 @@ void layoutSurvivalRects(int W, int H, std::vector<Menus::Rect>& rects) {
     float s = float(H) / 720.0f;
     rects.assign(size_t(kSurvivalCount), Menus::Rect{});
     float panelW = float(W) * 0.36f;
+    // each group: a caption line, then its rows; groups are separated by a gap
     float y = 100 * s;
     for (int i = 0; i < kSurvivalCount; ++i) {
+        bool groupStart = (i == 0) || std::string(kSurvivalRows[i].difficulty) != kSurvivalRows[i - 1].difficulty;
+        if (groupStart && i > 0) y += 18 * s;
+        if (groupStart) y += 26 * s;          // caption line
         rects[size_t(i)] = Menus::Rect{ panelW - 300 * s, y - 2 * s, 280 * s, 34 * s };
         y += 40 * s;
     }
@@ -412,12 +419,17 @@ void Menus::renderSurvivalList(Renderer& r, TextureManager& tex, Text& text, flo
         const SurvivalRowDef& row = kSurvivalRows[i];
         bool sel = (i == survivalSel_);
         bool hover = (i == survivalHoverMouse_);
+        bool groupStart = (i == 0) || std::string(kSurvivalRows[i].difficulty) != kSurvivalRows[i - 1].difficulty;
+        if (groupStart) {
+            int g = (std::string(row.difficulty) == "Лёгкая") ? 0 : 1;
+            text.drawRight(r, rr.x + rr.w - 8 * s, rr.y - 24 * s, kSurvivalGroupCaption[g], 13 * s, lime);
+        }
         if (sel) {
             r.drawGradientH2D(rr.x, rr.y, rr.w, rr.h,
                               Color(0.30f, 0.44f, 0.22f, 0.70f), Color(0.16f, 0.24f, 0.12f, 0.10f));
             r.drawRect2D(rr.x, rr.y, 3 * s, rr.h, lime);
         }
-        text.drawRight(r, rr.x + rr.w - 8 * s, rr.y + 8 * s, row.title, 18 * s,
+        text.drawRight(r, rr.x + rr.w - 8 * s, rr.y + 8 * s, row.title, 17 * s,
                        sel ? Color(1.0f, 1.0f, 1.0f) : (hover ? white : Color(0.82f, 0.85f, 0.85f)));
     }
     // Footer: key hints along the bottom right of the column.
@@ -684,7 +696,9 @@ void Menus::activate(const std::string& action, Game& game) {
     } else if (action == "mp_start" || action == "campaign_start") {
         // Remember the mode menu this level was launched from: leaving the level returns here.
         game.setReturnScreen(screen_);
-        game.requestMap(mapList_.empty() ? "proving_ground" : mapList_[0], 0.6f);
+        // Multiplayer: only the Arabian City is playable online for now.
+        game.requestMap(action == "mp_start" ? std::string("arab_town")
+                                             : (mapList_.empty() ? std::string("proving_ground") : mapList_[0]), 0.6f);
     } else if (action == "splash") {
         // "В главное меню" from a mode submenu returns to THAT mode's menu if a level is
         // still loaded behind it; from the pause menu it leaves the level completely

@@ -865,7 +865,7 @@ int main(int argc, char** argv) {
 
     // 8. All 6 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);
-    check(maps.size() == 8, "8 level files present");
+    check(maps.size() == 7, "7 level files present");
     for (auto& m : maps) {
         bool ok = game.startMap(m);
         check(ok, "load map " + m);
@@ -2647,18 +2647,91 @@ int main(int argc, char** argv) {
         check(!game.menus().modePlateOpen(), "Enter on Survival closes the plate");
         check(game.menus().screen() == enc::MenuScreen::Survival && !game.loading(),
               "Enter on the Survival plate opens the map list (photo 27), nothing loads yet");
-        // The list: row 0 is RESISTANCE = arab_town. Enter launches it.
+        // The list: the light district (city_block) is row 0, the Arabian City (arab_town) row 1.
+        menuKey(enc::Key::Down);
         menuKey(enc::Key::Enter);
         check(game.loading() && game.world().currentMap() == "arab_town",
               "Survival starts arab_town through the loading screen");
         check(game.gameMode() == enc::GameMode::Survival, "the game remembers it is running Survival");
         for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
         check(game.inGame() && game.world().currentMap() == "arab_town", "Survival ends up playing in the town");
+        // Survival run state: wave 1 is already on, medium difficulty (6 opponents: 4 + 2),
+        // the Apex .50 pistol is the only weapon and it is in hand.
+        check(game.survivalRun(), "the Survival run is active on arab_town");
+        check(game.survivalMode().wave() == 1 && game.survivalMode().aliveCount() == 6,
+              "wave 1 of the Arabian City has 6 opponents");
+        check(game.player().active() && game.player().active()->defName == "Apex .50" && !game.player().hasWeapon[1],
+              "Survival starts with the heavy pistol only");
         // Leaving Survival returns to the SpecOps list (plate closed): the player is back
         // on the menu, and the mode plate is not reopened until "Одиночная игра" again.
         game.leaveToMenu();
+        check(!game.survivalRun(), "leaving the map ends the Survival run");
         check(game.menus().screen() == enc::MenuScreen::SpecOps, "leaving Survival returns to Special Operations");
         check(!game.menus().modePlateOpen(), "leaving Survival returns to the SpecOps list, not the plate");
+        // The light district: a 4-opponent first wave and the light pistol.
+        game.startSurvival("city_block");
+        for (int i = 0; i < 60; ++i) game.tick(1.0f / 60.0f);
+        check(game.survivalRun() && game.world().currentMap() == "city_block", "Survival runs on the city block");
+        check(game.survivalMode().enemies().size() == 4, "the city block's first wave has 4 opponents");
+        check(game.player().active() && game.player().active()->defName == "Mantis-7",
+              "the light difficulty starts with the light pistol");
+        game.leaveToMenu();
+        // Survival rules, without a level: waves, payout, break and the shop state machine.
+        {
+            enc::SurvivalMode sm;
+            std::vector<enc::Vec3> entries = {enc::Vec3(0, 1.7f, -50), enc::Vec3(30, 1.7f, 30), enc::Vec3(-30, 1.7f, 30)};
+            sm.begin("arab_town", enc::SurvivalDifficulty::Medium, entries, enc::survivalShopFor("arab_town"), 0.0f);
+            check(sm.wave() == 1 && sm.aliveCount() == 6, "medium wave 1: 6 opponents");
+            check(!sm.shopUnlocked() && sm.nearShop(enc::survivalShopFor("arab_town")),
+                  "the shop is locked before wave 1 is cleared (but the player can walk up to it)");
+            sm.openShop();
+            check(!sm.shopOpen(), "the shop stays shut until the first wave is cleared");
+            // clear wave 1 with one-shot hits from straight behind each opponent
+            // a shot hits the nearest opponent on its line, so repeat passes until all are down
+            for (int pass = 0; pass < 20 && sm.aliveCount() > 0; ++pass)
+                for (size_t i = 0; i < sm.enemies().size(); ++i) {
+                    const enc::SurvivalEnemy e = sm.enemies()[i];
+                    if (e.alive) sm.shotHit(enc::Vec3(e.pos.x, 1.0f, e.pos.z - 3.0f), enc::Vec3(0, 0, 1), 50.0f, 500.0f);
+                }
+            check(sm.aliveCount() == 0 && sm.kills() == 6, "six hits clear the wave");
+            sm.update(0.016f, 0.0f, false);
+            check(sm.onBreak() && sm.shopUnlocked(), "a cleared wave starts the break and unlocks the shop");
+            check(sm.money() == 150 + 50 * 1 + 6 * (40 + 5), "payout: wave bonus plus kills");
+            check(sm.spend(100) && sm.money() == 470 - 100 && !sm.spend(100000), "spending takes money, never goes negative");
+            sm.update(31.0f, 0.0f, false);
+            check(sm.wave() == 2 && !sm.onBreak() && sm.aliveCount() == 8, "after the 30 s break wave 2 has 8 opponents");
+            sm.update(0.1f, 0.0f, false);
+            for (int pass = 0; pass < 20 && sm.aliveCount() > 0; ++pass)
+                for (size_t i = 0; i < sm.enemies().size(); ++i) {
+                    const enc::SurvivalEnemy e = sm.enemies()[i];
+                    if (e.alive) sm.shotHit(enc::Vec3(e.pos.x, 1.0f, e.pos.z - 3.0f), enc::Vec3(0, 0, 1), 50.0f, 500.0f);
+                }
+            sm.update(0.1f, 0.0f, false);
+            check(sm.onBreak(), "clearing wave 2 starts its break");
+            sm.update(0.1f, 0.0f, true);
+            check(sm.wave() == 3 && sm.aliveCount() == 10, "F5 skips the break: wave 3 has 10 opponents");
+            // shop: categories, then a weapon of the category, then back and close
+            sm.openShop();
+            check(sm.shopOpen() && sm.shopLevel() == 0, "the shop opens on the category list");
+            std::vector<std::string> pistols = {"MK-9 Sidewinder", "Kestrel .45"};
+            auto a1 = sm.shopKey(enc::Key::Enter, 7, pistols);
+            check(a1.category == 0 && sm.shopLevel() == 1, "Enter opens the category");
+            auto a2 = sm.shopKey(enc::Key::Down, 2, pistols);
+            check(!a2.buy && sm.shopSel() == 1, "Down moves to the second weapon");
+            auto a3 = sm.shopKey(enc::Key::Enter, 2, pistols);
+            check(a3.buy && a3.weapon == "Kestrel .45", "Enter buys the selected weapon");
+            auto a4 = sm.shopKey(enc::Key::Escape, 2, pistols);
+            check(sm.shopLevel() == 0 && !a4.close, "Esc leaves the weapon list first");
+            auto a5 = sm.shopKey(enc::Key::Escape, 7, pistols);
+            check(a5.close && !sm.shopOpen(), "Esc closes the shop");
+            check(enc::survivalDifficultyFor("city_block") == enc::SurvivalDifficulty::Light &&
+                  enc::survivalPistolFor(enc::SurvivalDifficulty::Light) == "Mantis-7" &&
+                  enc::survivalPistolFor(enc::SurvivalDifficulty::Medium) == "Apex .50",
+                  "the light district and the desert town use the matching pistols");
+            bool noLaunchers = true;
+            for (const auto& c : enc::shopCategories()) if (c.cls == enc::WeaponClass::Launcher) noLaunchers = false;
+            check(noLaunchers && enc::shopCategories().size() == 7, "the shop has seven categories and no launchers");
+        }
         // (e) Settings screen: reachable from the mode menus (action "settings"), from the
         //     pause menu and from the splash; five sections; every row bound to a live cvar.
         {

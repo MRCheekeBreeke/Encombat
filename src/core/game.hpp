@@ -9,6 +9,7 @@
 #include "particles.hpp"
 #include "hud.hpp"
 #include "menus.hpp"
+#include "survival.hpp"
 #include "net.hpp"
 #include "audio.hpp"
 #include "log.hpp"
@@ -75,6 +76,8 @@ public:
     // Start the Special Operations survival mode: the town map in survival mode. The mode
     // is remembered in gameMode_ so the rest of the game (HUD, scripts, tests) can tell.
     void startSurvival(const std::string& map = "arab_town");
+    const SurvivalMode& survivalMode() const { return survival_; }
+    bool survivalRun() const { return survival_.active(); }
     // Game mode of the current/next level (SpecOps plate: survival / ops / zombies).
     GameMode gameMode() const { return gameMode_; }
     void setGameMode(GameMode m) { gameMode_ = m; }
@@ -300,6 +303,12 @@ public:
     // developer had saved there.  true for the player, false for Game::init(..., readOnlyConfig=true).
     bool persistConfig_ = true;
     void updatePickup();
+    void handleSurvivalShot();
+    void handleShopKey(Key k);
+    void buyWeapon(const std::string& name);
+    SurvivalMode survival_;
+    bool survivalPending_ = false;      // the next beginPlay is a survival run
+    int survivalLastWave_ = 0;
     void interactPickup();
     bool traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const;
 };

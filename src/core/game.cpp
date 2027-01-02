@@ -487,6 +487,8 @@ bool Game::startMap(const std::string& name) {
 
 // Common tail of a level start: reset the player, kit, ambience and per-map subsystems.
 void Game::beginPlay(const std::string& name) {
+    const bool survivalRunNow = survivalPending_;
+    survivalPending_ = false;
     hasPlayed_ = true;
     inGame_ = true;
     paused_ = false;
@@ -540,6 +542,24 @@ void Game::beginPlay(const std::string& name) {
         player_.reserve["5.56x45"] = 180;
         if (weaponLib_.get("AK-M82")) player_.reserve[weaponLib_.get("AK-M82")->ammoName] = 180;
         if (weaponLib_.get("Kestrel .45")) player_.reserve[weaponLib_.get("Kestrel .45")->ammoName] = 72;
+    }
+    // Survival: only the difficulty's pistol, full magazine and a reserve, no starting kit.
+    survivalLastWave_ = 0;
+    if (survivalRunNow && !levelFreePlayer_) {
+        const SurvivalDifficulty d = survivalDifficultyFor(name);
+        const std::string pistol = survivalPistolFor(d);
+        player_.giveWeapon(weaponLib_.create(pistol), 0);
+        player_.activeSlot = 0;
+        player_.hasWeapon[1] = false;
+        if (const WeaponDef* pd = weaponLib_.get(pistol)) player_.reserve[pd->ammoName] = 200;
+        std::vector<Vec3> entries;
+        for (const auto& sp : world_.enemySpawns()) entries.push_back(sp.pos);
+        survival_.begin(name, d, entries, survivalShopFor(name), now_);
+        survivalLastWave_ = survival_.wave();
+        menus_.noteSurvivalWave(name, survivalLastWave_);
+        LOGI_C("survival", "run started on '" + name + "' with " + pistol);
+    } else {
+        survival_.end();
     }
     particles_.clear();
     grenades_.clear();
@@ -727,6 +747,7 @@ void Game::renderScriptOverlay(Text& txt, Renderer& r) {
 // physics statics + dynamic bodies, ground weapons, grenades, particles, ballistics and the
 // gameplay sound bed.  Texture/model caches stay (they are data, not level state).
 void Game::endMapSession() {
+    survival_.end();
     if (recActive_) stopRecording();
     if (demoPlaying_) stopDemoPlayback();
     if (g_physics) g_physics->clear();
@@ -808,7 +829,12 @@ void Game::requestMap(const std::string& name, float seconds) {
 // entry points along its edges (level v7 spawn sets).
 void Game::startSurvival(const std::string& map) {
     gameMode_ = GameMode::Survival;
-    requestMap(map.empty() ? std::string("arab_town") : map, 0.6f);
+    const std::string target = map.empty() ? std::string("arab_town") : map;
+    survivalPending_ = false;
+    requestMap(target, 0.6f);
+    // Only a load that is really in progress starts a survival run (a failed load must not
+    // turn the next campaign map into one).
+    survivalPending_ = loading_ && pendingMap_ == target;
 }
 
 void Game::finishMapLoad() {
@@ -1518,7 +1544,18 @@ void Game::tick(float dt) {
             }
             player_.surfaceSound = surf;
         }
-        player_.update(dt, now_, inp, world_, weaponLib_, &particles_, *g_ballistics, audio_, !console_.fullOpen && !console_.stripOpen);
+        // Survival: remember the weapon in hand, a shot is a magazine round spent this frame.
+        const int slotBefore = player_.activeSlot;
+        const WeaponInstance* aw0 = player_.active();
+        const int magBefore = aw0 ? aw0->magAmmo : -1;
+        const std::string defBefore = aw0 ? aw0->defName : std::string();
+        player_.update(dt, now_, inp, world_, weaponLib_, &particles_, *g_ballistics, audio_,
+                       !console_.fullOpen && !console_.stripOpen && !survival_.shopOpen());
+        if (survival_.active() && magBefore >= 0) {
+            const WeaponInstance* aw1 = player_.active();
+            if (aw1 && player_.activeSlot == slotBefore && aw1->defName == defBefore && aw1->magAmmo < magBefore)
+                handleSurvivalShot();
+        }
         // A frag that cooked off in the hand detonates right where the player stands.
         if (player_.grenadeBlowupPending) {
             player_.grenadeBlowupPending = false;
@@ -1529,6 +1566,15 @@ void Game::tick(float dt) {
         }
         updateGrenades(dt);
         updatePickup();
+        if (survival_.active()) {
+            survival_.update(dt, now_, inp.pressed(Key::F5));
+            if (survival_.wave() != survivalLastWave_) {
+                survivalLastWave_ = survival_.wave();
+                menus_.noteSurvivalWave(survival_.map(), survivalLastWave_);
+            }
+            if (!survival_.shopOpen() && survival_.nearShop(player_.pos) && prompt_.empty())
+                prompt_ = survival_.shopUnlocked() ? "F — АРСЕНАЛ ВООРУЖЕНИЯ" : "АРСЕНАЛ ЗАКРЫТ — ПРОЙДИТЕ ПЕРВУЮ ВОЛНУ";
+        }
         if (demoPlaying_) updateDemoPlayback(dt);
         // Demo recording samples the player pose at 30 Hz while a level is running.
         if (recActive_) {
@@ -1556,7 +1602,13 @@ void Game::tick(float dt) {
                 server_.broadcastState({ps});
             }
         }
-        if (inp.pressed(Key::F)) interactPickup();
+        if (inp.pressed(Key::F) && !survival_.shopOpen()) {
+            if (survival_.active() && survival_.nearShop(player_.pos)) {
+                if (survival_.shopUnlocked()) survival_.openShop();
+            } else {
+                interactPickup();
+            }
+        }
         if (nightVisionReady_ && inp.pressed(Key::N)) player_.nightVision = !player_.nightVision;
         if (g_renderer) {
             g_renderer->setNightVision(player_.nightVision);
@@ -1572,6 +1624,54 @@ void Game::tick(float dt) {
     }
     // Menus: nothing to advance (the audio bed keeps ticking above; music is handled by the
     // audio engine itself), the menu input is serviced in handleInput().
+}
+
+// --- survival -----------------------------------------------------------------------------
+// A shot that spent a round is a hitscan against the opponents, up to the first world hit.
+void Game::handleSurvivalShot() {
+    const WeaponInstance* w = player_.active();
+    if (!w) return;
+    const WeaponDef* d = weaponLib_.get(w->defName);
+    if (!d || d->cls == WeaponClass::Launcher) return;
+    Camera c = player_.camera();
+    Vec3 o = c.pos;
+    Vec3 dir = glm::normalize(c.forward());
+    Vec3 hit, nrm; int mat = 0; RigidBody* body = nullptr;
+    float dist = 300.0f;
+    if (world_.traceSegment(o, o + dir * 300.0f, hit, nrm, mat, &body)) dist = glm::length(hit - o);
+    const float dmg = d->ammo.damage > 1.0f ? d->ammo.damage : 25.0f;
+    if (survival_.shotHit(o, dir, dist, dmg)) hud_.hitMarker(now_);
+}
+
+void Game::handleShopKey(Key k) {
+    const auto& cats = shopCategories();
+    std::vector<std::string> names;
+    int listSize = int(cats.size());
+    if (survival_.shopLevel() == 1) {
+        names = weaponLib_.names(cats[size_t(survival_.shopCat())].cls);
+        listSize = int(names.size());
+    }
+    SurvivalMode::ShopAction a = survival_.shopKey(k, listSize, names);
+    if (a.buy) buyWeapon(a.weapon);
+    if (a.close) {
+        if (g_window) g_window->setMouseCaptured(inGame_ && !paused_);
+    }
+}
+
+// Pays for a weapon and puts it in the second slot (if empty) or in the hand.
+void Game::buyWeapon(const std::string& name) {
+    const WeaponDef* d = weaponLib_.get(name);
+    if (!d) return;
+    int price = 0;
+    for (const auto& c : shopCategories()) if (c.cls == d->cls) price = c.price;
+    if (!survival_.spend(price)) {
+        hud_.setMessage("НЕДОСТАТОЧНО ДЕНЕГ", now_);
+        return;
+    }
+    const int slot = !player_.hasWeapon[1] ? 1 : player_.activeSlot;
+    player_.giveWeapon(weaponLib_.create(name), slot);
+    if (player_.reserve[d->ammoName] < d->magSize * 2) player_.reserve[d->ammoName] = d->magSize * 2;
+    hud_.setMessage("КУПЛЕНО: " + name, now_);
 }
 
 // --- lighting ----------------------------------------------------------------------------
@@ -2037,6 +2137,16 @@ void Game::render() {
         // Pass 0: world geometry, props, decals, particles and bullet impacts.
         r.beginPass(0);
         world_.render(r, *g_textureManager, *g_modelManager);
+        if (survival_.active()) {
+            // Survival opponents: a soldier model, standing or fallen when shot.
+            const Model* sm = g_modelManager->load("models/soldier.emd");
+            for (const auto& e : survival_.enemies()) {
+                Mat4 m = glm::translate(glm::identity<Mat4>(), e.pos);
+                m = glm::rotate(m, e.yaw, Vec3(0, 1, 0));
+                if (!e.alive) m = glm::rotate(m, std::min(1.0f, e.deadT / 0.5f) * 1.45f, Vec3(1, 0, 0));
+                if (sm) g_modelManager->draw(sm, m);
+            }
+        }
         renderSunShadows(r);
         // ground weapons: physical bodies. Position and orientation come from the rigid
         // body (they fall, tumble and settle on the floor); a weapon placed in the map with
@@ -2112,7 +2222,12 @@ void Game::render() {
         } else {
             hud_.render(r, *txt, *g_textureManager, player_, world_, weaponLib_, prompt_, now_);
         }
+        if (survival_.active()) renderSurvivalHud(r, *txt, survival_, now_);
         particles_.render2D(r, *g_textureManager);
+        if (survival_.active()) {
+            renderSurvivalFade(r, survival_);
+            renderSurvivalShop(r, *txt, survival_, weaponLib_, survival_.money());
+        }
         if (showFps_ && !levelFreePlayer_) txt->drawRight(r, float(r.width()) - 14.0f, 6.0f, std::to_string(fps_) + " FPS", 14, Color(0.6f,0.9f,0.4f));
         if (showTime_ && !levelFreePlayer_) {
             int sec = int(now_);
@@ -2317,6 +2432,11 @@ void Game::handleInput(Input& input) {
         return;
     }
 
+    if (survival_.shopOpen()) {
+        static const Key shopKeys[] = {Key::Up, Key::Down, Key::Enter, Key::Escape, Key::Backspace};
+        for (Key k : shopKeys) if (input.pressed(k)) handleShopKey(k);
+        return;
+    }
     if (input.pressed(Key::Escape)) {
         // A scripted display level (snd_test) cannot be paused meaningfully: Esc leaves it
         // for the menu it was started from.
