@@ -2069,7 +2069,7 @@ bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height,
     std::vector<int> cand;
     gridQueryMeshes(q, cand);
     bool hitAny = false;
-    float bestD = 1e30f;
+    float bestD = 1e30f;              // nearest WORLD distance found so far
     std::vector<int> tris;
     for (int idx : cand) {
         const StaticMesh& sm = staticMeshes_[size_t(idx)];
@@ -2089,7 +2089,16 @@ bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height,
             const Vec3& c = sm.mesh->verts[sm.mesh->tris[size_t(ti) * 3 + 2]];
             Vec3 cs, ct;
             float d = closestSegmentTriangle(l0, l1, a, b, c, cs, ct);
-            if (d >= rLocal || d >= bestD) continue;
+            // `d` is in MESH-LOCAL units and the instance is scaled (`sm.scale`), so every
+            // comparison and every penetration below must be done in world metres: the
+            // old code compared the local distance with the local radius (fine) but then
+            // computed `r - d` with the WORLD radius and the LOCAL distance.  On a scaled
+            // boulder (scale 2.04) a 0.006 m contact became a 0.22 m shove, and the
+            // capsule was thrown back and forth along the mesh slope every few frames -
+            // the "sawtooth" jitter (dz ~ +0.10 / -0.08) when walking into a rock.
+            const float dW = d * sm.scale;
+            const float rW = r;
+            if (d >= rLocal || dW >= bestD) continue;
             // Push in world space.  The direction must come from the triangle's authored
             // outward normal, not from "triangle -> capsule axis point": when the axis is
             // INSIDE a closed mesh (a car cabin, a trunk, a boulder) the closest triangle
@@ -2112,12 +2121,12 @@ bool PhysicsWorld::capsuleVsMeshes(const Vec3& foot, float radius, float height,
             if (sd < 0.0f) {
                 // The axis is behind the outward face: the capsule is inside the solid.
                 dir = nW;
-                amount = r - d + 2.0f * d;         // r + d: clear the face and the radius
+                amount = rW + dW;                  // clear the face and the radius
             } else {
                 dir = dl > 1e-6f ? delta / dl : nW;
-                amount = r - d;
+                amount = rW - dW;
             }
-            bestD = d;
+            bestD = dW;
             push = dir * (amount + 1e-4f);
             hitAny = true;
         }

@@ -14,7 +14,7 @@ src/
   main.cpp, main.hpp        main(): разбор аргументов, runClientApp(), runDedicatedServer()
   app_main.cpp              main() клиента → runClientApp(...)
   server_main.cpp           main() сервера → runDedicatedServer(...)
-  tests.cpp                 автономный набор проверок (456)
+  tests.cpp                 автономный набор проверок (468)
   core/
     common.hpp              Vec3/Mat4/Quat/Color (на glm), clampf/lerpf/randf, split/trim/lower
     globals.hpp/.cpp        «глобальные» указатели подсистем (g_renderer, g_audio, g_physics,

@@ -565,11 +565,13 @@ void Player::update(float dt, float now, Input& input, World& world,
         aud.play(name, 0.55f * gain, randf(0.94f, 1.06f));
         if (onFootstep) onFootstep(std::string(surf), gain);
     };
-    // No headroom: stay crouched instead of clipping into the ceiling.
-    if (stance == Stance::Stand && !fitsAt(world, Stance::Stand)) {
-        stance = Stance::Crouch; blockedStand = true;
-    }
-    if (stance != Stance::Stand && fitsAt(world, Stance::Stand)) blockedStand = false;
+    // There is no automatic crouch any more: a capsule that touched a table top or a car
+    // bonnet sideways used to be forced into Crouch (`blockedStand`), which read as the
+    // player randomly ducking while walking into furniture.  The capsule now stays in the
+    // stance the player chose (Z/C are manual), and horizontal collisions are resolved by
+    // moveCapsule() alone.  `blockedStand` is kept clear so the HUD/state never reports a
+    // phantom "cannot stand".
+    blockedStand = false;
     // Sprint (Shift) is limited by a stamina pool: draining it below zero sets `exhausted`,
     // and the player then has to recover part of the pool before sprinting again.
     // cl_sprinttoggle switches Shift from hold-to-sprint to press-to-toggle.
@@ -746,6 +748,10 @@ void Player::update(float dt, float now, Input& input, World& world,
     bool pushedUp = (nextFeet.y <= feet.y + 1e-5f) && (resolved.y > nextFeet.y + 1e-5f);
     float floorProbe = resolved.y - ((pushedUp || steppedUp) ? 0.0f : 0.12f);
     bool floorExists = world.floorBelow(Vec3(resolved.x, floorProbe, resolved.z), capR, 0.25f, lastFloorY);
+    // A dynamic body (a barrel, a crate) is a floor too: without this the capsule was
+    // held up by the body's own push-out while `onGround` stayed false, so gravity kept
+    // accumulating a downward velocity that launched the player the moment he stepped off.
+    if (!floorExists) floorExists = world.floorBelowDynamic(Vec3(resolved.x, floorProbe, resolved.z), capR, 0.25f, lastFloorY);
     bool wasOnGround = onGround;
     if (steppedUp) {
         onGround = true;

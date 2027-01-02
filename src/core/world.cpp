@@ -615,30 +615,121 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
                   t.hit ? Color(0,0,0) : Color(0.85f, 0.15f, 0.1f));
         (void)i;
     }
-    // Contact shadows for the scenery: trees, bushes, lamps and watchtowers get a soft
-    // blob on the ground at their base.  Solid level boxes are NOT given a box blob here
-    // any more - Game::renderSunShadows() projects their real silhouette along the sun
-    // direction, and drawing both double-darkened every box (a hard slab plus a soft hull
-    // on top of it), which is what made the shadows look like flat black tiles.
+    // Cast shadows for the scenery: trees, bushes, lamps and watchtowers throw their REAL
+    // silhouette along the key light (built once per map from the model's opaque triangles
+    // - see buildDecoShadows()).  The old soft box blob under every tree was a square
+    // puddle that did not follow the sun, the trunk or the crown.  Solid level boxes take
+    // their shadow from Game::renderSunShadows(), which projects their hulls from the same
+    // light so both passes agree.
+    buildDecoShadows(r, tex, models);
     r.beginShadowBatch();
     const float shadowRange = 90.0f;
-    // Trees, lamps and towers get a soft blob instead of a box shadow. The blob sits on the
-    // ground at the object's base (the old code offset it up by half the object height,
-    // which floated the shadow in mid-air and let it bleed onto walls and roofs).
-    for (auto& d : level_.decos) {
+    for (size_t i = 0; i < level_.decos.size() && i < decoShadows_.size(); ++i) {
+        const DecoShadow& ds = decoShadows_[i];
+        if (!ds.valid) continue;
+        Vec3 toCam = ds.center - cam.pos;
+        const float cull = shadowRange + ds.radius;
+        if (glm::dot(toCam, toCam) > cull * cull) continue;
+        // Frustum test against the shadow's own bounding sphere (the shadow centre sits at
+        // ground level, `ds.center` is the middle of the silhouette).
+        if (!r.sphereInFrame(ds.center, ds.radius)) continue;
+        r.pushShadowMesh(ds.mesh);
+    }
+    r.flushShadowBatch();
+}
+
+// Builds the cast-shadow silhouette for every shadow-casting deco once per map + light
+// direction.  The geometry is the model's opaque triangles (foliage alpha cards are
+// skipped: their bounding quads would project as a giant square), transformed by the
+// deco's placement and projected along the key light by buildShadowSilhouette().
+void World::buildDecoShadows(const Renderer& r, TextureManager& tex, ModelManager& models) const {
+    Vec3 toSun = r.lightDir();
+    // Quantise the light direction: the shader/cvars can nudge it, and a 0.03 step rebuild is
+    // invisible while keeping the cache valid between frames.
+    const int sunKey = int(std::lround(toSun.x * 32.0f)) * 1024 +
+                       int(std::lround(toSun.y * 32.0f)) * 32 +
+                       int(std::lround(toSun.z * 32.0f));
+    if (decoShadowBuilt_ && decoShadowSunKey_ == sunKey && decoShadows_.size() == level_.decos.size())
+        return;
+    decoShadowSunKey_ = sunKey;
+    decoShadowBuilt_ = true;
+    decoShadows_.assign(level_.decos.size(), DecoShadow{});
+    for (size_t i = 0; i < level_.decos.size(); ++i) {
+        const LevelDeco& d = level_.decos[i];
         if (d.model.empty()) continue;
         bool tree = d.model.find("tree") != std::string::npos;
         bool bush = d.model.find("bush") != std::string::npos;
         bool lamp = d.model.find("lamp") != std::string::npos || d.model.find("watchtower") != std::string::npos;
         if (!tree && !bush && !lamp) continue;
         if (d.pos.y > 4.0f) continue;                     // skip things sitting on roofs
-        Vec3 toCam = d.pos - cam.pos;
-        if (glm::dot(toCam, toCam) > shadowRange * shadowRange) continue;
-        float rad = tree ? 1.6f * d.scale : (bush ? 0.9f * d.scale : 0.5f * d.scale);
-        r.drawBoxGroundShadow(d.pos + Vec3(0, 0.3f, 0), Vec3(rad * 2.0f, 0.6f, rad * 2.0f), 0.0f,
-                              tree ? 0.42f : (bush ? 0.28f : 0.24f));
+        const Model* mdl = const_cast<ModelManager&>(models).load(d.model);
+        if (!mdl) continue;
+        // Ground plane under the deco: terrain if the map has one, otherwise the deco's base.
+        float groundY = d.pos.y;
+        if (level_.terrain.present) {
+            float gh = level_.terrain.heightAt(d.pos.x, d.pos.z);
+            if (gh > -1e8f) groundY = gh;
+        }
+        // Compose the model matrix once (placement = translate, yaw, scale).
+        Mat4 m = glm::translate(glm::identity<Mat4>(), d.pos);
+        if (d.yaw != 0.0f) m = glm::rotate(m, d.yaw, Vec3(0, 1, 0));
+        if (d.scale != 1.0f) m = glm::scale(m, Vec3(d.scale));
+        std::vector<float> tris;
+        tris.reserve(1024);
+        for (const SubMesh& sm : mdl->submeshes) {
+            if (sm.verts.empty()) continue;
+            // Skip alpha foliage cards (far too large as a bounding quad) and skinned parts.
+            if (!sm.texture.empty() && tex.get(sm.texture)) {
+                const Texture* ti = tex.info(tex.get(sm.texture));
+                if (ti && ti->hasAlpha) continue;
+            }
+            if (sm.skinned()) continue;
+            const size_t n = sm.verts.size();
+            // Indexed submeshes are already expanded to a flat vertex list by the loader,
+            // but honour sm.indices when it is a genuine index buffer so a future indexed
+            // path still projects the right triangles.
+            if (sm.indices.size() == n) {
+                for (size_t v = 0; v + 2 < n; v += 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        Vec3 p = Vec3(m * Vec4(sm.verts[v + k].pos, 1.0f));
+                        tris.push_back(p.x); tris.push_back(p.y); tris.push_back(p.z);
+                    }
+                }
+            } else {
+                for (size_t t = 0; t + 2 < sm.indices.size(); t += 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        uint32_t vi = sm.indices[t + k];
+                        if (vi >= n) continue;
+                        Vec3 p = Vec3(m * Vec4(sm.verts[vi].pos, 1.0f));
+                        tris.push_back(p.x); tris.push_back(p.y); tris.push_back(p.z);
+                    }
+                }
+            }
+        }
+        if (tris.empty()) continue;
+        float strength = tree ? 0.58f : (bush ? 0.46f : 0.36f);
+        // Penumbra radius in metres: a fraction of the model's scale so a small tree does not
+        // get the same soft edge as a big one.
+        float feather = tree ? 0.20f * std::max(0.6f, d.scale) : (bush ? 0.14f : 0.10f);
+        // LOD: resolution depends on the model's size (a 6 m tree needs ~40 cells so the
+        // crown tiers still read; a lamp post ~16).  The cache is per map, so a single
+        // resolution is plenty.
+        int res = tree ? 40 : 16;
+        Renderer::ShadowMesh sm = Renderer::buildShadowSilhouette(tris.data(), int(tris.size() / 3),
+                                                                 toSun, groundY + 0.035f, strength,
+                                                                 feather, res);
+        if (sm.pos.empty()) continue;
+        DecoShadow& ds = decoShadows_[i];
+        ds.mesh = std::move(sm);
+        Vec3 mn(1e9f), mx(-1e9f);
+        for (size_t v = 0; v + 2 < ds.mesh.pos.size(); v += 3) {
+            Vec3 p(ds.mesh.pos[v], ds.mesh.pos[v + 1], ds.mesh.pos[v + 2]);
+            mn = glm::min(mn, p); mx = glm::max(mx, p);
+        }
+        ds.center = (mn + mx) * 0.5f;
+        ds.radius = glm::length(mx - mn) * 0.5f + 0.5f;
+        ds.valid = true;
     }
-    r.flushShadowBatch();
 }
 
 bool World::traceSegment(const Vec3& a, const Vec3& b, Vec3& point, Vec3& normal, int& material, RigidBody** body) const {
@@ -809,16 +900,35 @@ bool World::moveCapsule(const Vec3& from, const Vec3& to, float radius, float he
             AABB bb{c - rb.worldHalfExtents(), c + rb.worldHalfExtents()};
             Vec3 push;
             if (!capsuleVsAABB(resolved, radius, height, bb, push)) continue;
+            const float pl = glm::length(push);
+            if (pl <= 1e-5f) continue;
+            Vec3 dir = push / pl;
+            // Standing ON a dynamic body (the push points straight up): the player is
+            // supported by its top face.  This used to fall through the horizontal-shove
+            // path below, which pushed the barrel UP with the player's whole weight every
+            // tick (a 12 kg barrel took off at 9 m/s) while the capsule was levitated by
+            // the same correction and never registered the ground - the "flying with the
+            // barrel" bug.  Now the capsule is simply set on top and the body is left
+            // alone: the body rests on the floor, and the player can jump off it.
+            if (dir.y > 0.6f) {
+                resolved += push;
+                any = true; collided = true;
+                continue;
+            }
             // Shove the body along the push direction (the player's momentum is implicit:
             // the contact is resolved every frame, so walking into a barrel keeps applying
-            // the impulse until it rolls/keeps clear).
-            const float pl = glm::length(push);
-            if (pl > 1e-5f && rb.mass > 0.01f) {
-                Vec3 dir = push / pl;
-                // The impulse is capped so a 12 kg barrel does not get launched by a walk:
-                // a heavy body only takes the share of the correction it can carry.
-                const float give = std::min(1.0f, 60.0f / std::max(1.0f, rb.mass));
-                g_physics->applyImpulseAt(rb, dir * (pl * rb.mass * 0.55f * give), c - dir * rad);
+            // the impulse until it rolls/keeps clear).  The vertical part is dropped for a
+            // side contact: walking into a barrel must roll it, not loft it.
+            if (rb.mass > 0.01f) {
+                Vec3 flatDir(dir.x, 0.0f, dir.z);
+                float fl = glm::length(flatDir);
+                if (fl > 1e-5f) {
+                    flatDir /= fl;
+                    // The impulse is capped so a 12 kg barrel does not get launched by a walk:
+                    // a heavy body only takes the share of the correction it can carry.
+                    const float give = std::min(1.0f, 60.0f / std::max(1.0f, rb.mass));
+                    g_physics->applyImpulseAt(rb, flatDir * (pl * rb.mass * 0.55f * give), c - flatDir * rad);
+                }
             }
             // The capsule keeps the remainder of the correction: a 12 kg barrel absorbs most
             // of it (the player walks on), a static-like heavy body absorbs almost none.
@@ -895,6 +1005,27 @@ bool World::floorBelow(const Vec3& foot, float radius, float maxDrop, float& flo
         if (gh > -1e8f && gh <= foot.y + 0.06f && gh >= foot.y - maxDrop && gh > best) {
             best = gh; found = true;
         }
+    }
+    if (found) floorY = best;
+    return found;
+}
+
+bool World::floorBelowDynamic(const Vec3& foot, float radius, float maxDrop, float& floorY) const {
+    if (!g_physics) return false;
+    bool found = false;
+    float best = -1e9f;
+    for (const auto& rb : g_physics->bodies()) {
+        if (!rb.dynamic || !rb.collidesBodies) continue;
+        Vec3 c = rb.com();
+        Vec3 he = rb.worldHalfExtents();
+        float top = c.y + he.y;
+        // The capsule must overlap the body's footprint and the top must sit at or below
+        // the feet within the probe depth (a body taller than the feet is a wall, not a
+        // floor, and was already handled by the horizontal push).
+        if (top > foot.y + 0.02f || top < foot.y - maxDrop) continue;
+        if (foot.x + radius <= c.x - he.x || foot.x - radius >= c.x + he.x) continue;
+        if (foot.z + radius <= c.z - he.z || foot.z - radius >= c.z + he.z) continue;
+        if (top > best) { best = top; found = true; }
     }
     if (found) floorY = best;
     return found;

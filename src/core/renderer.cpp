@@ -1376,6 +1376,187 @@ void Renderer::drawBoxGroundShadow(const Vec3& center, const Vec3& size, float y
     pushShadowPoly(q, 4, strength, feather);
 }
 
+
+// --- real cast shadows: the silhouette of an arbitrary triangle soup --------------------
+// The old tree / bush / lamp shadows were a soft BOX blob under the model
+// (drawBoxGroundShadow with a fixed radius), so a conifer cast a square puddle and a lamp
+// post cast a circle: the classic "flat blob shadow".  What is built here is the object's
+// own outline: every triangle is projected along the key light onto the ground plane, the
+// UNION of the projections is rasterised into a small occupancy grid in ground XZ, the grid
+// is blurred (that is the penumbra) and turned into a shaded quad mesh whose per-vertex
+// darkness = 1 - strength * field.
+//
+// Why the union matters: the shadow batch multiplies the framebuffer (GL_ZERO,
+// GL_SRC_COLOR; the software rasteriser does dst *= sh).  Submitting one flat triangle per
+// projected model triangle would multiply overlapping fragments - the four overlapping
+// tiers of a conifer would darken 4x and read as a black hole, and the mesh's own front and
+// back faces would darken every pixel twice.  Rasterising the union once into a field and
+// shading from it gives a single, correct darkness with a real soft edge.
+Renderer::ShadowMesh Renderer::buildShadowSilhouette(const float* triVerts, int vertCount,
+                                                     const Vec3& toSun, float groundY,
+                                                     float strength, float feather, int resolution) {
+    ShadowMesh out;
+    if (!triVerts || vertCount < 3 || strength <= 0.004f) return out;
+    Vec3 L = toSun;
+    if (L.y < 0.16f) L.y = 0.16f;                     // grazing sun: keep shadows finite
+    L = glm::normalize(L);
+    const float kx = -L.x / L.y, kz = -L.z / L.y;     // ground displacement per metre of height
+    const int ntri = vertCount / 3;
+    float minx = 1e9f, minz = 1e9f, maxx = -1e9f, maxz = -1e9f;
+    std::vector<float> px(size_t(ntri) * 3), pz(size_t(ntri) * 3);
+    for (int t = 0; t < ntri; ++t) {
+        for (int k = 0; k < 3; ++k) {
+            const float* v = triVerts + (t * 3 + k) * 3;
+            float h = v[1] - groundY;
+            if (h < 0.0f) h = 0.0f;                    // below the ground: clamp to the footprint
+            float x = v[0] + kx * h, z = v[2] + kz * h;
+            px[size_t(t) * 3 + k] = x; pz[size_t(t) * 3 + k] = z;
+            minx = std::min(minx, x); maxx = std::max(maxx, x);
+            minz = std::min(minz, z); maxz = std::max(maxz, z);
+        }
+    }
+    const float spanX = maxx - minx, spanZ = maxz - minz;
+    if (spanX <= 1e-4f || spanZ <= 1e-4f) return out;
+    // Occupancy grid: `resolution` cells along the longer axis (the caller picks a LOD:
+    // ~28 for a tree next to the camera, 10 far away).  One extra ring of empty cells on
+    // every side gives the blur room to fade out before the field is sampled.
+    const int R = std::max(6, std::min(64, resolution));
+    const float cell = std::max(spanX, spanZ) / float(R);
+    const int gx = int(std::ceil(spanX / cell)) + 3;
+    const int gz = int(std::ceil(spanZ / cell)) + 3;
+    const float ox = minx - 1.5f * cell, oz = minz - 1.5f * cell;
+    std::vector<float> mask(size_t(gx) * gz, 0.0f);
+    for (int t = 0; t < ntri; ++t) {
+        float ax = px[size_t(t) * 3], az = pz[size_t(t) * 3];
+        float bx = px[size_t(t) * 3 + 1], bz = pz[size_t(t) * 3 + 1];
+        float cx = px[size_t(t) * 3 + 2], cz = pz[size_t(t) * 3 + 2];
+        float area = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+        const float tminx = std::min(ax, std::min(bx, cx)), tmaxx = std::max(ax, std::max(bx, cx));
+        const float tminz = std::min(az, std::min(bz, cz)), tmaxz = std::max(az, std::max(bz, cz));
+        int ix0 = std::max(0, int((tminx - ox) / cell)), ix1 = std::min(gx - 1, int((tmaxx - ox) / cell));
+        int iz0 = std::max(0, int((tminz - oz) / cell)), iz1 = std::min(gz - 1, int((tmaxz - oz) / cell));
+        for (int iz = iz0; iz <= iz1; ++iz) {
+            float z = oz + (iz + 0.5f) * cell;
+            for (int ix = ix0; ix <= ix1; ++ix) {
+                float x = ox + (ix + 0.5f) * cell;
+                bool inside;
+                if (std::abs(area) < 1e-10f) {
+                    // Edge-on triangle: no area to test; its mid-point marks the cell so a
+                    // sliver (a branch seen end-on) still contributes.
+                    float mx = (tminx + tmaxx) * 0.5f, mz = (tminz + tmaxz) * 0.5f;
+                    inside = (std::abs(x - mx) <= cell && std::abs(z - mz) <= cell);
+                } else {
+                    float w0 = ((bx - x) * (cz - z) - (bz - z) * (cx - x)) / area;
+                    float w1 = ((cx - x) * (az - z) - (cz - z) * (ax - x)) / area;
+                    float w2 = 1.0f - w0 - w1;
+                    // Small positive slack (~0.35 cell): a cone rim or a thin trunk must not
+                    // fall between two cell centres and vanish from the silhouette.
+                    const float m = -0.10f;
+                    inside = (w0 >= m && w1 >= m && w2 >= m);
+                }
+                if (inside) mask[size_t(iz) * gx + ix] = 1.0f;
+            }
+        }
+    }
+    bool any = false;
+    for (float m : mask) if (m > 0.0f) { any = true; break; }
+    if (!any) return out;
+    // Penumbra: blur the mask with a tent kernel whose radius is the requested feather
+    // (in metres, converted to cells).  Normalising by the kernel's total weight keeps a
+    // fully covered neighbourhood at exactly 1.0, so the core darkness is `1 - strength`.
+    int rad = int(std::round(std::max(0.04f, feather) / cell));
+    rad = std::max(1, std::min(3, rad));
+    // Separable tent blur in two passes (x then z): 2 * (2*rad+1) taps per cell instead of
+    // (2*rad+1)^2.  `norm` accumulates the weight actually used so edge cells ("partially
+    // outside the grid") are not brightened by phantom empty weights.
+    auto tent = [&](float d) { return std::max(0.0f, float(rad) + 0.5f - std::abs(d)); };
+    std::vector<float> tmp(mask.size(), 0.0f), blur(mask.size(), 0.0f);
+    for (int iz = 0; iz < gz; ++iz) {
+        for (int ix = 0; ix < gx; ++ix) {
+            float acc = 0.0f, wsum = 0.0f;
+            for (int d = -rad; d <= rad; ++d) {
+                int jx = ix + d;
+                if (jx < 0 || jx >= gx) continue;
+                float w = tent(float(d));
+                acc += mask[size_t(iz) * gx + jx] * w; wsum += w;
+            }
+            tmp[size_t(iz) * gx + ix] = wsum > 1e-6f ? acc / wsum : 0.0f;
+        }
+    }
+    for (int iz = 0; iz < gz; ++iz) {
+        for (int ix = 0; ix < gx; ++ix) {
+            float acc = 0.0f, wsum = 0.0f;
+            for (int d = -rad; d <= rad; ++d) {
+                int jz = iz + d;
+                if (jz < 0 || jz >= gz) continue;
+                float w = tent(float(d));
+                acc += tmp[size_t(jz) * gx + ix] * w; wsum += w;
+            }
+            blur[size_t(iz) * gx + ix] = wsum > 1e-6f ? acc / wsum : 0.0f;
+        }
+    }
+    // Convert the field to a quad mesh: one quad per cell whose corner values are not all
+    // zero.  Vertex shade = 1 - strength * field(corner); corners sample the cell-averaged
+    // blur bilinearly, which is what makes the edge gradient continuous across quads.
+    auto field = [&](int ci, int cj) -> float {
+        // Bilinear sample of the blur field at grid corner (ci, cj), where the field values
+        // live at cell centres -> the corner sits half a cell up-left of cell (ci, cj).
+        float fx = float(ci) - 0.5f, fz = float(cj) - 0.5f;
+        int x0 = int(std::floor(fx)), z0 = int(std::floor(fz));
+        float tx = fx - float(x0), tz = fz - float(z0);
+        auto cellAt = [&](int x, int z) -> float {
+            if (x < 0 || z < 0 || x >= gx || z >= gz) return 0.0f;
+            return blur[size_t(z) * gx + x];
+        };
+        float v00 = cellAt(x0, z0), v10 = cellAt(x0 + 1, z0);
+        float v01 = cellAt(x0, z0 + 1), v11 = cellAt(x0 + 1, z0 + 1);
+        return (v00 * (1 - tx) + v10 * tx) * (1 - tz) + (v01 * (1 - tx) + v11 * tx) * tz;
+    };
+    auto shadeOf = [&](float f) {
+        return std::max(0.0f, std::min(1.0f, 1.0f - strength * f));
+    };
+    // Vertex field values, computed once per corner.
+    std::vector<float> corner(size_t(gx + 1) * (gz + 1), 0.0f);
+    float maxField = 0.0f;
+    for (int j = 0; j <= gz; ++j)
+        for (int i = 0; i <= gx; ++i) {
+            float f = field(i, j);
+            corner[size_t(j) * (gx + 1) + i] = f;
+            if (f > maxField) maxField = f;
+        }
+    if (maxField <= 0.01f) return out;
+    const float cutoff = 0.015f;                       // below this the shade change is invisible
+    for (int j = 0; j < gz; ++j) {
+        for (int i = 0; i < gx; ++i) {
+            float f00 = corner[size_t(j) * (gx + 1) + i];
+            float f10 = corner[size_t(j) * (gx + 1) + i + 1];
+            float f01 = corner[size_t(j + 1) * (gx + 1) + i];
+            float f11 = corner[size_t(j + 1) * (gx + 1) + i + 1];
+            if (std::max(std::max(f00, f10), std::max(f01, f11)) < cutoff) continue;
+            float x0 = ox + float(i) * cell, x1 = x0 + cell;
+            float z0 = oz + float(j) * cell, z1 = z0 + cell;
+            auto pushv = [&](float x, float z, float f) {
+                out.pos.push_back(x); out.pos.push_back(groundY); out.pos.push_back(z);
+                float sh = shadeOf(f);
+                out.shade.push_back(sh); out.shade.push_back(sh); out.shade.push_back(sh);
+            };
+            pushv(x0, z0, f00); pushv(x1, z0, f10); pushv(x1, z1, f11);
+            pushv(x0, z0, f00); pushv(x1, z1, f11); pushv(x0, z1, f01);
+        }
+    }
+    return out;
+}
+
+void Renderer::pushShadowMesh(const ShadowMesh& m) {
+    if (m.pos.empty()) return;
+    if (!shadowBatchOpen_) beginShadowBatch();
+    const size_t baseN = shadowBatchNrm_.size();
+    shadowBatchPos_.insert(shadowBatchPos_.end(), m.pos.begin(), m.pos.end());
+    shadowBatchCol_.insert(shadowBatchCol_.end(), m.shade.begin(), m.shade.end());
+    shadowBatchNrm_.resize(baseN + m.pos.size(), 0.0f);
+    for (size_t i = 1; i < m.pos.size(); i += 3) shadowBatchNrm_[baseN + i] = 1.0f;
+}
+
 bool Renderer::shadowBatchPending() const { return shadowBatchOpen_ && !shadowBatchPos_.empty(); }
 
 void Renderer::shadowBatchShadeRange(float& lo, float& hi) const {

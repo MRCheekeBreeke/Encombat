@@ -75,11 +75,42 @@ def write_png(path, w, h, rgba):
     open(path, 'wb').write(png)
 
 def resize_rgba(w, h, rgba, nw, nh):
-    out = bytearray(nw*nh*4)
+    # Bilinear resample (RGBA).  The old nearest-neighbour copy threw away 3 of every 4
+    # source pixels on a 512->256 downscale: cliff rock and forest ground turned into
+    # 2x2 colour blocks that read as flat mosaic tiling on the terrain.  Weights are
+    # precomputed per column/row so the inner loop is a plain 4-channel mix.
+    out = bytearray(nw * nh * 4)
+    if w <= 0 or h <= 0 or nw <= 0 or nh <= 0:
+        return out
+    def span(n, m):
+        sc = n / float(m)
+        idx = []
+        for i in range(m):
+            f = (i + 0.5) * sc - 0.5
+            if f < 0.0: f = 0.0
+            a = int(f)
+            if a >= n - 1:
+                a = n - 1
+            idx.append((a, min(n - 1, a + 1), f - a))
+        return idx
+    xs = span(w, nw)
+    ys = span(h, nh)
     for y in range(nh):
-        sy = min(h-1, int(y * h / nh))
+        y0, y1, wy = ys[y]
+        wy0 = 1.0 - wy
+        r0 = y0 * w * 4
+        r1 = y1 * w * 4
+        dro = y * nw * 4
         for x in range(nw):
-            sx = min(w-1, int(x * w / nw))
-            si = (sy*w+sx)*4; di = (y*nw+x)*4
-            out[di:di+4] = rgba[si:si+4]
+            x0, x1, wx = xs[x]
+            wx0 = 1.0 - wx
+            w00 = wx0 * wy0; w10 = wx * wy0
+            w01 = wx0 * wy;  w11 = wx * wy
+            a = r0 + x0 * 4; b = r0 + x1 * 4
+            c = r1 + x0 * 4; d = r1 + x1 * 4
+            o = dro + x * 4
+            out[o]     = int(rgba[a]   * w00 + rgba[b]   * w10 + rgba[c]   * w01 + rgba[d]   * w11 + 0.5)
+            out[o + 1] = int(rgba[a+1] * w00 + rgba[b+1] * w10 + rgba[c+1] * w01 + rgba[d+1] * w11 + 0.5)
+            out[o + 2] = int(rgba[a+2] * w00 + rgba[b+2] * w10 + rgba[c+2] * w01 + rgba[d+2] * w11 + 0.5)
+            out[o + 3] = int(rgba[a+3] * w00 + rgba[b+3] * w10 + rgba[c+3] * w01 + rgba[d+3] * w11 + 0.5)
     return out

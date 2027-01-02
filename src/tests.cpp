@@ -983,6 +983,123 @@ int main(int argc, char** argv) {
         check(onSurface, "explosion scorch is placed on the surface under the blast, not in mid-air");
     }
 
+    // 8-overlay3b. Collision + stance fixes (session 12):
+    //   * no automatic crouch: the player keeps the stance he chose even when the capsule
+    //     grazes a table top or a car bonnet side-on (the old `fitsAt` check forced Crouch
+    //     from a lateral 2 cm penetration, which read as random ducking);
+    //   * standing on a dynamic body is stable: the barrel rests on the floor (it is not
+    //     launched by the player's weight) and the player is grounded on its top face
+    //     instead of accumulating a launch velocity;
+    //   * capsuleVsMeshes is scale-correct: a scaled mesh pushes by the real penetration
+    //     (the old code mixed local distance with the world radius and shoved ~0.2 m where
+    //     6 mm was due, producing the sawtooth jitter on boulder slopes).
+    {
+        game.startMap("proving_ground");
+        for (int i = 0; i < 30; ++i) game.tick(1.0f/60.0f);
+        auto& p = game.player();
+        // Walk into a display table from the west: the tabletop (y 1.30..1.42) is at chest
+        // height, the capsule's side touches it, and the player must stay standing.
+        p.stance = enc::Stance::Stand;
+        p.pos = enc::Vec3(-1.5f, 0.0f, 22.6f);
+        p.vel = enc::Vec3(0); p.yaw = -1.5708f; p.onGround = true;
+        game.input().pressKey(enc::Key::W);
+        bool everCrouched = false;
+        for (int i = 0; i < 150; ++i) {
+            game.tick(1.0f/60.0f);
+            if (p.stance != enc::Stance::Stand) everCrouched = true;
+        }
+        game.input().releaseKey(enc::Key::W);
+        check(!everCrouched, "walking into a table top never forces an automatic crouch");
+        check(!p.blockedStand, "the stale 'cannot stand' flag is gone");
+        // Manual crouch still works and is not undone by the removed auto-rise logic.
+        p.stance = enc::Stance::Crouch;
+        game.tick(1.0f/60.0f);
+        check(p.stance == enc::Stance::Crouch, "manual crouch (C) is still honoured");
+
+        // Standing on a barrel: the body must not be launched, and the player must be
+        // grounded on its top face (vel.y stays 0 instead of winding up to -27 m/s).
+        enc::RigidBody* barrel = nullptr;
+        for (auto& b : enc::g_physics->bodiesMut())
+            if (b.dynamic && b.model.find("barrel") != std::string::npos) { barrel = &b; break; }
+        if (barrel) {
+            barrel->pos = enc::Vec3(30.0f, 0.5f, 30.0f);
+            barrel->linVel = enc::Vec3(0); barrel->angVel = enc::Vec3(0);
+            barrel->sleeping = false;
+            for (int i = 0; i < 30; ++i) game.tick(1.0f/60.0f);
+            p.stance = enc::Stance::Stand;
+            p.pos = enc::Vec3(barrel->pos.x, barrel->pos.y + barrel->worldHalfExtents().y + 0.4f, barrel->pos.z);
+            p.vel = enc::Vec3(0); p.onGround = false;
+            for (int i = 0; i < 90; ++i) game.tick(1.0f/60.0f);
+            check(p.onGround, "the player is grounded while standing on a barrel");
+            check(std::abs(p.vel.y) < 0.5f, "standing on a barrel does not build up a launch velocity");
+            check(barrel->linVel.y < 0.5f && barrel->pos.y < 0.75f,
+                  "the barrel is not launched upward by the player standing on it");
+            check(p.pos.y > 0.9f && p.pos.y < 1.3f, "the player rests on top of the barrel, not inside it");
+        }
+
+        // Level bounds: a body that leaves the box is parked back at its home spot exactly
+        // once (no per-substep spam), and a body whose home is outside the box is clamped
+        // to the border and re-homed.
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, 0, 0));
+            w.setBounds(enc::Vec3(-10, -5, -10), enc::Vec3(10, 20, 10));
+            enc::RigidBody b;
+            b.id = 77; b.kind = enc::BodyKind::Dynamic; b.shape = enc::BodyShape::Box;
+            b.mass = 5.0f; b.invMass = 0.2f;
+            b.halfExtents = enc::Vec3(0.3f, 0.3f, 0.3f);
+            b.pos = enc::Vec3(0, 1, 0); b.homePos = enc::Vec3(0, 1, 0);
+            enc::RigidBody& rb = w.addBody(b);
+            w.rebuildBroadphase();
+            rb.pos = enc::Vec3(50, 1, 0); rb.linVel = enc::Vec3(9, 0, 0);
+            for (int i = 0; i < 5; ++i) w.step(1.0f/60.0f);
+            check(w.respawns() == 1 && glm::length(rb.pos - enc::Vec3(0, 1, 0)) < 0.5f,
+                  "a body that leaves the level is restored to its spawn once");
+            // Home outside the box: the body is clamped to the border and re-homed.
+            enc::RigidBody b2;
+            b2.id = 78; b2.kind = enc::BodyKind::Dynamic; b2.shape = enc::BodyShape::Box;
+            b2.mass = 5.0f; b2.invMass = 0.2f;
+            b2.halfExtents = enc::Vec3(0.3f, 0.3f, 0.3f);
+            b2.pos = enc::Vec3(40, 1, 0); b2.homePos = enc::Vec3(40, 1, 0);
+            enc::RigidBody& rb2 = w.addBody(b2);
+            w.rebuildBroadphase();
+            for (int i = 0; i < 5; ++i) w.step(1.0f/60.0f);
+            check(rb2.pos.x <= 10.001f && rb2.homePos.x <= 10.001f,
+                  "a body whose spawn is outside the level is clamped inside and re-homed");
+        }
+
+        // capsuleVsMeshes scale correctness: a mesh instance scaled 2x must report the
+        // world-space push equal to the real world penetration (2 * local penetration).
+        {
+            enc::PhysicsWorld w;
+            w.setGravity(enc::Vec3(0, 0, 0));
+            enc::TriMesh wall = enc::buildBoxMesh(enc::Vec3(4.0f, 2.0f, 0.4f), 4);
+            auto wmesh = std::make_shared<enc::TriMesh>(std::move(wall));
+            // addStaticMesh takes a world position, yaw and scale.
+            w.addStaticMesh(wmesh, enc::Vec3(0, 0, 0), 0.0f, 1.0f, "level", 0);
+            w.rebuildBroadphase();
+            enc::Vec3 push;
+            bool hit = w.capsuleVsMeshes(enc::Vec3(0.0f, 0.0f, -0.42f), 0.34f, 1.8f, push);
+            check(hit, "capsule touches the unscaled mesh wall");
+            const float pen1 = glm::length(push);
+            enc::PhysicsWorld w2;
+            w2.setGravity(enc::Vec3(0, 0, 0));
+            enc::TriMesh wall2 = enc::buildBoxMesh(enc::Vec3(4.0f, 2.0f, 0.4f), 4);
+            auto wmesh2 = std::make_shared<enc::TriMesh>(std::move(wall2));
+            w2.addStaticMesh(wmesh2, enc::Vec3(0, 0, 0), 0.0f, 2.0f, "level", 0);
+            w2.rebuildBroadphase();
+            enc::Vec3 push2;
+            // 2x scale: the wall face is at z = -0.4, the capsule surface at -0.70 + 0.34 =
+            // -0.36 -> a 4 cm world overlap.  The old code compared the LOCAL distance
+            // (0.15) with the WORLD radius (0.34) and reported a 19 cm push.
+            bool hit2 = w2.capsuleVsMeshes(enc::Vec3(0.0f, 0.0f, -0.70f), 0.34f, 1.8f, push2);
+            check(hit2, "capsule touches the 2x scaled mesh wall");
+            const float pen2 = glm::length(push2);
+            check(pen1 > 0.05f && pen1 < 0.20f && pen2 > 0.01f && pen2 < 0.10f,
+                  "capsuleVsMeshes reports the physical world penetration on a scaled mesh (no local-metre blow-up)");
+        }
+    }
+
     // 8a. Loading screen: the level is resident and renders behind the overlay; the screen
     //     holds for the requested time and play starts when it expires.
     {

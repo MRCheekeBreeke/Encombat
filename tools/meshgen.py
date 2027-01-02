@@ -245,9 +245,14 @@ def sphere(center, radii, rings=6, segs=10, color=(1,1,1), uvscale=1.0, jitter=0
             u01 = ((s+1) / segs) * 2.0 * math.pi * max(rx, rz) * uvscale
             v00 = (r / rings) * math.pi * ry * uvscale
             v10 = ((r+1) / rings) * math.pi * ry * uvscale
-            if r > 0:
-                tris += _tri(p00, p10, p11, n00, n10, n11, (u00, v00), (u00, v10), (u01, v10), color)
+            # r == 0 is the top pole: the quad (p00 == p01, collapsed) is the fan triangle
+            # p00-p10-p11.  r == rings-1 is the bottom pole: the fan triangle is p00-p11-p01.
+            # The old conditions were swapped (`if r > 0` skipped the top fan and drew a
+            # degenerate tri, `if r < rings-1` did the same at the bottom), which left a hole
+            # at each pole of every sphere/rock/blob.
             if r < rings - 1:
+                tris += _tri(p00, p10, p11, n00, n10, n11, (u00, v00), (u00, v10), (u01, v10), color)
+            if r > 0:
                 tris += _tri(p00, p11, p01, n00, n11, n01, (u00, v00), (u01, v10), (u01, v00), color)
     return tris
 
@@ -303,7 +308,11 @@ def rock(center, radius, color=(1,1,1), seed=5, uvscale=1.0, squash=0.75, lumps=
         for s in range(segs):
             th = 2.0 * math.pi * s / segs
             nx, ny, nz = math.sin(phi) * math.cos(th), math.cos(phi), math.sin(phi) * math.sin(th)
-            lump = 1.0 + lumps * (math.sin(nx*3.1 + seed) * math.cos(nz*2.7 + seed*0.7) + 0.6*math.sin(ny*4.3 + th*2.0))
+            # The lump term depends on `th`, so it must NOT be applied on the pole rings
+            # (phi = 0 and phi = pi): the pole row would stop being a single point and the
+            # fan triangles around it would leave a slit (the "hole" in the top of a rock).
+            lump = 1.0 if (r == 0 or r == rings) else \
+                1.0 + lumps * (math.sin(nx*3.1 + seed) * math.cos(nz*2.7 + seed*0.7) + 0.6*math.sin(ny*4.3 + th*2.0))
             row.append((center[0] + nx*rx*lump, center[1] + ny*ry*lump, center[2] + nz*rz*lump, nx, ny, nz))
         pts.append(row)
     tris = []
@@ -318,9 +327,12 @@ def rock(center, radius, color=(1,1,1), seed=5, uvscale=1.0, squash=0.75, lumps=
             def uv(p):
                 return (math.atan2(p[2]-center[2], p[0]-center[0]) * radius * uvscale + 0.5*radius*uvscale,
                         (p[1]-center[1]) * uvscale)
-            if r > 0:
-                tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), color)
+            # Pole rings (r == 0, r == rings-1) collapse to a single point: only the fan
+            # triangle is real there.  See the comment in sphere(): the conditions used to
+            # be swapped and every boulder was open at the top and bottom.
             if r < rings - 1:
+                tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), color)
+            if r > 0:
                 tris += _tri(a, c, d, na, nc, nd, uv(a), uv(c), uv(d), color)
     return tris
 
@@ -402,6 +414,21 @@ def ridge(center, radius_x, radius_z, height, rings=5, segs=12, seed=7, color=(1
             na, nb, nc, nd = nrm(a, r), nrm(b, r + 1), nrm(c, r + 1), nrm(d, r)
             tris += _tri(a, b, c, na, nb, nc, uv(a), uv(b), uv(c), shade(a))
             tris += _tri(a, c, d, na, nc, nd, uv(a), uv(c), uv(d), shade(a))
+    # Close the footprint: the last ring is an open loop of rim vertices, so a mountain
+    # seen from the side (a boulder-sized ridge, the near escarpment) showed a hollow
+    # shell with a slit between the rim and the ground.  A fan to the skirt centre seals
+    # it into a single-sided closed bowl: the rim vertices are reused (no duplicate
+    # walls), and the centre is pushed below the rim by a small skirt depth.
+    skirt = cy - max(0.05 * height, 0.4)
+    cen = (cx + px * radius_x, skirt, cz + pz * radius_z)
+    for s in range(segs):
+        s2 = (s + 1) % segs
+        a = pts[rings][s]; b = pts[rings][s2]
+        ncen = _norm(((cen[0] - (cx + px * radius_x)) / max(1e-4, radius_x),
+                      -0.35,
+                      (cen[2] - (cz + pz * radius_z)) / max(1e-4, radius_z)))
+        tris += _tri(cen, b, a, ncen, nrm(b, rings), nrm(a, rings),
+                     uv(cen), uv(b), uv(a), shade(a))
     return tris
 
 

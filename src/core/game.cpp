@@ -1510,7 +1510,11 @@ void Game::renderSunShadows(Renderer& r) {
         float feather = std::max(0.16f, std::min(1.4f, 0.14f + height * 0.10f));
         r.pushShadowPoly(poly, hn, strength, feather);
     }
-    // Props and dynamic crates/bodies: same hull from their world AABB.
+    // Props and dynamic crates/bodies: the REAL silhouette of the body's model along the
+    // key light, rebuilt every frame (a rolling barrel's shadow has to move with it; the
+    // old hull was built from an axis-aligned box and its 0.035 m ground lift meant the
+    // shadow snapped away whenever the body's collision box changed with its rotation -
+    // a barrel lying on its side has a different AABB than a standing one).
     if (g_physics) {
         for (const auto& rb : g_physics->bodies()) {
             if (!rb.dynamic && rb.kind != BodyKind::Dynamic) continue;
@@ -1521,6 +1525,49 @@ void Game::renderSunShadows(Renderer& r) {
             if (ground > 14.0f) continue;
             if (!r.sphereInFrame(ctr, std::max(he.x, std::max(he.y, he.z)) * 2.0f + 2.0f)) continue;
             const float h = std::min(he.y * 2.0f, 20.0f);
+            bool drew = false;
+            if (!rb.model.empty() && rb.model != "box" && g_modelManager) {
+                const Model* mdl = g_modelManager->load(rb.model);
+                if (mdl) {
+                    const Mat4 m = rb.transform();
+                    std::vector<float> tris;
+                    tris.reserve(512);
+                    for (const SubMesh& sm : mdl->submeshes) {
+                        if (sm.verts.empty()) continue;
+                        const size_t n = sm.verts.size();
+                        if (sm.indices.size() == n) {
+                            for (size_t v = 0; v + 2 < n; v += 3)
+                                for (int k = 0; k < 3; ++k) {
+                                    Vec3 p = Vec3(m * Vec4(sm.verts[v + k].pos, 1.0f));
+                                    tris.push_back(p.x); tris.push_back(p.y); tris.push_back(p.z);
+                                }
+                        } else {
+                            for (size_t t = 0; t + 2 < sm.indices.size(); t += 3)
+                                for (int k = 0; k < 3; ++k) {
+                                    uint32_t vi = sm.indices[t + k];
+                                    if (vi >= n) continue;
+                                    Vec3 p = Vec3(m * Vec4(sm.verts[vi].pos, 1.0f));
+                                    tris.push_back(p.x); tris.push_back(p.y); tris.push_back(p.z);
+                                }
+                        }
+                    }
+                    if (!tris.empty()) {
+                        // Ground under the body: terrain if present, else its lowest point.
+                        float gy = ground;
+                        if (world_.hasTerrain()) {
+                            float gh = world_.terrainHeight(ctr.x, ctr.z);
+                            if (gh > -1e8f && std::abs(gh - ground) < 2.0f) gy = gh;
+                        }
+                        float feather = std::max(0.14f, std::min(1.0f, 0.12f + h * 0.12f));
+                        Renderer::ShadowMesh sm = Renderer::buildShadowSilhouette(
+                            tris.data(), int(tris.size() / 3), toSun, gy + 0.035f, 0.40f, feather, 14);
+                        r.pushShadowMesh(sm);
+                        drew = !sm.pos.empty();
+                    }
+                }
+            }
+            if (drew) continue;
+            // Box bodies / missing models: keep the projected hull as the fallback.
             Vec2 pts[8];
             int n = 0;
             for (int sx = -1; sx <= 1; sx += 2)

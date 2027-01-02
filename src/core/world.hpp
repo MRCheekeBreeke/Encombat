@@ -1,6 +1,7 @@
 #pragma once
 #include "common.hpp"
 #include "physics.hpp"
+#include "renderer.hpp"
 
 namespace enc {
 
@@ -101,6 +102,8 @@ public:
     bool grounded(const Vec3& foot, float radius, float height, float tol = 0.03f) const;
     // Nearest floor height under the capsule (searches downward from `foot` up to maxDrop).
     bool floorBelow(const Vec3& foot, float radius, float maxDrop, float& floorY) const;
+    // Same for dynamic bodies: the top face of a barrel/crate the capsule can stand on.
+    bool floorBelowDynamic(const Vec3& foot, float radius, float maxDrop, float& floorY) const;
     const Level& level() const { return level_; }
     // Terrain height at a world position (-1e9 when the map has no terrain / is outside it).
     float terrainHeight(float x, float z) const { return level_.terrain.present ? level_.terrain.heightAt(x, z) : -1e9f; }
@@ -116,6 +119,20 @@ public:
     std::vector<std::string> availableMaps(const std::string& dataDir) const;
     Vec3 spawnPos(int index = 0) const;
     float spawnYaw(int index = 0) const;
+    // Cached cast-shadow silhouettes for the scenery (trees, bushes, lamps, towers): built
+    // once per map from the model's opaque triangles, drawn every frame in the shadow batch.
+    // `entry[i]` belongs to level_.decos[i]; `sunKey` is the quantised key-light direction.
+    struct DecoShadow {
+        Renderer::ShadowMesh mesh;
+        Vec3 center{0};
+        float radius = 0.0f;
+        bool valid = false;
+    };
+    mutable std::vector<DecoShadow> decoShadows_;
+    mutable int decoShadowSunKey_ = 0;
+    mutable bool decoShadowBuilt_ = false;
+    void buildDecoShadows(const Renderer& r, class TextureManager& tex,
+                          class ModelManager& models) const;
     void hitTarget(int idx);
     int targetsHit() const;
     int targetCount() const { return int(level_.targets.size()); }

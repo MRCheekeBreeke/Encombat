@@ -81,6 +81,22 @@ public:
     // Soft ground shadow cast by a box under the key light: a screen-space quad strip that
     // darkens pixels inside the projected silhouette (cheap contact shadow, no shadow maps).
     void drawBoxGroundShadow(const Vec3& center, const Vec3& size, float yaw, float strength);
+    // Built cast-shadow geometry for one object: world-space triangles whose per-vertex
+    // colour is the darkness factor (core = 1-strength, penumbra fades to 1.0).  Ready to
+    // be appended to the shadow batch every frame without rebuilding (scenery is static).
+    struct ShadowMesh { std::vector<float> pos, shade; };
+    // Builds the real silhouette of a triangle soup: every triangle is projected along the
+    // key light onto the ground plane y = groundY, the union of the projections is traced
+    // as an outline (marching squares), simplified, triangulated and surrounded by a
+    // feathered penumbra ring.  Because the outline is the UNION, the multiply-blend
+    // shadow pass darkens each pixel exactly once - a per-triangle projection would
+    // multiply overlapping triangles together and turn a tree shadow into a black hole.
+    static ShadowMesh buildShadowSilhouette(const float* triVerts, int vertCount, const Vec3& toSun,
+                                            float groundY, float strength, float feather,
+                                            int resolution = 24);
+    // Appends a pre-built silhouette to the open shadow batch (call inside beginShadowBatch
+    // / flushShadowBatch).
+    void pushShadowMesh(const ShadowMesh& m);
     // Box in an arbitrary parent space (model matrix), e.g. an attachment rigidly attached to
     // the weapon view model: it follows every rotation of the weapon and the camera.
     void drawBoxModel(const Vec3& localCenter, const Vec3& size, const Mat4& model, const Color& color,
