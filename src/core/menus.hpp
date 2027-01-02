@@ -60,8 +60,22 @@ public:
     int modeHoverIndex() const { return modeHover_; }
     // Banner hit-rect of the mode plate (layout of the last render), for mouse hit tests.
     bool modeBannerEnabled(int i) const { return i >= 0 && i < 3 && modeRects_[i].enabled; }
+    Rect modeBannerRect(int i) const { return (i >= 0 && i < 3) ? Rect{modeRects_[i].x, modeRects_[i].y, modeRects_[i].w, modeRects_[i].h} : Rect{}; }
+    Rect splashTileRect(int i) const { return (i >= 0 && i < 3) ? tileRects_[i] : Rect{}; }
     // True when banner i has its own background art loaded (data/art/mode_*.png).
     bool modeArtLoaded(int i) const { return i >= 0 && i < 3 && modeArt_[i] != 0; }
+    // Greyscale copies used while a banner / splash tile is NOT under the cursor: the mode
+    // banners and the splash tiles are colour art that only shows its colour when hovered.
+    bool modeArtGrayLoaded(int i) const { return i >= 0 && i < 3 && modeGray_[i] != 0; }
+    // Splash tiles (data/art/tile_*.png): full-bleed B&W + accent backdrops that replaced
+    // the three old icon_*.png (removed). At rest the screens draw their greyscale copies;
+    // the pointer over a tile (or a mode banner) restores the native colour art.
+    bool tileArtLoaded(int i) const { return i >= 0 && i < 3 && tileArt_[i] != 0; }
+    bool tileGrayLoaded(int i) const { return i >= 0 && i < 3 && tileGray_[i] != 0; }
+    int splashHoverTile() const { return hoverTile_; }          // -1 = pointer over nothing
+    int modeHoverMouseIndex() const { return modeHoverMouse_; } // -1 = pointer over nothing
+    bool tileShowsColour(int i) const { return i == hoverTile_; }
+    bool modeBannerShowsColour(int i) const { return i == modeHoverMouse_; }
     bool isSplash() const { return screen_ == MenuScreen::Splash; }
     void refresh(class Game& game);
     const std::string& description() const { return currentDesc_; }
@@ -96,7 +110,13 @@ private:
     // Per-banner backgrounds of the SpecOps mode plate (data/art/mode_*.png). 0 = fall
     // back to a crop of the corresponding menu backdrop.
     unsigned modeArt_[3] = {0, 0, 0};
-    unsigned iconSpecOps_ = 0, iconCampaign_ = 0, iconMulti_ = 0;
+    unsigned modeGray_[3] = {0, 0, 0};          // greyscale copies, shown until hovered
+    // Splash mode tiles (data/art/tile_*.png): B&W + accent backdrops drawn whole inside the
+    // tile, plus their greyscale copies shown until the pointer is over them.
+    unsigned tileArt_[3] = {0, 0, 0};
+    unsigned tileGray_[3] = {0, 0, 0};
+    int hoverTile_ = -1;                           // splash tile under the pointer (-1 = none)
+    int modeHoverMouse_ = -1;                      // mode banner under the pointer (-1 = none)
     unsigned logo_ = 0;
     std::string loadingMap_;
     unsigned loadingArt_ = 0;                      // data/art/loading_<map>.png (0 = none)

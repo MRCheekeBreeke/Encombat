@@ -175,6 +175,30 @@ unsigned TextureManager::loadPNG(const std::string& path) {
     return id;
 }
 
+unsigned TextureManager::grayscaleCopy(unsigned id) {
+    const Texture* src = info(id);
+    if (!src || src->pixels.empty()) return 0;
+    std::string key = "gray#" + std::to_string(id);
+    auto it = cache_.find(key);
+    if (it != cache_.end()) return it->second;
+    Texture t;
+    t.width = src->width; t.height = src->height; t.channels = 4;
+    t.hasAlpha = src->hasAlpha;
+    t.pixels.resize(src->pixels.size());
+    for (size_t i = 0; i + 3 < src->pixels.size(); i += 4) {
+        // Rec. 709 luma: a plain channel average washes the reds out of the dark art.
+        float l = 0.2126f * src->pixels[i] + 0.7152f * src->pixels[i + 1] + 0.0722f * src->pixels[i + 2];
+        uint8_t g = uint8_t(l < 0.0f ? 0.0f : (l > 255.0f ? 255.0f : l + 0.5f));
+        t.pixels[i] = t.pixels[i + 1] = t.pixels[i + 2] = g;
+        t.pixels[i + 3] = src->pixels[i + 3];
+    }
+    t.glId = createGL(t);
+    unsigned nid = unsigned(textures_.size());
+    cache_[key] = nid;
+    textures_.push_back(std::make_shared<Texture>(std::move(t)));
+    return nid;
+}
+
 unsigned TextureManager::get(const std::string& name) {
     auto it = cache_.find(name);
     if (it != cache_.end()) return it->second;

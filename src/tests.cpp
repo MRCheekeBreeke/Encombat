@@ -1208,6 +1208,27 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 30; ++i) game.tick(1.0f / 60.0f);
         check(enc::g_audio->voiceCount() == 0, "no ambience starts while a menu is showing");
     }
+    // Splash tiles: B&W + accent art at rest, native colour under the pointer.
+    {
+        game.showMenu(enc::MenuScreen::Splash);
+        game.render();
+        auto& menu = game.menus();
+        check(menu.splashHoverTile() == -1 && !menu.tileShowsColour(0) && !menu.tileShowsColour(1) &&
+              !menu.tileShowsColour(2), "splash tiles sit in greyscale without a hover");
+        enc::Menus::Rect tr = menu.splashTileRect(1);
+        game.input().setMouse(tr.x + tr.w * 0.5f, tr.y + tr.h * 0.5f);
+        game.handleInput(game.input());
+        game.input().endFrame();
+        check(menu.splashHoverTile() == 1 && menu.tileShowsColour(1),
+              "the pointer over a splash tile brings its native colour back");
+        check(!menu.tileShowsColour(0) && !menu.tileShowsColour(2), "the other tiles stay greyscale");
+        game.input().setMouse(4.0f, 4.0f);
+        game.handleInput(game.input());
+        game.input().endFrame();
+        check(menu.splashHoverTile() == -1 && !menu.tileShowsColour(1),
+              "leaving the splash tile returns it to greyscale");
+        game.showMenu(enc::MenuScreen::Splash);
+    }
     // splash + menus screenshots
     game.showMenu(enc::MenuScreen::Splash); game.render(); r.screenshot(shotDir + "/menu_splash.png");
     game.showMenu(enc::MenuScreen::SpecOps); game.render(); r.screenshot(shotDir + "/menu_specops.png");
@@ -2538,9 +2559,21 @@ int main(int argc, char** argv) {
             check(game.menus().hasLoadingArt(m), std::string("loading art exists for ") + m);
         }
         // Every banner of the SpecOps mode plate has its own background art (not a crop of
-        // the main-menu backdrops).
-        for (int i = 0; i < 3; ++i)
+        // the main-menu backdrops), in colour, with a greyscale copy drawn at rest.
+        for (int i = 0; i < 3; ++i) {
             check(game.menus().modeArtLoaded(i), "mode plate banner art loaded: " + std::to_string(i));
+            check(game.menus().modeArtGrayLoaded(i), "mode plate banner greyscale copy: " + std::to_string(i));
+        }
+        // Splash tiles: the three mode icons are gone, replaced by full-bleed B&W + accent
+        // backdrops (data/art/tile_*.png), each with its greyscale copy.
+        for (int i = 0; i < 3; ++i) {
+            check(game.menus().tileArtLoaded(i), "splash tile backdrop art loaded: " + std::to_string(i));
+            check(game.menus().tileGrayLoaded(i), "splash tile greyscale copy: " + std::to_string(i));
+        }
+        check(!fs::exists(args.dataDir + "/art/icon_specops.png") &&
+              !fs::exists(args.dataDir + "/art/icon_campaign.png") &&
+              !fs::exists(args.dataDir + "/art/icon_multiplayer.png"),
+              "the three old mode icons are gone from data/art");
         game.showMenu(enc::MenuScreen::SpecOps);
         game.requestMap("arab_town", 0.5f);
         check(game.menus().loadingArtActive(), "loading screen swaps to the baked map shot when one exists");
@@ -2586,6 +2619,29 @@ int main(int argc, char** argv) {
               "Enter on a locked banner does nothing");
         menuKey(enc::Key::Up);
         check(game.menus().modeHoverIndex() == 0, "Up returns the highlight to Survival");
+        game.render();
+        // The mode banners are full-colour art shown in B&W until the pointer is over them:
+        // hovering a banner restores its native colour, leaving returns it to greyscale.
+        {
+            auto& menu = game.menus();
+            menuKey(enc::Key::Up);                       // keyboard highlight to banner 0
+            game.render();
+            check(!menu.modeBannerShowsColour(0) && !menu.modeBannerShowsColour(1) &&
+                  !menu.modeBannerShowsColour(2), "mode banners sit in greyscale without a hover");
+            check(menu.modeHoverMouseIndex() == -1, "no banner is under the pointer yet");
+            enc::Menus::Rect br = menu.modeBannerRect(0);
+            game.input().setMouse(br.x + br.w * 0.5f, br.y + br.h * 0.5f);
+            game.handleInput(game.input());
+            game.input().endFrame();
+            check(menu.modeHoverMouseIndex() == 0 && menu.modeBannerShowsColour(0),
+                  "the pointer over a banner brings its native colour back");
+            check(!menu.modeBannerShowsColour(1), "the other banners stay greyscale");
+            game.input().setMouse(4.0f, 4.0f);
+            game.handleInput(game.input());
+            game.input().endFrame();
+            check(menu.modeHoverMouseIndex() == -1 && !menu.modeBannerShowsColour(0),
+                  "leaving the banner returns it to greyscale");
+        }
         game.render();
         menuKey(enc::Key::Enter);
         check(!game.menus().modePlateOpen(), "Enter on Survival closes the plate");

@@ -26,9 +26,16 @@ bool Menus::init(const std::string& dataDir, TextureManager& tex, Text& text) {
     modeArt_[0] = loadArt("mode_survival.png");
     modeArt_[1] = loadArt("mode_tasks.png");
     modeArt_[2] = loadArt("mode_zombies.png");
-    iconSpecOps_ = loadArt("icon_specops.png");
-    iconCampaign_ = loadArt("icon_campaign.png");
-    iconMulti_ = loadArt("icon_multiplayer.png");
+    // Splash mode tiles: full-bleed B&W + accent backdrops in place of the old three icons.
+    tileArt_[0] = loadArt("tile_specops.png");
+    tileArt_[1] = loadArt("tile_campaign.png");
+    tileArt_[2] = loadArt("tile_multiplayer.png");
+    // The mode banners are FULL COLOUR art and the splash tiles carry accent colours; at
+    // rest the screens draw greyscale copies, the pointer over a tile/banner restores them.
+    for (int i = 0; i < 3; ++i) {
+        modeGray_[i] = modeArt_[i] ? tex.grayscaleCopy(modeArt_[i]) : 0;
+        tileGray_[i] = tileArt_[i] ? tex.grayscaleCopy(tileArt_[i]) : 0;
+    }
     logo_ = loadArt("logo.png");
     (void)text;
     return true;
@@ -49,6 +56,8 @@ void Menus::show(MenuScreen s) {
     // three game modes (Survival / Tasks / Zombies) opens when "Одиночная игра" is chosen.
     specOpsModes_ = false;
     modeHover_ = 0;
+    hoverTile_ = -1;
+    modeHoverMouse_ = -1;
     refreshDescription();
 }
 
@@ -369,6 +378,7 @@ void Menus::updateMouse(Input& input, Game& game, float W, float H) {
             return;
         }
         Hit hit = hitTest(mx, my, W, H);
+        hoverTile_ = (hit.tile && hit.index >= 0 && hit.index < 3) ? hit.index : -1;
         if (hit.tile && hit.index >= 0 && hit.index < 3) {
             selected_ = hit.index;
             mouseHover_ = true;
@@ -438,6 +448,8 @@ void Menus::update(Input& input, Game& game) {
     if (input.pressed(Key::F1)) { debugOpen_ = true; return; }
     if (screen_ == MenuScreen::Settings) { updateSettings(input, game, W, H); return; }
     if (screen_ == MenuScreen::SpecOps && specOpsModes_) { updateModePlate(input, game, W, H); return; }
+    hoverTile_ = -1;
+    modeHoverMouse_ = -1;
     if (input.pressed(Key::Escape)) {
         if (screen_ == MenuScreen::Pause) { game.showMenu(MenuScreen::None); return; }
         if (game.world().loaded()) { game.leaveToMenu(); return; }
@@ -728,14 +740,18 @@ void Menus::updateModePlate(Input& input, Game& game, float W, float H) {
     }
     if (input.pressed(Key::Up)) modeHover_ = (modeHover_ + 2) % 3;
     if (input.pressed(Key::Down)) modeHover_ = (modeHover_ + 1) % 3;
-    // Mouse hover + click on an enabled banner.
+    // Mouse hover + click on an enabled banner. modeHoverMouse_ is the banner physically
+    // under the pointer (drives the "colour comes back on hover" art switch); the keyboard
+    // highlight (modeHover_) still follows the pointer over any row.
     float mx = input.mouseX(), my = input.mouseY();
     bool clicked = input.peekMousePressed(MouseBtn::Left);
+    modeHoverMouse_ = -1;
     for (int i = 0; i < 3; ++i) {
         const ModeBanner& b = modeRects_[i];
         if (b.w <= 0 || b.h <= 0) continue;
         if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
             modeHover_ = i;
+            modeHoverMouse_ = i;
             if (clicked && b.enabled) {
                 input.mousePressed(MouseBtn::Left);   // consume: the click belongs to the menu
                 activate("survival", game);
@@ -782,9 +798,14 @@ void Menus::renderModePlate(Renderer& r, Text& text, float now) {
         // Own banner art when present (data/art/mode_*.png, already the row's aspect
         // ratio, so it is drawn whole); otherwise a wide slice cropped out of the
         // corresponding menu backdrop so it still reads as a cinematic banner.
+        // The banner art is FULL COLOUR: at rest the plate draws its greyscale copy and the
+        // native colour only comes back while the pointer is over the banner.
         r.drawRect2D(px, by, pw, bh, Color(0.05f, 0.06f, 0.065f, 1.0f));
+        const bool hovered = (i == modeHoverMouse_);
         if (modeArt_[i]) {
-            r.drawImageUV2D(px, by, pw, bh, modeArt_[i], 0.0f, 0.0f, 1.0f, 1.0f,
+            const unsigned tex = (hovered && modeArt_[i]) ? modeArt_[i]
+                                : (modeGray_[i] ? modeGray_[i] : modeArt_[i]);
+            r.drawImageUV2D(px, by, pw, bh, tex, 0.0f, 0.0f, 1.0f, 1.0f,
                             enabled[i] ? Color(1.0f, 1.0f, 1.0f, 1.0f) : Color(0.74f, 0.76f, 0.78f, 1.0f));
         } else if (strip[i]) {
             float v0 = 0.10f + 0.22f * i, v1 = v0 + 0.34f;
@@ -953,8 +974,9 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
         text.drawCentered(r, W - 115*s, 38*s, "ТЕСТ УРОВНЕЙ", 12*s, white);
         text.drawCentered(r, W - 115*s, 60*s, "F1", 14*s, lime);
 
-        // Three mode tiles (icons + labels)
-        const unsigned icons[3] = {iconSpecOps_, iconCampaign_, iconMulti_};
+        // Three mode tiles: full-bleed backdrops (B&W + accent art, data/art/tile_*.png) in
+        // place of the old icons. At rest each tile shows its greyscale copy; the tile under
+        // the pointer comes back in its native colour.
         const char* titles[3] = {"СПЕЦОПЕРАЦИИ", "КАМПАНИЯ", "МУЛЬТИПЛЕЕР"};
         const MenuScreen mode[3] = {MenuScreen::SpecOps, MenuScreen::Campaign, MenuScreen::Multiplayer};
         for (int i = 0; i < 3; ++i) {
@@ -962,12 +984,22 @@ void Menus::render(Renderer& r, TextureManager& tex, Text& text, float now) {
             float tx = W * (0.04f + i * 0.31f), ty = H * 0.43f;
             bool active = (i == selected_);
             bool locked = (i == 1);
+            bool hovered = (i == hoverTile_);
             r.drawRect2D(tx, ty, tw, th, active ? Color(0.12f,0.17f,0.10f,0.90f) : Color(0.04f,0.05f,0.05f,0.78f));
-            r.drawRectOutline2D(tx, ty, tw, th, active ? lime : Color(0.6f,0.65f,0.6f,0.55f), active ? 2*s : 1*s);
-            if (icons[i]) r.drawImage2D(tx + tw*0.5f - 46*s, ty + 18*s, 92*s, 92*s, icons[i],
-                                        locked ? Color(0.35f,0.35f,0.35f,1) : Color(1,1,1,1));
-            text.drawCentered(r, tx + tw*0.5f, ty + th - 58*s, titles[i], 19*s, active ? white : Color(0.75f,0.78f,0.78f));
-            if (locked) text.drawCentered(r, tx + tw*0.5f, ty + th - 30*s, "ЗАБЛОКИРОВАНА", 14*s, Color(0.85f,0.30f,0.25f));
+            if (tileArt_[i]) {
+                const unsigned tex = (hovered || !tileGray_[i]) ? tileArt_[i] : tileGray_[i];
+                r.drawImageUV2D(tx, ty, tw, th, tex, 0.0f, 0.0f, 1.0f, 1.0f,
+                                locked ? Color(0.62f,0.64f,0.66f,1.0f) : Color(1,1,1,1));
+                // Darken the frame a touch (less on hover) and add a footer band so the
+                // title always reads over the picture.
+                r.drawRect2D(tx, ty, tw, th, Color(0.0f,0.0f,0.0f, hovered ? 0.10f : 0.22f));
+                r.drawGradient2D(tx, ty + th - 56*s, tw, 56*s, Color(0.0f,0.0f,0.0f,0.0f), Color(0.0f,0.0f,0.0f,0.72f));
+            }
+            r.drawRectOutline2D(tx, ty, tw, th, active ? lime : (hovered ? Color(0.85f,0.9f,0.85f,0.85f) : Color(0.6f,0.65f,0.6f,0.55f)),
+                                active || hovered ? 2*s : 1*s);
+            text.drawCentered(r, tx + tw*0.5f, ty + th - 40*s, titles[i], 19*s,
+                              active || hovered ? white : Color(0.75f,0.78f,0.78f));
+            if (locked) text.drawCentered(r, tx + tw*0.5f, ty + th - 20*s, "ЗАБЛОКИРОВАНА", 12*s, Color(0.85f,0.30f,0.25f));
         }
         // Description bar
         r.drawRect2D(W*0.22f, H*0.77f, W*0.56f, 66*s, Color(0.02f,0.03f,0.03f,0.82f));

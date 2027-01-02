@@ -37,6 +37,9 @@ public:
     bool init(const std::string& dataDir);
     unsigned load(const std::string& name);       // e.g. "tex/concrete.etx"
     unsigned loadPNG(const std::string& path);    // dev helper: load .png directly
+    // Greyscale copy of an already-loaded texture (same size, Rec. 709 luma, alpha kept):
+    // the menus draw the colour art only under the cursor and this copy the rest of the time.
+    unsigned grayscaleCopy(unsigned id);
     unsigned get(const std::string& name);
     const Texture* info(unsigned id) const;   // id 0 = no texture, returns nullptr
     std::vector<std::string> list() const;
