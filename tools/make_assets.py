@@ -547,6 +547,7 @@ def _catalog():
     c['amb_forest'] = lambda: _amb_forest(253)
     c['amb_crickets'] = lambda: _amb_forest(254)
     c['amb_plane'] = lambda: _amb_forest(255)
+    c['amb_desert'] = lambda: _amb_desert(256)
     c['body_fall'] = lambda: _mech(254, [('thud', 0.00, 0.9, 110.0, 55.0, 0.30, 0.060, 0.004),
                                           ('grain', 0.02, 0.4, 0.30, 12, 7.0, 500.0, 2200.0, 0.4),
                                           ('slide', 0.00, 0.4, 0.22, 400.0, 1400.0, 0.030, 0.080)])
@@ -761,6 +762,32 @@ def _amb_forest(seed):
         e = _env(m, 0.004, 0.02)
         _mix(out, _mul(s, e), rnd.uniform(0.05, 0.12), int(rnd.uniform(0.2, 2.7) * SR))
     return _finalize(_fade_edges(out, SR, 0.25, 0.25), peak=0.35)
+
+def _amb_desert(seed):
+    """Hot desert town bed: dry breeze, a long dusty gust, thin far-off murmur."""
+    rnd = random.Random(seed)
+    n = int(3.0 * SR)
+    out = [0.0] * n
+    # dry low wind
+    w = _bp(_white(n, rnd), 260.0, 0.65, 760.0)
+    mod = [0.50 + 0.28 * math.sin(2 * math.pi * i / (2.6 * SR)) + 0.18 * math.sin(2 * math.pi * i / (0.83 * SR) + 0.9) for i in range(n)]
+    _mix(out, _mul(w, mod), 0.85)
+    # dusty gust: a band-limited swell sweeping through the loop
+    g = _bp(_white(n, rnd), 1200.0, 1.3, 2100.0)
+    gm = [max(0.0, math.sin(2 * math.pi * (i / (3.0 * SR)) - 0.4)) ** 3 for i in range(n)]
+    _mix(out, _mul(g, gm), 0.42)
+    # thin high air
+    _mix(out, _mul(_lp(_hp(_white(n, rnd), 2600.0), 6000.0), [0.25 + 0.12 * math.sin(2 * math.pi * i / (0.61 * SR)) for i in range(n)]), 0.20)
+    # distant town murmur: low, slow, almost no rhythm (no traffic wash like the city bed)
+    _mix(out, _lp(_pink(n, rnd), 180.0), 0.30)
+    # two far calls (goat/bird-ish chirps) so the bed is not purely noise
+    for k in range(2):
+        m = int(0.11 * SR)
+        f0 = rnd.uniform(900.0, 1500.0)
+        s = _sine((f0, f0 * rnd.uniform(0.75, 1.25)), m)
+        e = _env(m, 0.01, 0.03)
+        _mix(out, _mul(s, e), 0.05, int(rnd.uniform(0.3, 2.4) * SR))
+    return _finalize(_fade_edges(out, SR, 0.30, 0.30), peak=0.34)
 
 _CATALOG_CACHE = {}
 
@@ -1119,6 +1146,302 @@ def soldier_model():
     tris += mg.bevel_box((0.11, 0.045, 0.03), (0.12, 0.09, 0.24), 0.02, (0.12, 0.12, 0.12))
     tris += mg.bevel_box((0.20, 1.20, -0.26), (0.06, 0.10, 0.62), 0.015, (0.20, 0.21, 0.23))   # rifle
     return make_emd([(tris, 'tex/metal.etx')])
+
+# ------------------------------------------------------------------ arab town kit (models)
+def palm_model(seed=1, height=7.2, lean=0.10):
+    """Date palm: banded curved trunk, a crown of alpha frond cards and a fruit cluster."""
+    rn = random.Random(seed)
+    trunk = []      # tex/palm_trunk.etx
+    fronds = []     # tex/foliage_palm.etx (alpha cards)
+    heart = []      # tex/foliage_palm.etx + solid shading (opaque core so the crown is dense)
+    segs = 7
+    px, pz = 0.0, 0.0
+    # the trunk leans along +X so a row of palms does not look stamped
+    dirx, dirz = math.cos(rn.uniform(0, 0.9)), math.sin(rn.uniform(0, 0.9)) * 0.4
+    pts = []
+    for i in range(segs + 1):
+        t = i / float(segs)
+        y = height * t
+        bend = lean * height * (t ** 1.7)
+        pts.append((px + dirx * bend, y, pz + dirz * bend))
+    for i in range(segs):
+        r0 = 0.30 - 0.15 * (i / float(segs))
+        r1 = 0.30 - 0.15 * ((i + 1) / float(segs))
+        trunk += mg.cyl(pts[i], pts[i + 1], r0, r1, 9, (1, 1, 1), 1.0, caps=(i == segs - 1))
+    # root flare
+    trunk += mg.cyl((pts[0][0], 0.0, pts[0][2]), (pts[0][0], 0.55, pts[0][2]), 0.44, 0.30, 9, (1, 1, 1), 1.0, caps=False)
+    top = pts[-1]
+    # crown: 9 fronds around the tip, each a card pitched out and drooping
+    nfr = 9
+    for k in range(nfr):
+        a = k / float(nfr) * math.tau + rn.uniform(-0.18, 0.18)
+        pitch = rn.uniform(0.55, 1.15)        # 0 = vertical card, higher = flatter
+        fl = rn.uniform(2.3, 3.0)
+        fh = rn.uniform(2.5, 3.3)
+        cx = top[0] + math.cos(a) * fl * 0.42
+        cy = top[1] + 0.30 + rn.uniform(-0.1, 0.5)
+        cz = top[2] + math.sin(a) * fl * 0.42
+        # a card is vertical in its local plane; pitch lays it outward along the frond
+        fronds += mg.card((cx, cy, cz), fl, fh, (0.94, 0.98, 0.86), yaw=math.pi * 0.5 - a, pitch=pitch)
+    # core: short upright fronds / crown heart so there is no hole over the trunk
+    for k in range(4):
+        a = k / 4.0 * math.tau + 0.4
+        heart += mg.card((top[0] + math.cos(a) * 0.22, top[1] + 0.95, top[2] + math.sin(a) * 0.22),
+                         1.7, 2.2, (0.80, 0.90, 0.72), yaw=math.pi * 0.5 - a, pitch=0.22)
+    # date cluster: a small lumpy sphere under the crown
+    heart_tex = mg.sphere((top[0] + dirx * 0.18, top[1] - 0.18, top[2] + dirz * 0.18), (0.30, 0.38, 0.30), 4, 7,
+                          (0.72, 0.44, 0.22), 1.0, jitter=0.14, seed=seed + 5)
+    return make_emd([(trunk, 'tex/palm_trunk.etx'),
+                     (heart_tex, 'tex/palm_trunk.etx'),
+                     (fronds, 'tex/foliage_palm.etx'),
+                     (heart, 'tex/foliage_palm_core.etx')])
+
+
+def dome_model(radius=4.4, height=3.4, drum=1.8, pinch=0.16, finial=True):
+    """Glazed zellige dome on a plastered drum: the mosque roof landmark."""
+    drum_tris = []
+    if drum > 0.0:
+        drum_tris += mg.cyl((0, 0, 0), (0, drum, 0), radius * 1.0, radius * 0.98, 22, (1, 1, 1), 1.0, caps=False)
+        # cornice ring + a small band of blind arcade slots
+        drum_tris += mg.cyl((0, drum - 0.20, 0), (0, drum + 0.04, 0), radius * 1.07, radius * 1.05, 22, (0.92, 0.92, 0.9), 1.0, caps=False)
+        drum_tris += mg.cyl((0, 0.0, 0), (0, 0.30, 0), radius * 1.05, radius * 1.03, 22, (0.88, 0.88, 0.86), 1.0, caps=False)
+    tri_dome = mg.dome((0, drum, 0), radius, height, segs=22, rings=9, color=(1, 1, 1), uvscale=1.0,
+                       pinch=pinch, mat=((0.30, 0.56, 0.70), 0.10))
+    parts = [(tri_dome, 'tex/zellige_dome.etx')]
+    if drum > 0.0:
+        parts.append((drum_tris, 'tex/stucco_white.etx'))
+    if finial:
+        gold = []
+        gold += mg.cyl((0, drum + height - 0.05, 0), (0, drum + height + 0.85, 0), 0.075, 0.03, 8, (1.0, 0.86, 0.42), 1.0)
+        gold += mg.sphere((0, drum + height + 0.30, 0), (0.20, 0.20, 0.20), 4, 8, (1.0, 0.88, 0.46))
+        gold += mg.sphere((0, drum + height + 0.98, 0), (0.13, 0.16, 0.13), 4, 8, (1.0, 0.90, 0.50))
+        parts.append((gold, 'tex/metal.etx'))
+    return make_emd(parts)
+
+
+def minaret_model(height=15.0, shaft_r=1.05, seed=5):
+    """Square-to-round minaret: plinth, banded shaft, balcony ring, lantern and a tiled cap."""
+    shaft = []
+    shaft += mg.bevel_box((0, 0.9, 0), (shaft_r * 2.6, 1.8, shaft_r * 2.6), 0.10, (0.94, 0.92, 0.88), 1.0)
+    # square shaft, then two round stages with string courses between them
+    shaft += mg.bevel_box((0, 1.8 + (height * 0.42) * 0.5, 0), (shaft_r * 2.0, height * 0.42, shaft_r * 2.0),
+                          0.08, (1, 1, 1), 1.0)
+    y1 = 1.8 + height * 0.42
+    for yy in (y1, y1 + height * 0.22, y1 + height * 0.44):
+        shaft += mg.cyl((0, yy - 0.10, 0), (0, yy + 0.10, 0), shaft_r * 1.12, shaft_r * 1.12, 14, (0.94, 0.94, 0.92), 1.0)
+    shaft += mg.cyl((0, y1, 0), (0, y1 + height * 0.22, 0), shaft_r * 0.92, shaft_r * 0.88, 14, (1, 1, 1), 1.0, caps=False)
+    shaft += mg.cyl((0, y1 + height * 0.22, 0), (0, y1 + height * 0.44, 0), shaft_r * 0.84, shaft_r * 0.80, 14, (1, 1, 1), 1.0, caps=False)
+    # balcony: corbelled ring with a rail of posts
+    yb = y1 + height * 0.44
+    shaft += mg.cyl((0, yb, 0), (0, yb + 0.22, 0), shaft_r * 1.55, shaft_r * 1.50, 16, (0.90, 0.88, 0.84), 1.0)
+    for k in range(12):
+        a = k / 12.0 * math.tau
+        bx = math.cos(a) * shaft_r * 1.42
+        bz = math.sin(a) * shaft_r * 1.42
+        shaft += mg.cyl((bx, yb + 0.22, bz), (bx, yb + 0.95, bz), 0.055, 0.05, 5, (0.92, 0.90, 0.86), 1.0)
+    shaft += mg.cyl((0, yb + 0.95, 0), (0, yb + 1.06, 0), shaft_r * 1.50, shaft_r * 1.50, 16, (0.92, 0.90, 0.86), 1.0)
+    # lantern stage above the balcony
+    yl = yb + 1.06
+    shaft += mg.cyl((0, yl, 0), (0, yl + height * 0.16, 0), shaft_r * 0.78, shaft_r * 0.72, 14, (0.96, 0.94, 0.90), 1.0, caps=False)
+    shaft += mg.cyl((0, yl + height * 0.16, 0), (0, yl + height * 0.16 + 0.16, 0), shaft_r * 0.92, shaft_r * 0.92, 14, (0.90, 0.88, 0.84), 1.0)
+    cap_y = yl + height * 0.16 + 0.16
+    cap = mg.dome((0, cap_y, 0), shaft_r * 0.80, shaft_r * 1.30, segs=14, rings=7, color=(1, 1, 1), uvscale=1.0, pinch=0.30)
+    fin = mg.cyl((0, cap_y + shaft_r * 1.30 - 0.05, 0), (0, cap_y + shaft_r * 1.30 + 1.1, 0), 0.06, 0.025, 6, (1.0, 0.86, 0.44), 1.0)
+    fin += mg.sphere((0, cap_y + shaft_r * 1.30 + 0.55, 0), (0.17, 0.17, 0.17), 4, 7, (1.0, 0.88, 0.46))
+    return make_emd([(shaft, 'tex/stucco_white.etx'), (cap, 'tex/zellige_dome.etx'), (fin, 'tex/metal.etx')])
+
+
+def arch_model(span=4.2, height=4.4, depth=0.8, wall_h=2.2, tex='tex/stucco_sand.etx'):
+    """Freestanding gateway arch: two piers, a round-topped arch ring and a stepped keystone.
+
+    Built from solid boxes and wedge blocks around the arc (no concave extrusion cap), so
+    the arch is watertight from both sides and collides as real geometry.
+    """
+    hw = span * 0.5
+    inner = hw * 0.62
+    pier_w = hw - inner
+    tris = []
+    for sx in (-1, 1):
+        tris += mg.bevel_box((sx * (inner + pier_w * 0.5), wall_h * 0.5, 0), (pier_w, wall_h, depth),
+                             0.05, (1, 1, 1), 1.0)
+    # arch ring: wedge blocks around the semicircle from the right springing to the left
+    n = 9
+    radius = inner
+    cy = wall_h
+    for k in range(n):
+        a = math.pi * (k + 0.5) / n
+        bx = math.cos(a) * radius
+        by = cy + math.sin(a) * radius
+        seg_len = (math.pi * radius / n) * 1.08
+        blk = mg.bevel_box((0, 0, 0), (seg_len, radius * 0.36, depth), 0.04, (1, 1, 1), 1.0)
+        tris += mg.transform(blk, translate=(bx, by, 0), rot_z=a - math.pi * 0.5)
+    # spandrel fill above the arch ring shoulders (two blocks up to `height`)
+    sh_top = wall_h + radius * 0.36 + radius * 0.36
+    if height > sh_top:
+        for sx in (-1, 1):
+            fill_h = height - (sh_top - 0.4)
+            tris += mg.bevel_box((sx * (inner * 0.94), sh_top - 0.4 + fill_h * 0.5, 0),
+                                 (pier_w * 1.25, fill_h, depth * 0.98), 0.04, (0.98, 0.98, 0.96), 1.0)
+    # stepped architrave, base plinth and keystone
+    trim = []
+    trim += mg.bevel_box((0, wall_h + radius + radius * 0.18, 0), (span * 0.90, 0.26, depth * 1.14), 0.05, (0.94, 0.93, 0.90), 1.0)
+    trim += mg.bevel_box((0, 0.06, 0), (span * 1.04, 0.12, depth * 1.18), 0.03, (0.86, 0.84, 0.80), 1.0)
+    for sx in (-1, 1):
+        trim += mg.bevel_box((sx * (hw - 0.09), wall_h * 0.5, 0), (0.20, wall_h, depth * 1.10), 0.04, (0.95, 0.94, 0.91), 1.0)
+    trim += mg.bevel_box((0, wall_h + radius + radius * 0.06, 0), (0.36, 0.56, depth * 1.16), 0.05, (0.97, 0.96, 0.92), 1.0)
+    return make_emd([(tris, tex), (trim, 'tex/stucco_white.etx')])
+
+
+def satellite_dish_model(radius=0.62):
+    """Rooftop satellite dish on a short mast: concave bowl, LNB arm, mount bracket."""
+    bowl = []
+    # dish: a shallow dome facing up-and-forward (tilted 35 degrees), built in local Z then rotated
+    prof_pts = []
+    rings = 5
+    for k in range(rings + 1):
+        t = k / float(rings)
+        r = radius * t
+        z = -radius * 0.34 * (t ** 1.8)
+        prof_pts.append((r, z))
+    dish = []
+    segs = 14
+    # revolve around Z using cyl rings between consecutive profile points (thin shell)
+    for k in range(rings):
+        r0, z0 = prof_pts[k]; r1, z1 = prof_pts[k + 1]
+        dish += mg.cyl((0, 0, z0), (0, 0, z1), r0 if r0 > 1e-4 else 0.005, r1, segs, (0.96, 0.96, 0.94), 1.0, caps=False)
+        # back side (slightly lighter/beige) so the dish reads from behind too
+        dish += mg.cyl((0, 0, z1 - 0.03), (0, 0, z0 - 0.03), r1, r0 if r0 > 1e-4 else 0.005, segs, (0.74, 0.72, 0.66), 1.0, caps=False)
+    dish += mg.cyl((0, 0, prof_pts[-1][1]), (0, 0, prof_pts[-1][1] + 0.05), radius, radius, segs, (0.90, 0.90, 0.88), 1.0, caps=True)
+    bowl += mg.transform(dish, translate=(0, radius * 0.95, 0.10), rot_x=math.radians(52.0))
+    # feed arm and LNB
+    bowl += mg.cyl((0, radius * 1.0, 0.05), (0, radius * 1.55, radius * 0.30), 0.035, 0.028, 6, (0.72, 0.72, 0.72), 1.0)
+    bowl += mg.cyl((0, radius * 1.55, radius * 0.30), (0, radius * 1.62, radius * 0.42), 0.09, 0.07, 8, (0.55, 0.56, 0.58), 1.0)
+    # mast + wall bracket
+    mast = mg.cyl((0, 0, 0), (0, radius * 0.95, 0), 0.055, 0.045, 8, (0.62, 0.63, 0.64), 1.0)
+    mast += mg.bevel_box((0, 0.06, 0), (0.34, 0.10, 0.26), 0.02, (0.56, 0.57, 0.58), 1.0)
+    mast += mg.bevel_box((0, radius * 0.55, 0.02), (0.10, 0.30, 0.22), 0.02, (0.58, 0.59, 0.60), 1.0)
+    return make_emd([(bowl, 'tex/light_metal.etx'), (mast, 'tex/metal.etx')])
+
+
+def antenna_mast_model(height=4.2):
+    """Roof TV aerial: slim mast with a yagi boom and four cross elements."""
+    metal = mg.cyl((0, 0, 0), (0, height, 0), 0.045, 0.030, 8, (0.60, 0.61, 0.62), 1.0)
+    metal += mg.bevel_box((0, 0.05, 0), (0.26, 0.08, 0.20), 0.02, (0.55, 0.56, 0.57), 1.0)
+    # yagi boom near the top
+    by = height - 0.55
+    metal += mg.cyl((0.0, by, -0.75), (0.0, by, 0.85), 0.022, 0.022, 6, (0.64, 0.65, 0.66), 1.0)
+    for k in range(5):
+        zz = -0.70 + k * 0.36
+        ln = 0.80 - k * 0.07
+        metal += mg.cyl((-ln * 0.5, by, zz), (ln * 0.5, by, zz), 0.014, 0.014, 5, (0.68, 0.69, 0.70), 1.0)
+    # guy stub / second dipole
+    metal += mg.cyl((0, height, 0), (0, height + 0.9, 0), 0.014, 0.010, 5, (0.66, 0.67, 0.68), 1.0)
+    return make_emd([(metal, 'tex/light_metal.etx')])
+
+
+def utility_pole_model(height=8.4):
+    """Wooden/concrete utility pole with two crossarms, insulators and a sagging cable span."""
+    wood = mg.cyl((0, 0, 0), (0, height, 0), 0.17, 0.11, 9, (1, 1, 1), 1.0)
+    wood += mg.cyl((0, 0, 0), (0, 0.45, 0), 0.22, 0.17, 9, (1, 1, 1), 1.0, caps=False)
+    for yy, w in ((height - 0.55, 1.9), (height - 1.35, 1.5)):
+        wood += mg.bevel_box((0, height - (height - yy), 0), (w, 0.11, 0.11), 0.02, (0.86, 0.84, 0.80), 1.0)
+    # cable: a catenary between the insulators of this pole and the next one (5 m span along X)
+    cable = []
+    for sx in (-0.85, -0.45, 0.45, 0.85):
+        y0 = height - 0.50
+        prev = (sx, y0 + 0.20, 0.0)
+        for k in range(1, 9):
+            t = k / 8.0
+            x = sx + 5.2 * t
+            sag = 0.85 * (4.0 * t * (1.0 - t))
+            cur = (x, y0 + 0.20 - sag, 0.0)
+            cable += mg.cyl(prev, cur, 0.018, 0.018, 4, (0.10, 0.10, 0.11), 1.0, caps=False)
+            prev = cur
+    ins = []
+    for sx in (-0.85, -0.45, 0.45, 0.85):
+        ins += mg.cyl((sx, height - 0.49, 0), (sx, height - 0.30, 0), 0.055, 0.045, 6, (0.72, 0.78, 0.74), 1.0)
+    return make_emd([(wood, 'tex/wood.etx'), (cable, 'tex/light_metal.etx'), (ins, 'tex/glass_dark.etx')])
+
+
+def ac_unit_model():
+    """Rooftop/wall air-conditioner box with a fan grille and a drip tray."""
+    body = mg.bevel_box((0, 0.34, 0), (1.05, 0.66, 0.40), 0.05, (0.90, 0.90, 0.88), 1.0)
+    fan = []
+    for k in range(4):
+        fan += mg.cyl((0.18, 0.34, 0.19), (0.18, 0.34, 0.22), 0.26 - k * 0.05, 0.26 - k * 0.05, 12, (0.30, 0.32, 0.34), 1.0, caps=False)
+    fan += mg.cyl((-0.32, 0.16, 0.0), (-0.32, 0.52, 0.0), 0.03, 0.03, 6, (0.5, 0.5, 0.5), 1.0)
+    drip = mg.bevel_box((0, 0.03, 0), (1.08, 0.06, 0.44), 0.02, (0.74, 0.74, 0.72), 1.0)
+    return make_emd([(body, 'tex/light_metal.etx'), (fan, 'tex/metal.etx'), (drip, 'tex/metal.etx')])
+
+
+def jeep_model(seed=3):
+    """Desert pickup/jeep: sand-lacquered body, canvas top frame, roof rack, spare wheel."""
+    body = []
+    glass = []
+    wheels = []
+    dark = []
+    # chassis + bonnet + cab
+    body += mg.bevel_box((0, 0.78, 0.0), (1.86, 0.62, 4.20), 0.12, (1, 1, 1), 0.6, taper=0.02)
+    body += mg.bevel_box((0, 0.98, 1.55), (1.72, 0.34, 1.10), 0.10, (1, 1, 1), 0.6, taper=0.06)     # bonnet
+    body += mg.bevel_box((0, 1.44, 0.20), (1.66, 0.78, 1.86), 0.10, (1, 1, 1), 0.6, taper=0.05)     # cab
+    body += mg.bevel_box((0, 1.18, -1.42), (1.78, 0.50, 1.30), 0.08, (0.94, 0.94, 0.94), 0.6)       # bed
+    body += mg.bevel_box((0, 1.62, -0.52), (1.58, 0.68, 0.08), 0.02, (0.99, 0.94, 0.80), 0.6)       # roll bar hoop
+    body += mg.bevel_box((0, 0.42, -2.12), (1.90, 0.24, 0.16), 0.05, (0.40, 0.40, 0.38), 1.0)       # rear bumper
+    body += mg.bevel_box((0, 0.42, 2.12), (1.90, 0.24, 0.16), 0.05, (0.40, 0.40, 0.38), 1.0)        # front bumper
+    body += mg.bevel_box((0, 0.86, 2.10), (1.40, 0.22, 0.06), 0.03, (0.24, 0.24, 0.24), 1.0)        # grille
+    # windows
+    glass += mg.bevel_box((0, 1.48, 1.13), (1.48, 0.52, 0.08), 0.02, (0.10, 0.12, 0.14), 1.0)
+    glass += mg.bevel_box((0, 1.48, -0.74), (1.44, 0.46, 0.08), 0.02, (0.10, 0.12, 0.14), 1.0)
+    for sx in (-1, 1):
+        glass += mg.bevel_box((sx * 0.835, 1.48, 0.20), (0.05, 0.46, 1.60), 0.02, (0.10, 0.12, 0.14), 1.0)
+    # wheels (knobbly tyres + steel hubs)
+    for sx in (-1, 1):
+        for wz in (-1.42, 1.38):
+            wheels += mg.cyl((sx * 0.72, 0.40, wz), (sx * 1.02, 0.40, wz), 0.40, 0.40, 14, (1, 1, 1), 1.0)
+            wheels += mg.cyl((sx * 1.02, 0.40, wz), (sx * 1.05, 0.40, wz), 0.22, 0.22, 10, (0.72, 0.70, 0.62), 1.0)
+    # spare wheel on the tailgate
+    wheels += mg.cyl((0, 1.10, -2.0), (0, 1.10, -2.20), 0.36, 0.36, 12, (1, 1, 1), 1.0)
+    # roof rack + jerry can + sand ladders (dressing that says 'desert')
+    dark += mg.bevel_box((0, 1.94, -0.30), (1.50, 0.08, 1.30), 0.03, (0.36, 0.36, 0.34), 1.0)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            dark += mg.bevel_box((sx * 0.70, 1.84, -0.30 + sz * 0.60), (0.07, 0.24, 0.07), 0.02, (0.36, 0.36, 0.34), 1.0)
+    dark += mg.bevel_box((-0.42, 1.72, -1.42), (0.42, 0.50, 0.30), 0.04, (0.58, 0.48, 0.26), 1.0)    # jerry can
+    dark += mg.bevel_box((0.40, 1.42, -1.40), (0.70, 0.08, 1.20), 0.03, (0.66, 0.58, 0.42), 1.0)     # sand ladder
+    # lamps
+    lamps = []
+    for sx in (-1, 1):
+        lamps += mg.cyl((sx * 0.62, 0.96, 2.12), (sx * 0.62, 0.96, 2.19), 0.14, 0.14, 10, (1.0, 0.94, 0.76), 1.0)
+        lamps += mg.bevel_box((sx * 0.74, 1.02, -2.06), (0.18, 0.20, 0.06), 0.02, (0.78, 0.16, 0.12), 1.0)
+    return make_emd([(body, 'tex/car_paint_sand.etx'), (glass, 'tex/glass_dark.etx'),
+                     (wheels, 'tex/rubber_dark.etx'), (dark, 'tex/metal.etx'),
+                     (lamps, 'tex/metal.etx')])
+
+
+def pallet_model():
+    """Wooden shipping pallet with a strapped crate and a coiled rope on top."""
+    wood = []
+    for sz in (-0.52, 0.0, 0.52):
+        wood += mg.bevel_box((0, 0.07, sz), (1.24, 0.06, 0.14), 0.012, (1, 1, 1), 1.0)
+    for sx in (-0.52, 0.0, 0.52):
+        wood += mg.bevel_box((sx, 0.10, 0), (0.14, 0.08, 1.10), 0.012, (1, 1, 1), 1.0)
+    for sx in (-0.50, -0.17, 0.17, 0.50):
+        wood += mg.bevel_box((sx, 0.155, 0), (0.18, 0.035, 1.20), 0.01, (0.94, 0.94, 0.94), 1.0)
+    rope = mg.cyl((0.28, 0.21, 0.22), (0.28, 0.30, 0.22), 0.20, 0.16, 12, (0.84, 0.74, 0.50), 1.0)
+    rope += mg.cyl((0.28, 0.30, 0.22), (0.28, 0.38, 0.22), 0.15, 0.10, 12, (0.86, 0.76, 0.52), 1.0)
+    return make_emd([(wood, 'tex/wood_planks.etx'), (rope, 'tex/canvas.etx')])
+
+
+def crate_stack_model():
+    """Three stacked shipping crates of different sizes with corner irons."""
+    tris = []
+    tris += mg.bevel_box((0, 0.42, 0), (1.10, 0.84, 1.10), 0.04, (1, 1, 1), 1.0)
+    tris += mg.bevel_box((0.06, 1.16, -0.05), (0.92, 0.64, 0.92), 0.04, (0.92, 0.92, 0.92), 1.0)
+    tris += mg.bevel_box((-0.12, 1.66, 0.10), (0.66, 0.42, 0.70), 0.03, (0.86, 0.86, 0.86), 1.0)
+    for (sx, sy, sz) in ((-0.52, 0.42, 0.52), (0.52, 0.42, -0.52), (-0.42, 1.16, -0.42), (0.42, 1.16, 0.42)):
+        tris += mg.bevel_box((sx, sy, sz), (0.10, 0.50, 0.10), 0.02, (0.42, 0.44, 0.46), 1.0)
+    return make_emd([(tris, 'tex/crate.etx')])
+
 
 # ------------------------------------------------------------------ foliage & world prop models
 def tree_conifer_model(seed=1, height=6.4):
@@ -1618,6 +1941,10 @@ def level_bounds(boxes, pad=0.0):
         # Distant backdrop (skyline towers, mountains, terrain aprons) is non-solid scenery
         # that sits far outside the play area - it must not stretch the playable bounds.
         if pos[1] - size[1] * 0.5 > 30.0 or max(size[0], size[2]) > 140.0: continue
+        # Slim tall items (utility poles, lamp posts, minaret tops, awnings on poles) are
+        # not part of the playable footprint: they would push the level bounds out by the
+        # length of a sagging cable span.
+        if size[1] > 6.0 and max(size[0], size[2]) < 2.5: continue
         mnx = min(mnx, pos[0] - size[0] * 0.5); mxx = max(mxx, pos[0] + size[0] * 0.5)
         mnz = min(mnz, pos[2] - size[2] * 0.5); mxz = max(mxz, pos[2] + size[2] * 0.5)
         mxy = max(mxy, pos[1] + size[1] * 0.5)
@@ -2222,6 +2549,605 @@ def level_winter_base():
     boxes, props, wps, spawns, targets = wrap_level(boxes, props, [], spawns, [], ((-60.0, -50.0, -60.0), (60.0, 260.0, 60.0)))
     return boxes, props, wps, spawns, targets, ter
 
+# ------------------------------------------------------------------ arab town level
+def terrain_dune_none():
+    return None
+
+
+def level_arab_town():
+    """Arab old town: the biggest level in the game and the survival playground.
+
+    Layout (x east+, z south+; the playable square is 132 x 132 m):
+      * Great mosque (NW) with a zellige dome, two small domes and a minaret; enterable hall
+        with piers, a kilim floor and a painted mihrab.
+      * Covered bazaar (N) with an arcade portal, market stalls and two roof domes.
+      * Two-storey pharmacy/shop block and the rose-pink fort house (NE/E) — both enterable.
+      * Central plaza + paved courtyard with a fountain, palms, a parked jeep and market
+        props; a second sand courtyard (SW) with a well.
+      * Long narrow east lane (4 m) between the courtyard and the east blocks.
+      * Cafe with a green canvas awning over a terrace (SE) and a garage with an open front
+        (S) housing a desert pickup.
+      * A sunken concrete canal/ditch (2 m deep) crossing the south side, crossed by a stone
+        bridge and a plank bridge, with a staircase down at the east end, and a dark service
+        tunnel that runs from the canal back under the shops to a stairwell in the SW courtyard.
+      * A ring of non-enterable town houses closes the skyline; dunes + far town silhouettes
+        fill the horizon outside the invisible boundary walls.
+    Four player spawns are spread across the map for the coop survival mode.
+    """
+    boxes = []
+    props = []
+
+    # ---- small construction helpers -------------------------------------------------
+    def slab(x, z, w, d, y0, y1, tex, color=(0.86, 0.84, 0.80), top='', mat=0, yaw=0.0, solid=1):
+        boxes.append(wall(x, (y0 + y1) * 0.5, z, w, y1 - y0, d, tex, color, mat, solid, True, yaw, top))
+
+    def deco_box(x, y, z, sx, sy, sz, tex, color=(0.9, 0.88, 0.84), yaw=0.0):
+        boxes.append(deco(x, y, z, sx, sy, sz, tex, color, yaw))
+
+    def add_house(bx, bz, w, d, h, fac_tex, wall_tex, color, doors=(), roof_tex='tex/roof_flat.etx',
+                  floor_tex='tex/ground_tiles.etx', floor_y=0.12, roof_col=(0.92, 0.88, 0.80),
+                  parapet=True, teeth=False, roof_slab=True, thick=0.5, partitions=(), tint_top=0.95):
+        """One enterable building: perimeter walls with door gaps (+lintels), interior floor,
+        roof slab with an optional crenellated parapet and interior partition walls.
+
+        doors: list of (side, at, width, height) where side in 'n','s','e','w' and `at` is
+        the coordinate along that side where the opening is centred.
+        partitions: list of (axis, at, from, to, gap_at, gap_w) interior partition walls.
+        """
+        x0, x1 = bx - w * 0.5, bx + w * 0.5
+        z0, z1 = bz - d * 0.5, bz + d * 0.5
+        by_side = {'n': [], 's': [], 'e': [], 'w': []}
+        for dd in doors:
+            by_side[dd[0]].append(dd)
+        def hwall(side):
+            """Horizontal (X-running) wall on the north ('n') or south ('s') side."""
+            z = z0 + thick * 0.5 if side == 'n' else z1 - thick * 0.5
+            segs = [(x0, x1)]
+            for (_s, at, dw, dh) in by_side[side]:
+                new = []
+                for (a, b) in segs:
+                    dl, dr = at - dw * 0.5, at + dw * 0.5
+                    if dr <= a or dl >= b:
+                        new.append((a, b)); continue
+                    if dl - a > 0.05: new.append((a, dl))
+                    if b - dr > 0.05: new.append((dr, b))
+                    # lintel over the opening
+                    slab(at, z, dw, thick, dh, h, wall_tex, color)
+                segs = new
+            for (a, b) in segs:
+                slab((a + b) * 0.5, z, b - a, thick, 0.0, h, fac_tex, color)
+        def vwall(side):
+            """Vertical (Z-running) wall on the west ('w') or east ('e') side."""
+            x = x0 + thick * 0.5 if side == 'w' else x1 - thick * 0.5
+            segs = [(z0 + thick, z1 - thick)]
+            for (_s, at, dw, dh) in by_side[side]:
+                new = []
+                for (a, b) in segs:
+                    dl, dr = at - dw * 0.5, at + dw * 0.5
+                    if dr <= a or dl >= b:
+                        new.append((a, b)); continue
+                    if dl - a > 0.05: new.append((a, dl))
+                    if b - dr > 0.05: new.append((dr, b))
+                    slab(x, at, thick, dw, dh, h, wall_tex, color)
+                segs = new
+            for (a, b) in segs:
+                slab(x, (a + b) * 0.5, thick, b - a, 0.0, h, fac_tex, color)
+        hwall('n'); hwall('s'); vwall('w'); vwall('e')
+        # interior floor (top at floor_y)
+        slab(bx, bz, w - 2 * thick + 0.02, d - 2 * thick + 0.02, 0.0, floor_y, floor_tex,
+             (0.86, 0.82, 0.74), top=floor_tex)
+        # interior partitions with a doorway gap
+        for (axis, at, fa, fb, gap_at, gap_w) in partitions:
+            if axis == 'x':           # wall running along Z at x = at
+                segs = [(fa, fb)]
+                for (a, b) in segs:
+                    dl, dr = gap_at - gap_w * 0.5, gap_at + gap_w * 0.5
+                    if dl > a + 0.05: slab(at, (a + dl) * 0.5, 0.35, dl - a, floor_y, h - 0.35, wall_tex, color)
+                    if b > dr + 0.05: slab(at, (dr + b) * 0.5, 0.35, b - dr, floor_y, h - 0.35, wall_tex, color)
+                    slab(at, gap_at, 0.35, gap_w, 2.25, h - 0.35, wall_tex, color)
+            else:                     # wall running along X at z = at
+                dl, dr = gap_at - gap_w * 0.5, gap_at + gap_w * 0.5
+                if dl > fa + 0.05: slab((fa + dl) * 0.5, at, dl - fa, 0.35, floor_y, h - 0.35, wall_tex, color)
+                if fb > dr + 0.05: slab((dr + fb) * 0.5, at, fb - dr, 0.35, floor_y, h - 0.35, wall_tex, color)
+                slab(gap_at, at, gap_w, 0.35, 2.25, h - 0.35, wall_tex, color)
+        # roof slab: top face carries the roof material
+        if roof_slab:
+            ry1 = h + 0.08
+            slab(bx, bz, w + 0.3, d + 0.3, h - 0.28, ry1, roof_tex, roof_col, top=roof_tex)
+        ry = (h + 0.08) if roof_slab else h
+        if parapet:
+            ph = 0.78
+            pw = 0.34
+            slab(bx, z0 - 0.02, w + 0.34, pw, ry, ry + ph, wall_tex, color)
+            slab(bx, z1 + 0.02, w + 0.34, pw, ry, ry + ph, wall_tex, color)
+            slab(x0 - 0.02, bz, pw, d + 0.34, ry, ry + ph, wall_tex, color)
+            slab(x1 + 0.02, bz, pw, d + 0.34, ry, ry + ph, wall_tex, color)
+            if teeth:
+                step = 1.35
+                n = int(w / step)
+                for i in range(n + 1):
+                    tx = x0 + (w * i / max(1, n))
+                    slab(tx, z0 - 0.02, 0.55, pw + 0.04, ry + ph, ry + ph + 0.42, wall_tex, color)
+                    slab(tx, z1 + 0.02, 0.55, pw + 0.04, ry + ph, ry + ph + 0.42, wall_tex, color)
+                n = int(d / step)
+                for i in range(n + 1):
+                    tz = z0 + (d * i / max(1, n))
+                    slab(x0 - 0.02, tz, pw + 0.04, 0.55, ry + ph, ry + ph + 0.42, wall_tex, color)
+                    slab(x1 + 0.02, tz, pw + 0.04, 0.55, ry + ph, ry + ph + 0.42, wall_tex, color)
+        return dict(x0=x0, x1=x1, z0=z0, z1=z1, roof=ry, h=h)
+
+    SAND = (0.96, 0.90, 0.78)
+    WHT = (0.97, 0.95, 0.90)
+    ROSE = (0.98, 0.93, 0.88)
+    DARK_C = (0.52, 0.50, 0.47)
+    STONE = (0.88, 0.85, 0.78)
+    T_FAC = 'tex/facade_arab_sand.etx'
+    T_FACW = 'tex/facade_arab_white.etx'
+    T_FACR = 'tex/facade_arab_rose.etx'
+    T_ST = 'tex/stucco_sand.etx'
+    T_STW = 'tex/stucco_white.etx'
+
+    # ---- ground: sand base cut around the sunken canal and the service tunnel ---------
+    # (x [-66..66], z [-66..66]; the canal corridor is z 11..15, the tunnel runs under
+    #  courtyard B between x -28 and -8)
+    boxes.append(wall(0.0, -0.25, -27.5, 132.0, 0.5, 77.0, 'tex/sand_street.etx', (0.94, 0.88, 0.76), 0, 1, True, 0.0, ''))
+    boxes.append(wall(0.0, -0.25, 40.5, 132.0, 0.5, 51.0, 'tex/sand_street.etx', (0.94, 0.88, 0.76), 0, 1, True, 0.0, ''))
+    boxes.append(wall(-47.0, -0.25, 13.0, 38.0, 0.5, 4.0, 'tex/sand_street.etx', (0.94, 0.88, 0.76), 0, 1, True, 0.0, ''))
+    boxes.append(wall(59.0, -0.25, 13.0, 14.0, 0.5, 4.0, 'tex/sand_street.etx', (0.94, 0.88, 0.76), 0, 1, True, 0.0, ''))
+
+    # ---- paved areas (thin slabs, slightly proud of the sand) -------------------------
+    TILES = 'tex/ground_tiles.etx'
+    # central plaza x[-8..8] z[-8..10]
+    slab(0, 1.0, 16.0, 18.0, 0.0, 0.07, TILES, (0.92, 0.88, 0.80))
+    # east courtyard x[8..26] z[-8..10]
+    slab(17, 1.0, 18.0, 18.0, 0.0, 0.06, TILES, (0.90, 0.86, 0.78))
+    # market street x[-52..56] z[-12..-8]
+    slab(2, -10.0, 108.0, 4.0, 0.0, 0.04, 'tex/sand_street.etx', (0.90, 0.85, 0.74))
+    # south lane x[-24..34] z[30..34]
+    slab(5, 32.0, 58.0, 4.0, 0.0, 0.04, 'tex/sand_street.etx', (0.90, 0.85, 0.74))
+    # east lane x[26..30] z[-52..34]
+    slab(28, -9.0, 4.0, 86.0, 0.0, 0.05, 'tex/sand_street.etx', (0.88, 0.83, 0.72))
+    # west lane x[-38..-34] z[-12..10]
+    slab(-36, -1.0, 4.0, 22.0, 0.0, 0.04, 'tex/sand_street.etx', (0.88, 0.83, 0.72))
+    # mosque forecourt x[-56..-22] z[-28..-12]
+    slab(-39, -20.0, 34.0, 16.0, 0.0, 0.05, TILES, (0.92, 0.88, 0.80))
+    # bazaar apron x[-20..0] z[-34..-12]
+    slab(-10, -23.0, 20.0, 22.0, 0.0, 0.045, 'tex/sand_street.etx', (0.90, 0.85, 0.74))
+
+    # ---- courtyard B (SW): sand courtyard with the stairwell to the service tunnel -----
+    CBX0, CBX1, CBZ0, CBZ1 = -34.0, -12.0, 10.0, 30.0
+    CB_SLAB = (0.0, 0.06)
+    SHX0, SHX1, SHZ0, SHZ1 = -28.0, -24.0, 11.45, 14.55      # stairwell opening
+    # slab pieces around the stairwell opening
+    slab((CBX0 + CBX1) * 0.5, (CBZ0 + SHZ0) * 0.5 + 0.005, CBX1 - CBX0, SHZ0 - CBZ0, 0.0, 0.06, 'tex/sand_ground.etx', (0.93, 0.88, 0.78))
+    slab((CBX0 + CBX1) * 0.5, (SHZ1 + CBZ1) * 0.5, CBX1 - CBX0, CBZ1 - SHZ1, 0.0, 0.06, 'tex/sand_ground.etx', (0.93, 0.88, 0.78))
+    slab((CBX0 + SHX0) * 0.5, (SHZ0 + SHZ1) * 0.5, SHX0 - CBX0, SHZ1 - SHZ0, 0.0, 0.06, 'tex/sand_ground.etx', (0.93, 0.88, 0.78))
+    slab((SHX1 + CBX1) * 0.5, (SHZ0 + SHZ1) * 0.5, CBX1 - SHX1, SHZ1 - SHZ0, 0.0, 0.06, 'tex/sand_ground.etx', (0.93, 0.88, 0.78))
+    # low parapet around the stairwell so the drop is visible and guarded on three sides
+    slab(SHX0 - 0.1, (SHZ0 + SHZ1) * 0.5, 0.24, SHZ1 - SHZ0 + 0.5, 0.06, 0.62, T_ST, STONE)
+    slab(((SHX0 + SHX1) * 0.5) + ((SHX1 - SHX0) * 0.5) - 0.06, SHZ0 - 0.1, 0.24, 0.24, 0.06, 0.62, T_ST, STONE)
+
+    # ---- the sunken canal / service tunnel --------------------------------------------
+    TUN_Z0, TUN_Z1 = 11.45, 14.55       # inner width 3.1 m
+    TUN_FLOOR = -2.05
+    CAN_X0, CAN_X1 = -8.0, 52.0
+    # tunnel segment x[-28..-8]: floor, walls, ceiling ribs, dark concrete
+    slab(-18.0, (TUN_Z0 + TUN_Z1) * 0.5, 20.0, 3.3, TUN_FLOOR - 0.2, TUN_FLOOR, 'tex/asphalt_cracked.etx', (0.62, 0.60, 0.56))
+    slab(-18.0, TUN_Z0 - 0.16, 20.0, 0.32, TUN_FLOOR, 0.0, 'tex/concrete.etx', DARK_C)
+    slab(-18.0, TUN_Z1 + 0.16, 20.0, 0.32, TUN_FLOOR, 0.0, 'tex/concrete.etx', DARK_C)
+    for rx in (-25.0, -21.0, -17.0, -13.0, -9.0):
+        slab(rx, TUN_Z0 - 0.10, 0.34, 0.34, TUN_FLOOR, 0.0, 'tex/concrete.etx', (0.46, 0.44, 0.41))   # pilaster
+        slab(rx, TUN_Z1 + 0.10, 0.34, 0.34, TUN_FLOOR, 0.0, 'tex/concrete.etx', (0.46, 0.44, 0.41))
+        slab(rx, (TUN_Z0 + TUN_Z1) * 0.5, 0.10, 3.3, 0.0, 0.02, 'tex/concrete.etx', (0.44, 0.42, 0.40))   # ceiling rib
+    # cover slab over the canal approach x[-12..-8] (the lintel of the tunnel mouth)
+    slab(-10.0, 13.0, 4.1, 4.2, 0.0, 0.10, 'tex/concrete.etx', (0.68, 0.66, 0.60), top='tex/sand_street.etx')
+    # the tunnel mouth into the open canal (x=-8): a dark concrete header
+    slab(-8.0, 13.0, 0.4, 4.4, 0.0, 0.28, 'tex/concrete.etx', DARK_C)
+    # canal x[-8..52] open: floor, walls, west/east end walls
+    slab((CAN_X0 + CAN_X1) * 0.5, 13.0, CAN_X1 - CAN_X0, 4.4, TUN_FLOOR - 0.25, TUN_FLOOR, 'tex/asphalt_cracked.etx', (0.66, 0.63, 0.58))
+    # north wall of the canal, split around the two bridge piers (bridges sit on top)
+    slab((CAN_X0 + CAN_X1) * 0.5, 11.0 - 0.16 + 0.0, CAN_X1 - CAN_X0, 0.34, TUN_FLOOR, 0.0, 'tex/concrete.etx', DARK_C)
+    slab((CAN_X0 + CAN_X1) * 0.5, 15.0 + 0.16, CAN_X1 - CAN_X0, 0.34, TUN_FLOOR, 0.0, 'tex/concrete.etx', DARK_C)
+    slab(CAN_X0 + 0.2, 13.0, 0.4, 4.6, TUN_FLOOR, 0.30, 'tex/concrete.etx', DARK_C)          # west end wall
+    slab(CAN_X1 - 0.2, 13.0, 0.4, 4.6, TUN_FLOOR, 0.0, 'tex/concrete.etx', DARK_C)           # east end wall
+    # stone bridge (east lane crosses here at x 26..30): slab + low parapets
+    slab(28.0, 13.0, 4.4, 5.4, -0.26, 0.05, 'tex/concrete_panel.etx', (0.82, 0.78, 0.70))
+    slab(28.0, 10.45, 4.4, 0.24, 0.05, 0.58, T_ST, STONE)
+    slab(28.0, 15.55, 4.4, 0.24, 0.05, 0.58, T_ST, STONE)
+    # wooden plank bridge (x -2..2): planks + two stringers
+    for i in range(9):
+        px = -2.0 + i * 0.5
+        slab(px, 13.0, 0.44, 4.9, -0.05, 0.06 + (0.0 if i % 2 else 0.015), 'tex/wood_planks.etx', (0.80, 0.70, 0.56), yaw=0.0)
+    slab(-1.75, 13.0, 0.16, 5.2, -0.28, -0.04, 'tex/wood.etx', (0.60, 0.52, 0.42))
+    slab(1.75, 13.0, 0.16, 5.2, -0.28, -0.04, 'tex/wood.etx', (0.60, 0.52, 0.42))
+    # staircase down into the canal at the east end (north side, x 46..52)
+    for i in range(5):
+        sx = 51.3 - i * 0.62
+        top = -0.42 * (i + 1)
+        slab(sx, 12.05, 0.64, 1.5, TUN_FLOOR, top, 'tex/concrete.etx', (0.70, 0.67, 0.62), top='tex/concrete.etx')
+    # shallow stagnant water in the low part of the canal (visual only)
+    deco_box(2.0, TUN_FLOOR + 0.012, 13.4, 15.0, 0.024, 2.2, 'tex/water_dark.etx', (0.58, 0.66, 0.66))
+    deco_box(38.0, TUN_FLOOR + 0.012, 12.4, 6.0, 0.024, 1.2, 'tex/water_dark.etx', (0.56, 0.64, 0.64))
+    # debris in the canal: crates, pallets, a half-buried slab and broken pipes
+    deco_box(-4.0, TUN_FLOOR + 0.42, 12.4, 1.15, 0.84, 1.15, 'tex/crate.etx', (0.78, 0.68, 0.54), yaw=0.18)
+    deco_box(-2.6, TUN_FLOOR + 0.34, 12.2, 0.95, 0.68, 0.95, 'tex/crate.etx', (0.70, 0.62, 0.50), yaw=-0.3)
+    deco_box(30.0, TUN_FLOOR + 0.10, 13.8, 2.6, 0.22, 1.4, 'tex/damaged_concrete.etx', (0.60, 0.58, 0.54), yaw=0.26)
+    deco_box(16.0, TUN_FLOOR + 0.14, 12.6, 1.25, 0.08, 0.9, 'tex/wood_planks.etx', (0.70, 0.60, 0.46), yaw=-0.14)
+    deco_box(42.0, TUN_FLOOR + 0.16, 14.0, 1.25, 0.08, 0.9, 'tex/wood_planks.etx', (0.66, 0.58, 0.44), yaw=0.4)
+    # rubble at the base of the canal walls
+    for (rx, rz, rs) in ((6.5, 11.9, 0.7), (12.0, 14.3, 0.55), (22.0, 12.0, 0.6), (34.5, 14.2, 0.66), (44.0, 11.8, 0.5)):
+        deco_box(rx, TUN_FLOOR + rs * 0.4, rz, rs * 2.0, rs * 0.8, rs * 1.5, 'tex/gravel.etx', (0.78, 0.72, 0.62), yaw=rx)
+
+    # ---- stairwell inside the shaft (x -28..-24) -------------------------------------
+    # 6 steps descending WESTWARD along the north strip of the shaft (z 11.6..13.5)
+    for i in range(6):
+        sx = SHX1 - 0.30 - i * 0.60
+        top = 0.06 - 0.36 * (i + 1)
+        slab(sx, 12.55, 0.62, 1.95, TUN_FLOOR, top, 'tex/concrete.etx', (0.66, 0.63, 0.58), top='tex/concrete.etx')
+    # shaft walls down to the tunnel floor
+    slab(SHX0 - 0.15, 13.0, 0.30, 3.8, TUN_FLOOR - 0.2, 0.06, 'tex/concrete.etx', DARK_C)
+    slab((SHX0 + SHX1) * 0.5, SHZ0 - 0.15, SHX1 - SHX0 + 0.3, 0.30, TUN_FLOOR - 0.2, 0.06, 'tex/concrete.etx', DARK_C)
+    slab((SHX0 + SHX1) * 0.5, SHZ1 + 0.15, SHX1 - SHX0 + 0.3, 0.30, TUN_FLOOR - 0.2, 0.06, 'tex/concrete.etx', DARK_C)
+    # shaft floor
+    slab((SHX0 + SHX1) * 0.5, 13.0, SHX1 - SHX0 + 0.2, 3.3, TUN_FLOOR - 0.2, TUN_FLOOR, 'tex/asphalt_cracked.etx', (0.62, 0.60, 0.56))
+    # a wall lamp bracket + crates in the tunnel for scale and cover
+    deco_box(-14.0, TUN_FLOOR + 0.42, 14.1, 1.1, 0.84, 1.1, 'tex/crate.etx', (0.74, 0.66, 0.52), yaw=0.1)
+    deco_box(-19.5, TUN_FLOOR + 0.30, 12.1, 0.9, 0.60, 0.9, 'tex/crate.etx', (0.70, 0.62, 0.48), yaw=-0.22)
+    deco_box(-22.0, TUN_FLOOR + 0.16, 13.0, 2.2, 0.32, 1.0, 'tex/damaged_concrete.etx', (0.55, 0.53, 0.50), yaw=0.08)
+
+    # ---- the great mosque (NW): x[-54..-24] z[-54..-28], h 7.4 -------------------------
+    mq = add_house(-39.0, -41.0, 30.0, 26.0, 7.4, T_FAC, T_ST, SAND,
+                   doors=[('s', -39.0, 3.6, 4.4), ('e', -44.0, 1.9, 2.6)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.14,
+                   roof_col=(0.90, 0.86, 0.78), parapet=True, teeth=True, thick=0.6)
+    # mihrab niche on the west wall (inset panel) + minbar steps + prayer carpets + piers
+    deco_box(-53.62, 2.6, -41.0, 0.10, 3.4, 2.4, 'tex/sign_weave.etx', (0.96, 0.90, 0.80))
+    for i in range(4):
+        slab(-52.4 + i * 0.55, -44.6, 0.55, 2.2, 0.14 + (i + 0) * 0.42, 0.14 + (i + 1) * 0.42, 'tex/wood.etx', (0.72, 0.62, 0.48), top='tex/wood_planks.etx')
+    for i, (kx, kz) in enumerate(((-46, -37), (-46, -45), (-39, -37), (-39, -45), (-32, -37), (-32, -45))):
+        slab(kx, kz, 0.9, 0.9, 0.14, 6.9, T_STW, (0.96, 0.94, 0.88), top=T_STW)
+        slab(kx, kz, 1.14, 1.14, 0.14, 0.72, T_ST, (0.92, 0.88, 0.82))        # pier base
+        slab(kx, kz, 1.14, 1.14, 6.5, 6.9, T_STW, (0.94, 0.92, 0.86))         # capital
+    for i, rz in enumerate((-36.0, -41.0, -46.0)):
+        deco_box(-50.0, 0.17, rz, 3.2, 0.05, 4.6, 'tex/kilim.etx', (0.90, 0.84, 0.74))
+        deco_box(-35.5, 0.17, rz, 3.2, 0.05, 4.6, 'tex/kilim.etx', (0.90, 0.84, 0.74))
+    # south entrance steps
+    slab(-39.0, -27.4, 5.0, 1.0, 0.0, 0.08, T_ST, STONE)
+    deco_box(-39.0, 3.15, -27.86, 3.9, 0.75, 0.14, 'tex/sign_teal.etx', (0.96, 0.94, 0.88))
+    # domes on the roof: main zellige dome + two smaller ones, plus the minaret
+    add_deco(-42.0, 7.5, -41.0, 1.0, 'models/dome_big.emd', 0.0)
+    add_deco(-31.5, 7.5, -35.5, 0.62, 'models/dome_big.emd', 0.7)
+    add_deco(-31.5, 7.5, -47.5, 0.62, 'models/dome_big.emd', 1.9)
+    add_deco(-23.2, 0.0, -52.4, 1.0, 'models/minaret.emd', 0.0)
+    # courtyard ablution basin (octagonal) in the forecourt
+    slab(-39.0, -20.5, 3.6, 3.6, 0.05, 0.55, T_ST, (0.90, 0.86, 0.78), top='tex/water_dark.etx')
+    slab(-39.0, -20.5, 2.6, 2.6, 0.05, 0.62, 'tex/water_dark.etx', (0.62, 0.70, 0.70))
+    # arcade of three arches along the forecourt west side
+    for i in range(3):
+        add_deco(-55.6, 0.0, -24.5 + i * 4.6, 0.85, 'models/arch_gate.emd', math.pi * 0.5)
+
+    # ---- bazaar (N): x[-18..-2] z[-52..-34], h 4.9 ------------------------------------
+    bz_h = add_house(-10.0, -43.0, 16.0, 18.0, 4.9, T_FAC, T_ST, SAND,
+                     doors=[('s', -10.0, 4.6, 4.0), ('e', -47.0, 1.9, 2.6), ('w', -40.0, 1.9, 2.6)],
+                     roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.10,
+                     roof_col=(0.88, 0.84, 0.76), parapet=True, teeth=False)
+    add_deco(-10.0, 0.0, -33.5, 1.0, 'models/arch_gate.emd', 0.0)             # portal in front of the door
+    add_deco(-10.0, 4.95, -39.0, 0.5, 'models/dome_big.emd', 0.0)
+    add_deco(-10.0, 4.95, -47.0, 0.42, 'models/dome_big.emd', 1.1)
+    # interior: back room partition with a gap, market stalls (counters + crates + cloth)
+    for (sx, sz, sw, sd, sh) in ((-14.0, -40.5, 2.4, 1.1, 0.95), (-9.6, -40.5, 2.4, 1.1, 0.95),
+                                 (-5.6, -43.5, 1.2, 2.6, 0.95), (-14.5, -45.5, 2.2, 1.1, 0.9)):
+        slab(sx, sz, sw, sd, 0.10, 0.10 + sh, 'tex/wood_planks.etx', (0.76, 0.66, 0.50), top='tex/wood_planks.etx')
+    deco_box(-14.0, 1.52, -40.5, 1.7, 0.9, 0.85, 'tex/crate.etx', (0.86, 0.76, 0.60), yaw=0.2)
+    deco_box(-9.6, 1.50, -40.5, 1.5, 0.85, 0.9, 'tex/crate.etx', (0.80, 0.70, 0.56), yaw=-0.15)
+    deco_box(-5.6, 1.48, -43.5, 0.9, 0.8, 1.9, 'tex/crate.etx', (0.84, 0.74, 0.58), yaw=0.05)
+    # hanging cloth strips and a striped kilim banner across the hall
+    for i, (bx_, tex, col) in enumerate(((-13.0, 'tex/awning_green.etx', (0.86, 0.90, 0.80)),
+                                         (-8.0, 'tex/kilim.etx', (0.92, 0.86, 0.76)),
+                                         (-4.0, 'tex/awning_red.etx', (0.92, 0.86, 0.82)))):
+        deco_box(bx_, 3.55, -37.6, 2.6, 1.5, 0.06, tex, col)
+    # shop signs on the bazaar facade + on the east wall along the lane
+    deco_box(-14.6, 3.65, -33.84, 2.0, 0.7, 0.12, 'tex/sign_cream.etx', (0.96, 0.94, 0.88))
+    deco_box(-5.4, 3.65, -33.84, 2.0, 0.7, 0.12, 'tex/sign_teal.etx', (0.96, 0.94, 0.88))
+    deco_box(-1.86, 3.35, -42.0, 0.12, 0.7, 2.2, 'tex/sign_weave.etx', (0.94, 0.90, 0.84))
+
+    # ---- pharmacy / two-storey shop block (E): x[30..48] z[-30..-14], h 6.9 -------------
+    ph = add_house(39.0, -22.0, 18.0, 16.0, 6.9, T_FACW, T_STW, WHT,
+                   doors=[('w', -19.0, 2.0, 2.5), ('n', 36.0, 1.8, 2.4)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.12,
+                   roof_col=(0.94, 0.90, 0.82), parapet=True, teeth=False)
+    # mezzanine floor + stair of 7 steps along the west interior wall
+    slab(41.0, -24.5, 11.4, 6.6, 3.36, 3.62, 'tex/wood_planks.etx', (0.80, 0.72, 0.56), top='tex/wood_planks.etx')
+    for i in range(7):
+        slab(31.4, -17.2 - i * 0.52, 2.0, 0.54, 0.12, 0.12 + 0.50 * (i + 1), 'tex/wood_planks.etx', (0.78, 0.68, 0.52), top='tex/wood_planks.etx')
+    # shop interior: shelves along the north wall, counter, crates
+    slab(42.0, -29.0, 9.0, 0.6, 0.12, 2.7, 'tex/wood.etx', (0.72, 0.62, 0.48), top='tex/wood_planks.etx')
+    for sy in (0.75, 1.45, 2.15):
+        deco_box(42.0, sy, -29.05, 8.6, 0.06, 0.72, 'tex/wood_planks.etx', (0.78, 0.68, 0.52))
+        for k in range(7):
+            deco_box(38.6 + k * 1.15, sy + 0.22, -29.02, 0.34, 0.38, 0.4, 'tex/crate.etx', (0.86 + 0.04 * (k % 3), 0.76, 0.60))
+    slab(38.5, -21.0, 0.9, 3.2, 0.12, 1.12, 'tex/metal_painted.etx', (0.72, 0.82, 0.78), top='tex/wood_planks.etx')
+    deco_box(38.5, 1.24, -21.2, 0.5, 0.24, 0.7, 'tex/crate.etx', (0.84, 0.74, 0.58), yaw=0.1)
+    # shop sign over the west door, facing the lane
+    deco_box(29.88, 3.30, -19.0, 0.10, 0.82, 2.6, 'tex/sign_teal.etx', (0.96, 0.94, 0.88))
+    # roof dressing: dish, aerial, AC unit
+    add_deco(33.5, 7.05, -27.5, 1.0, 'models/sat_dish.emd', 0.6)
+    add_deco(44.0, 7.05, -16.5, 0.9, 'models/antenna.emd', 0.3)
+    add_deco(46.4, 7.05, -27.0, 1.0, 'models/ac_unit.emd', math.pi * 0.5)
+    add_deco(31.0, 7.05, -15.4, 0.9, 'models/ac_unit.emd', 0.0)
+
+    # ---- rose fort house (NE): x[30..48] z[-54..-36], h 6.2 with crenellations ---------
+    pf = add_house(39.0, -45.0, 18.0, 18.0, 6.2, T_FACR, T_ST, ROSE,
+                   doors=[('s', 34.0, 1.9, 2.5), ('w', -49.0, 1.8, 2.4)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.12,
+                   roof_col=(0.90, 0.80, 0.72), parapet=True, teeth=True,
+                   partitions=[('x', 39.0, -53.6, -36.4, -44.0, 2.2)])
+    deco_box(34.0, 3.30, -35.86, 2.2, 1.9, 0.12, 'tex/shutter.etx', (0.86, 0.90, 0.88))     # shutter over the door
+    deco_box(30.0 - 0.08, 3.4, -44.0, 0.10, 2.2, 2.6, 'tex/shutter.etx', (0.86, 0.90, 0.88))
+    # corner stair tower with its own crenellations
+    slab(31.5, -51.5, 3.4, 3.4, 0.0, 8.4, T_FACR, ROSE, top='tex/roof_flat.etx')
+    for (tx, tz, sx_, sz_) in ((31.5, -53.35, 3.7, 0.36), (31.5, -49.65, 3.7, 0.36),
+                               (29.65, -51.5, 0.36, 3.7), (33.35, -51.5, 0.36, 3.7)):
+        slab(tx, tz, sx_, sz_, 8.4, 9.1, T_ST, ROSE)
+    for i in range(3):
+        slab(30.2 + i * 1.3, -53.36, 0.55, 0.42, 9.1, 9.52, T_ST, ROSE)
+        slab(30.2 + i * 1.3, -49.64, 0.55, 0.42, 9.1, 9.52, T_ST, ROSE)
+    add_deco(31.5, 9.1, -51.5, 0.8, 'models/antenna.emd', 0.5)
+    add_deco(43.0, 6.36, -40.5, 1.0, 'models/sat_dish.emd', 2.4)
+    add_deco(45.5, 6.36, -50.5, 1.1, 'models/sat_dish.emd', 1.1)
+    # roof-top clothesline poles + water tank on the fort
+    slab(44.5, -38.5, 1.7, 1.7, 6.36, 7.5, 'tex/roof_metal.etx', (0.66, 0.68, 0.66), top='tex/roof_metal.etx')
+
+    # ---- cafe with the green canvas awning (SE): x[30..48] z[16..34], h 3.8 ------------
+    cf = add_house(39.0, 25.0, 18.0, 18.0, 3.8, T_FAC, T_ST, (0.94, 0.88, 0.76),
+                   doors=[('w', 24.0, 2.2, 2.5), ('n', 35.0, 1.7, 2.3)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.10,
+                   roof_col=(0.90, 0.86, 0.78), parapet=True, teeth=False)
+    slab(41.0, 26.0, 8.0, 0.8, 0.10, 1.15, 'tex/wood_planks.etx', (0.74, 0.64, 0.48), top='tex/wood_planks.etx')  # bar counter
+    for (tx_, tz_) in ((34.0, 21.0), (44.0, 21.5), (34.5, 29.5), (44.5, 29.0)):
+        slab(tx_, tz_, 1.2, 1.2, 0.10, 0.84, 'tex/wood.etx', (0.72, 0.62, 0.46), top='tex/wood_planks.etx')
+    deco_box(30.0 - 0.06, 3.15, 24.0, 0.10, 0.78, 2.6, 'tex/sign_cream.etx', (0.96, 0.94, 0.88))
+    # terrace awning: green canvas panels on poles, west of the cafe across the lane edge
+    AW_X0, AW_X1, AW_Z0, AW_Z1 = 20.6, 29.6, 19.0, 31.0
+    for py_, pz_ in ((AW_X0 + 0.4, AW_Z0 + 0.5), (AW_X0 + 0.4, AW_Z1 - 0.5), (AW_X1 - 0.5, AW_Z0 + 0.5), (AW_X1 - 0.5, AW_Z1 - 0.5)):
+        slab(py_, pz_, 0.16, 0.16, 0.0, 3.25, 'tex/metal_painted.etx', (0.58, 0.62, 0.58))
+    deco_box((AW_X0 + AW_X1) * 0.5, 3.22, AW_Z0 + 1.6, AW_X1 - AW_X0 + 0.6, 0.07, 3.6, 'tex/awning_green.etx', (0.82, 0.88, 0.78), yaw=0.05)
+    deco_box((AW_X0 + AW_X1) * 0.5, 3.34, AW_Z1 - 1.6, AW_X1 - AW_X0 + 0.6, 0.07, 3.6, 'tex/awning_green.etx', (0.84, 0.90, 0.80), yaw=-0.04)
+    # terrace furniture: tables (barrels as bases + plank tops), rugs
+    for (tx_, tz_) in ((23.0, 22.0), (27.4, 22.4), (23.2, 27.0), (27.6, 27.2)):
+        slab(tx_, tz_, 1.5, 1.1, 0.76, 0.84, 'tex/wood_planks.etx', (0.80, 0.70, 0.54), top='tex/wood_planks.etx')
+        for (lx, lz) in ((-0.6, -0.4), (0.6, -0.4), (-0.6, 0.4), (0.6, 0.4)):
+            slab(tx_ + lx, tz_ + lz, 0.10, 0.10, 0.0, 0.76, 'tex/wood.etx', (0.66, 0.56, 0.42))
+    deco_box(25.2, 0.075, 24.6, 5.4, 0.05, 2.6, 'tex/kilim.etx', (0.92, 0.86, 0.76), yaw=0.04)
+
+    # ---- garage with an open front (S): x[-8..10] z[36..52], h 4.5 ----------------------
+    ga = add_house(1.0, 44.0, 18.0, 16.0, 4.5, 'tex/roof_metal.etx', 'tex/metal_painted.etx', (0.72, 0.70, 0.64),
+                   doors=[('s', 1.0, 6.6, 3.4), ('n', 6.0, 1.8, 2.4)],
+                   roof_tex='tex/roof_flat.etx', floor_tex='tex/concrete.etx', floor_y=0.08,
+                   roof_col=(0.78, 0.76, 0.70), parapet=False, thick=0.4)
+    # workshop shelving along the north wall, tool bench, oil drums (static)
+    slab(-5.0, 37.2, 4.2, 0.7, 0.08, 2.3, 'tex/metal_painted.etx', (0.66, 0.70, 0.66), top='tex/wood_planks.etx')
+    for sy in (0.7, 1.35, 2.0):
+        deco_box(-5.0, sy, 37.2, 4.0, 0.06, 0.8, 'tex/wood_planks.etx', (0.74, 0.64, 0.48))
+    slab(7.6, 38.6, 2.6, 1.0, 0.08, 0.95, 'tex/metal.etx', (0.62, 0.64, 0.64), top='tex/metal.etx')
+    # roof: corrugated top sheet + dish
+    add_deco(7.5, 4.7, 49.0, 0.85, 'models/sat_dish.emd', 0.2)
+    add_deco(-5.5, 4.7, 38.0, 0.9, 'models/antenna.emd', 1.4)
+
+    # ---- SW house: x[-54..-36] z[16..34], h 5.7 ----------------------------------------
+    sw = add_house(-45.0, 25.0, 18.0, 18.0, 5.7, T_FAC, T_ST, (0.94, 0.89, 0.78),
+                   doors=[('e', 25.0, 1.8, 2.5), ('n', -40.0, 1.6, 2.3)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.12,
+                   roof_col=(0.88, 0.84, 0.76), parapet=True, teeth=False,
+                   partitions=[('x', -45.0, 16.6, 33.4, 25.5, 2.0)])
+    add_deco(-38.5, 5.85, 32.0, 0.95, 'models/sat_dish.emd', 2.9)
+    add_deco(-51.0, 5.85, 19.0, 0.9, 'models/ac_unit.emd', 0.0)
+    add_deco(-51.5, 5.85, 30.5, 1.0, 'models/antenna.emd', 0.8)
+
+    # ---- W house: x[-54..-38] z[-10..8], h 6.5 -----------------------------------------
+    wh = add_house(-46.0, -1.0, 16.0, 18.0, 6.5, T_FACW, T_STW, WHT,
+                   doors=[('e', -1.0, 1.8, 2.5), ('s', -46.0, 1.6, 2.3)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.12,
+                   roof_col=(0.94, 0.90, 0.82), parapet=True, teeth=False)
+    add_deco(-41.0, 6.65, 4.5, 1.0, 'models/sat_dish.emd', 0.4)
+    add_deco(-51.0, 6.65, -6.0, 0.95, 'models/antenna.emd', 2.0)
+    deco_box(-42.4, 3.15, 7.86, 2.2, 0.78, 0.12, 'tex/sign_teal.etx', (0.96, 0.94, 0.88))
+
+    # ---- SE corner house: x[24..46] z[40..58], h 5.5 -----------------------------------
+    se = add_house(35.0, 49.0, 22.0, 18.0, 5.5, T_FAC, T_ST, SAND,
+                   doors=[('n', 34.0, 1.9, 2.5), ('w', 49.0, 1.7, 2.4)],
+                   roof_tex='tex/roof_flat.etx', floor_tex=TILES, floor_y=0.12,
+                   roof_col=(0.90, 0.86, 0.78), parapet=True, teeth=False,
+                   partitions=[('x', 35.0, 40.6, 57.4, 49.0, 2.0)])
+    add_deco(27.5, 5.65, 42.5, 1.0, 'models/sat_dish.emd', 1.7)
+    add_deco(43.0, 5.65, 55.0, 1.0, 'models/antenna.emd', 0.2)
+    slab(26.0, 45.0, 1.6, 1.6, 5.62, 6.8, 'tex/roof_metal.etx', (0.68, 0.70, 0.68), top='tex/roof_metal.etx')  # water tank
+
+    # ---- perimeter town ring (non-enterable houses that close the skyline) -------------
+    def edge_block(x, z, w, d, h, tex, color, top='tex/roof_flat.etx'):
+        boxes.append(wall(x, h * 0.5, z, w, h, d, tex, color, 0, 1, True, 0.0, top))
+        # roof parapet + a rooftop box so the silhouette is not a flat slab
+        slab(x, z, w + 0.3, d + 0.3, h, h + 0.5, T_ST, color)
+        if (int(abs(x) + abs(z)) % 3) == 0:
+            slab(x + w * 0.18, z - d * 0.1, w * 0.34, d * 0.34, h + 0.5, h + 1.8, T_ST, color, top='tex/roof_metal.etx')
+
+    # north ring (z = -60), west ring (x = -60), east ring (x = 56..), south ring (z = 60)
+    edge_block(-60.0, -60.0, 12.0, 12.0, 8.0, T_FAC, SAND)
+    edge_block(-46.0, -61.0, 14.0, 10.0, 9.5, T_FACR, ROSE)
+    edge_block(-16.0, -60.0, 16.0, 11.0, 6.5, T_FACW, WHT)
+    edge_block(0.0, -61.0, 14.0, 10.0, 8.5, T_FAC, SAND)
+    edge_block(16.0, -60.0, 16.0, 11.5, 7.5, T_FAC, (0.92, 0.88, 0.78))
+    edge_block(52.0, -60.0, 18.0, 12.0, 9.0, T_FACW, WHT)
+    edge_block(61.0, -44.0, 10.0, 20.0, 7.5, T_FAC, SAND)
+    edge_block(61.0, -20.0, 10.0, 22.0, 8.5, T_FACR, ROSE)
+    edge_block(61.0, 4.0, 10.0, 20.0, 7.0, T_FAC, SAND)
+    edge_block(61.0, 30.0, 10.0, 20.0, 8.0, T_FACW, WHT)
+    edge_block(60.0, 52.0, 12.0, 18.0, 7.0, T_FAC, SAND)
+    edge_block(-60.0, -38.0, 12.0, 18.0, 7.5, T_FAC, SAND)
+    edge_block(-61.0, -12.0, 10.0, 20.0, 8.5, T_FACW, WHT)
+    edge_block(-60.0, 8.0, 12.0, 14.0, 7.0, T_FACR, ROSE)
+    edge_block(-60.0, 44.0, 12.0, 18.0, 8.0, T_FAC, SAND)
+    edge_block(-44.0, 60.0, 18.0, 12.0, 7.5, T_FAC, SAND)
+    edge_block(-26.0, 59.0, 16.0, 10.0, 6.5, T_FACW, WHT)
+    edge_block(-10.0, 60.0, 14.0, 12.0, 8.0, T_FAC, (0.92, 0.88, 0.78))
+    edge_block(8.0, 61.0, 14.0, 10.0, 7.0, T_FAC, SAND)
+
+    # ---- town furniture ---------------------------------------------------------------
+    # palms: courtyard A and B, the mosque forecourt, the street corners, the east lane
+    palms = [(11.5, -6.2, 1.0), (23.0, -6.0, 0.9), (11.0, 8.4, 0.86), (24.0, 8.6, 1.02),
+             (-35.0, -22.0, 1.05), (-43.5, -22.0, 0.95), (-28.0, -25.5, 0.88),
+             (-32.0, 13.0, 0.95), (-15.0, 27.0, 1.0), (-20.0, 12.8, 0.84),
+             (28.0, -34.0, 0.92), (28.0, -52.5, 0.86), (33.0, 37.5, 1.0), (-2.0, 36.0, 0.9),
+             (49.0, -22.0, 0.92), (-48.0, 37.0, 1.05), (52.0, 34.0, 0.9), (-20.0, -31.0, 0.88),
+             (12.0, 35.5, 0.86), (-30.0, -31.5, 1.0)]
+    prnd = random.Random(9182)
+    for i, (px, pz, sc) in enumerate(palms):
+        add_deco(px, 0.0, pz, sc, 'models/tree_palm_a.emd' if i % 2 == 0 else 'models/tree_palm_b.emd', prnd.uniform(0, 6.28))
+
+    # street lamps along the market street, the plaza edges and the forecourt
+    lamps = [(-30.0, -11.2, 0.0), (-18.0, -11.2, 0.0), (-6.0, -11.2, 0.0), (6.0, -11.2, 0.0),
+             (18.0, -11.2, 0.0), (30.0, -11.2, 0.0), (42.0, -11.2, 0.0),
+             (-9.0, 6.0, math.pi), (9.0, 6.0, 0.0), (-9.0, -6.0, math.pi),
+             (-36.0, -26.0, math.pi), (-27.0, 22.0, 0.0), (-3.0, 30.8, 0.0), (16.0, 30.8, 0.0),
+             (28.0, -20.0, math.pi * 0.5), (28.0, 10.0, math.pi * 0.5), (28.0, 38.0, math.pi)]
+    for (lx, lz, ly) in lamps:
+        add_deco(lx, 0.0, lz, 0.9, 'models/street_lamp.emd', ly)
+
+    # utility poles with sagging cables along the east lane and the market street
+    for i, (ux, uz, uy) in enumerate(((30.6, -12.5, 0.0), (30.6, -28.0, 0.0), (30.6, -44.0, 0.0),
+                                      (29.0, 36.0, math.pi), (-18.0, -12.4, math.pi * 0.5),
+                                      (8.0, -12.4, math.pi * 0.5), (24.0, -12.4, math.pi * 0.5),
+                                      (-44.0, -12.4, math.pi * 0.5))):
+        add_deco(ux, 0.0, uz, 1.0, 'models/utility_pole.emd', uy)
+
+    # market stalls in the plaza and courtyard A: static wooden frames + crate/pallet props
+    def stall(sx, sz, yaw=0.0, awning='tex/awning_green.etx', acol=(0.84, 0.90, 0.80)):
+        # counter + 4 posts + cloth canopy; the cloth is slightly tilted so it does not read as a slab
+        slab(sx, sz, 2.4, 1.0, 0.0, 0.92, 'tex/wood_planks.etx', (0.76, 0.66, 0.50), top='tex/wood_planks.etx', yaw=yaw)
+        for (lx, lz) in ((-1.1, -0.42), (1.1, -0.42), (-1.1, 0.62), (1.1, 0.62)):
+            c, s_ = math.cos(yaw), math.sin(yaw)
+            slab(sx + lx * c + lz * s_, sz - lx * s_ + lz * c, 0.09, 0.09, 0.0, 2.5, 'tex/wood.etx', (0.64, 0.54, 0.40))
+        deco_box(sx, 2.56, sz, 2.9, 0.07, 1.9, awning, acol, yaw=yaw)
+        deco_box(sx + 0.1, 1.30, sz, 1.5, 0.72, 0.8, 'tex/crate.etx', (0.86, 0.76, 0.60), yaw=yaw + 0.12)
+    stall(-4.4, 2.0, 0.0, 'tex/awning_green.etx')
+    stall(4.4, 2.0, 0.0, 'tex/awning_cloth.etx', (0.92, 0.88, 0.78))
+    stall(15.0, -4.6, 0.06, 'tex/awning_red.etx', (0.94, 0.86, 0.80))
+    stall(21.5, 6.4, -0.05, 'tex/awning_green.etx')
+    stall(-24.0, 16.0, 0.9, 'tex/awning_cloth.etx', (0.90, 0.86, 0.76))
+
+    # stalls with cloth overhead strung across the east lane (the alley bazaar)
+    for i, (az, tex, col) in enumerate(((6.0, 'tex/awning_red.etx', (0.94, 0.86, 0.80)),
+                                        (14.0, 'tex/kilim.etx', (0.92, 0.86, 0.78)),
+                                        (22.0, 'tex/awning_green.etx', (0.84, 0.90, 0.80)))):
+        deco_box(28.0, 4.35 + 0.06 * (i % 2), az, 4.6, 0.06, 2.4, tex, col, yaw=0.03 * (i - 1))
+    # east lane dressing: AC units on the walls, crates, a dish on the fort wall
+    deco_box(30.06, 2.7, -20.5, 0.36, 0.66, 1.05, 'tex/light_metal.etx', (0.86, 0.86, 0.84))
+    deco_box(30.06, 2.7, -27.0, 0.36, 0.66, 1.05, 'tex/light_metal.etx', (0.84, 0.84, 0.82))
+    deco_box(29.94, 2.6, 6.0, 0.36, 0.66, 1.05, 'tex/light_metal.etx', (0.86, 0.86, 0.84))
+
+    # crates, pallets and barrels as cover (props: some dynamic so they can be shoved)
+    dyn_crate = [(-6.0, 8.6), (6.4, -6.2), (20.5, 3.0), (-28.0, 20.0), (26.0, -30.0), (12.0, 25.0)]
+    for (cx, cz) in dyn_crate:
+        props.append(([(cx, 0.45, cz), (0.86, 0.86, 0.86), 'models/crate.emd', 'tex/crate.etx', 22, 0, 0]))
+    dyn_barrels = [(-7.2, 9.0), (7.4, -7.0), (24.6, 0.5), (-31.0, 18.0), (44.0, -12.0), (2.0, 40.0),
+                   (49.5, 30.0), (-20.0, 30.5), (18.5, 31.5), (-4.0, -10.5), (40.0, 60.0 - 30.0)]
+    for (bx_, bz_) in dyn_barrels:
+        props.append(([(bx_, 0.5, bz_), (0.62, 1.0, 0.62), 'models/barrel.emd', 'tex/metal.etx', 13, 0, 2]))
+    # static pallet stacks and crate piles against the walls
+    for (px, pz, pyaw) in ((9.4, -8.6, 0.1), (25.0, -7.4, -0.08), (-8.8, 4.0, 0.0), (-34.6, 8.0, 0.0),
+                           (30.8, 32.4, 0.1), (-12.0, 36.0, 0.2)):
+        props.append(([(px, 0.0, pz), (1.5, 1.0, 1.5), 'models/crate_stack.emd', 'tex/crate.etx', 0, 0, 0]))
+    for (px, pz, pyaw) in ((13.0, 2.0, 0.2), (-18.0, 20.0, -0.3), (47.0, 12.6, 0.0), (-2.0, -20.0, 0.4),
+                           (22.0, 45.0, 0.1)):
+        boxes.append(wall(px, 0.1, pz, 1.5, 0.2, 1.6, 'tex/wood_planks.etx', (0.76, 0.66, 0.50), 0, 1, True, pyaw, 'tex/wood_planks.etx'))
+
+    # well in courtyard B (octagonal ring + bucket post)
+    slab(-18.0, 17.5, 2.2, 2.2, 0.06, 0.86, T_ST, (0.90, 0.86, 0.78), top='tex/water_dark.etx')
+    slab(-18.0, 17.5, 1.5, 1.5, 0.06, 0.90, 'tex/water_dark.etx', (0.56, 0.66, 0.66))
+    for (wx, wz) in ((-19.3, 17.5), (-16.7, 17.5)):
+        slab(wx, wz, 0.16, 0.16, 0.86, 2.9, 'tex/wood.etx', (0.68, 0.58, 0.44))
+    deco_box(-18.0, 2.95, 17.5, 3.1, 0.18, 1.7, 'tex/awning_cloth.etx', (0.90, 0.86, 0.76))
+
+    # fountain in courtyard A (octagonal basin, water, a small spout column)
+    slab(17.0, 1.0, 4.4, 4.4, 0.06, 0.62, T_ST, (0.92, 0.88, 0.80), top='tex/water_dark.etx')
+    slab(17.0, 1.0, 3.3, 3.3, 0.06, 0.70, 'tex/water_dark.etx', (0.60, 0.70, 0.70))
+    slab(17.0, 1.0, 0.7, 0.7, 0.70, 1.9, T_STW, (0.94, 0.92, 0.86))
+    deco_box(17.0, 2.0, 1.0, 1.0, 0.16, 1.0, T_ST, (0.90, 0.86, 0.78))
+
+    # benches along the courtyards (wood slab on stone legs)
+    def bench(bx_, bz_, yaw=0.0):
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        for lx in (-0.85, 0.85):
+            slab(bx_ + lx * c, bz_ - lx * s_, 0.24, 0.46, 0.06, 0.48, T_ST, STONE, yaw=yaw)
+        slab(bx_, bz_, 2.2, 0.5, 0.48, 0.56, 'tex/wood_planks.etx', (0.78, 0.68, 0.52), top='tex/wood_planks.etx', yaw=yaw)
+    bench(12.5, 0.4, math.pi * 0.5)
+    bench(21.6, 0.4, math.pi * 0.5)
+    bench(17.0, -6.4, 0.0)
+    bench(-22.0, 26.6, 0.0)
+    bench(-28.4, 25.6, math.pi * 0.5)
+    bench(-38.0, -24.6, 0.0)
+
+    # parked vehicles: a jeep in the garage, one on the plaza, one by the fort
+    add_deco(2.0, 0.08, 46.0, 1.0, 'models/jeep.emd', 0.6)
+    add_deco(-2.6, 0.07, -3.0, 1.0, 'models/jeep.emd', 2.3)
+    add_deco(27.4, 0.05, -47.0, 1.0, 'models/jeep.emd', 1.55)
+    add_deco(47.0, 0.06, -28.0, 1.0, 'models/car_van.emd', 1.6)
+
+    # far skyline: dunes around the town + distant blocks and domes beyond the ring
+    rnd = random.Random(4242)
+    # Low sand berms right behind the town wall: flat boxes tilted nowhere, they simply hide
+    # the seam between the town floor and the far desert apron.
+    for i in range(28):
+        ang = (i + rnd.uniform(-0.28, 0.28)) / 28.0 * math.pi * 2
+        r = 80 + rnd.uniform(-4, 14)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        hh = rnd.uniform(0.8, 2.6)
+        deco_box(x, hh * 0.5, z, rnd.uniform(9, 20), hh, rnd.uniform(9, 20), 'tex/sand_ground.etx',
+                 (0.93, 0.88, 0.78), yaw=ang + rnd.uniform(-0.5, 0.5))
+    for i in range(18):
+        ang = (i + rnd.uniform(-0.35, 0.35)) / 18.0 * math.pi * 2
+        r = 88 + rnd.uniform(-8, 18)
+        x = math.sin(ang) * r; z = math.cos(ang) * r
+        w = rnd.uniform(12, 24); d = rnd.uniform(11, 20); h = rnd.uniform(7, 16)
+        shade = rnd.uniform(0.84, 0.98)
+        face = rnd.choice((T_FAC, T_FACW, T_FACR, T_ST))
+        deco_box(x, h * 0.5, z, w, h, d, face, (shade, shade * 0.94, shade * 0.84), yaw=rnd.uniform(-0.4, 0.4))
+        deco_box(x, h + 0.4, z, w + 0.4, 0.8, d + 0.4, T_ST, (shade, shade * 0.94, shade * 0.84))
+    for i in range(7):
+        ang = (i + rnd.uniform(-0.4, 0.4)) / 7.0 * math.pi * 2 + 0.4
+        r = 105 + rnd.uniform(0, 30)
+        add_deco(math.sin(ang) * r, 9.0, math.cos(ang) * r, rnd.uniform(1.1, 1.7), 'models/dome_big.emd', rnd.uniform(0, 6.28))
+    for i in range(4):
+        ang = i / 4.0 * math.pi * 2 + 0.9
+        r = 118 + rnd.uniform(0, 22)
+        add_deco(math.sin(ang) * r, 0.0, math.cos(ang) * r, rnd.uniform(1.0, 1.3), 'models/minaret.emd', rnd.uniform(0, 6.28))
+    backdrop_mountains(rnd, 300, 16, 20, 46, scale=(0.55, 0.95), y=-8.0)
+
+    # ground weapons placed for pickup tests (supported by counters/crates below them)
+    wps = [([-4.4, 1.42, 2.0], 'AK-M82', []),
+           ([-9.6, 1.55, -40.5], 'Kestrel .45', []),
+           ([23.0, 0.95, 22.0], 'M870-B', []),
+           ([7.6, 1.05, 38.6], 'AK-M82', [])]
+
+    # four coop spawns (eye positions; the engine drops the player 1.7 m to the ground)
+    spawns = [([0.0, 1.7, 8.4], 0.0),
+              ([28.0, 1.7, 2.0], 0.0),
+              ([-18.5, 1.7, 23.5], 0.7),
+              ([-38.0, 1.7, -21.0], 0.0)]
+
+    targets = []
+    boxes, props, wps, spawns, targets = wrap_level(boxes, props, wps, spawns, targets,
+                                                    ((-66.0, -50.0, -66.0), (66.0, 260.0, 66.0)))
+    # Distant decorative band beyond the invisible walls (non-solid, no collision). It is a
+    # RING of four slabs, not one 900 m square: a single square centred on the town made
+    # the footprint-derived playable bounds (which take every visible box <= 140 m) grow to
+    # +-450 m, i.e. a minimap that spans a kilometre of empty desert.
+    for (cx_, cz_, sx_, sz_) in ((0, -300, 900, 470), (0, 300, 900, 470),
+                                 (-360, 0, 180, 190), (360, 0, 180, 190)):
+        boxes.append(deco(cx_, -0.62, cz_, sx_, 0.3, sz_, 'tex/sand_ground.etx', (0.94, 0.88, 0.76)))
+    return boxes, props, wps, spawns, targets
+
+
 def make_ice_variant(src_dir):
     src = os.path.join(src_dir, 'rock.png')
     dst = os.path.join(src_dir, 'ice.png')
@@ -2584,9 +3510,38 @@ def main():
     gen('tex/foliage_conifer.etx', gen_tex.tex_foliage(256, 'conifer', 5), (256, 256))
     gen('tex/foliage_broadleaf.etx', gen_tex.tex_foliage(256, 'broadleaf', 9), (256, 256))
 
+    # --- arab old-town material set: stucco washes, glazed zellige, sand, signs, cloth ------
+    gen('tex/stucco_sand.etx',    gen_tex.tex_stucco_sand(384), (384, 384))
+    gen('tex/stucco_white.etx',   gen_tex.tex_stucco_white(384), (384, 384))
+    gen('tex/stucco_rose.etx',    gen_tex.tex_stucco_rose(384), (384, 384))
+    gen('tex/facade_arab_sand.etx',  gen_tex.tex_facade_arab(512, 'sand'), (512, 512))
+    gen('tex/facade_arab_white.etx', gen_tex.tex_facade_arab(512, 'white'), (512, 512))
+    gen('tex/facade_arab_rose.etx',  gen_tex.tex_facade_arab(512, 'rose'), (512, 512))
+    gen('tex/sand_ground.etx',    gen_tex.tex_sand_ground(512), (512, 512))
+    gen('tex/sand_street.etx',    gen_tex.tex_sand_street(512), (512, 512))
+    gen('tex/ground_tiles.etx',   gen_tex.tex_ground_tiles(512), (512, 512))
+    gen('tex/zellige_dome.etx',   gen_tex.tex_zellige_dome(384), (384, 384))
+    gen('tex/roof_flat.etx',      gen_tex.tex_roof_flat(384), (384, 384))
+    gen('tex/shutter.etx',        gen_tex.tex_wood_shutter(256), (256, 256))
+    gen('tex/sign_teal.etx',      gen_tex.tex_sign_arabic(256, seed=503, palette=0), (256, 256))
+    gen('tex/sign_cream.etx',     gen_tex.tex_sign_arabic(256, seed=511, palette=1), (256, 256))
+    gen('tex/sign_weave.etx',     gen_tex.tex_sign_arabic(256, seed=519, palette=2), (256, 256))
+    gen('tex/awning_green.etx',   gen_tex.tex_awning_cloth(256, seed=601, green=True), (256, 256))
+    gen('tex/awning_cloth.etx',   gen_tex.tex_awning_cloth(256, seed=602, green=False), (256, 256))
+    gen('tex/awning_red.etx',     gen_tex.tex_sign_arabic(256, seed=617, palette=2), (256, 256))
+    gen('tex/metal_painted.etx',  gen_tex.tex_metal_painted(256, seed=701, base=(96, 132, 116)), (256, 256))
+    gen('tex/light_metal.etx',    gen_tex.tex_light_metal(256), (256, 256))
+    gen('tex/canvas.etx',         gen_tex.tex_canvas(256), (256, 256))
+    gen('tex/kilim.etx',          gen_tex.tex_kilim(256), (256, 256))
+    gen('tex/water_dark.etx',     gen_tex.tex_water_dark(128), (128, 128))
+    gen('tex/car_paint_sand.etx', gen_tex.tex_paint_sand(128), (128, 128))
+    gen('tex/foliage_palm.etx',   gen_tex.tex_foliage_palm(256, seed=41), (256, 256))
+    gen('tex/foliage_palm_core.etx', gen_tex.tex_foliage_palm_core(256), (256, 256))
+    gen('tex/palm_trunk.etx',     gen_tex.tex_palm_trunk(256), (256, 256))
+
     # sky panoramas (.etx, 768x384 equirectangular with layered fbm clouds + sun glow)
     for nm, kind, sd in (('sky_day', 'day', 11), ('sky_dusk', 'dusk', 23), ('sky_night', 'night', 31),
-                         ('sky_winter', 'winter', 41), ('sky_forest', 'forest', 53)):
+                         ('sky_winter', 'winter', 41), ('sky_forest', 'forest', 53), ('sky_desert', 'desert', 61)):
         sky = gen_tex.tex_sky(kind, 768, 384, seed=sd)
         assets['tex/' + nm + '.etx'] = make_etx(sky.w, sky.h, sky.rgba())
 
@@ -2686,6 +3641,21 @@ def main():
     assets['models/mountain_snow.emd'] = mountain_model(8, 66.0, 58.0, snow=0.55)
     assets['models/mountain_small.emd'] = mountain_model(12, 22.0, 13.0)
 
+    # arab town kit: palms, domes, minaret, gates, dishes, aerials, poles, AC boxes, jeep,
+    # pallets, crate stacks, dune ridges for the horizon
+    assets['models/tree_palm_a.emd'] = palm_model(1, 7.4, 0.09)
+    assets['models/tree_palm_b.emd'] = palm_model(7, 6.3, 0.13)
+    assets['models/dome_big.emd'] = dome_model(4.4, 3.4, 1.8, 0.16, finial=True)
+    assets['models/minaret.emd'] = minaret_model(15.0, 1.05)
+    assets['models/arch_gate.emd'] = arch_model(4.4, 4.6, 0.9, 2.4)
+    assets['models/sat_dish.emd'] = satellite_dish_model(0.62)
+    assets['models/antenna.emd'] = antenna_mast_model(4.2)
+    assets['models/utility_pole.emd'] = utility_pole_model(8.4)
+    assets['models/ac_unit.emd'] = ac_unit_model()
+    assets['models/jeep.emd'] = jeep_model()
+    assets['models/pallet.emd'] = pallet_model()
+    assets['models/crate_stack.emd'] = crate_stack_model()
+
     # levels (.elvl version 2: sky panorama, fog range, playable bounds, invisible walls)
     levels = {}
     # Per-level sky + fog settings (fogEnd large: the world extends far beyond the play area)
@@ -2696,6 +3666,7 @@ def main():
         'forest_mountain':      dict(sky='tex/sky_forest.etx', fog_start=55.0, fog_end=430.0),
         'winter_base':          dict(sky='tex/sky_winter.etx', fog_start=60.0, fog_end=460.0),
         'snd_test':             dict(sky='tex/sky_day.etx',    fog_start=90.0, fog_end=760.0),
+        'arab_town':            dict(sky='tex/sky_desert.etx',  fog_start=105.0, fog_end=620.0),
     }
     amb_day = open(os.path.join(ROOT, 'data', 'maps', 'ambient_day.lua'), encoding='utf-8').read()
     amb_nat = open(os.path.join(ROOT, 'data', 'maps', 'ambient_nature.lua'), encoding='utf-8').read()
@@ -2706,6 +3677,7 @@ def main():
         'city_block': [('ambience', amb_day)],
         'forest_mountain': [('ambience', amb_day)],
         'winter_base': [('ambience', amb_day)],
+        'arab_town': [('ambience', amb_day)],
     }
     def build_level(fname, name, desc, sky, fog, flags, builder, scripts=None, depends=None):
         if scripts is None:
@@ -2751,6 +3723,7 @@ def main():
     build_level('city_block','Участок города','Многоуровневый городской квартал с входимыми зданиями',0x8a97a3,0x8a97a3,0, level_city_block)
     build_level('forest_mountain','Лесной-горный ландшафт','Летний Кавказ: лес, горные склоны, укрытия',0x8fa8b8,0x8fa8b8,0, level_forest_mountain)
     build_level('winter_base','Военная база','Зимняя база в ледяных горах',0xb4c6d6,0xb4c6d6,0, level_winter_base)
+    build_level('arab_town','Арабский город','Старый город: мечеть, базар, переулки, подвал и канал. Площадка выживания',0xc9b596,0xd6c3a2,0, level_arab_town)
     snd_script = open(os.path.join(ROOT, 'data', 'maps', 'snd_test.lua'), encoding='utf-8').read()
     build_level('snd_test','Тест 3D-звука','Скриптовый тестовый уровень: 18 направлений, орбита, Доплер',0x0d1014,0x0d1014,0, level_snd_test,
                 scripts=[('snd_test', snd_script)])

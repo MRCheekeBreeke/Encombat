@@ -433,6 +433,7 @@ void Game::beginPlay(const std::string& name) {
     if (name == "city_block") ambSound_ = "snd/amb_city.ews";
     else if (name == "forest_mountain") ambSound_ = "snd/amb_forest.ews";
     else if (name == "winter_base") ambSound_ = "snd/amb_wind.ews";
+    else if (name == "arab_town") ambSound_ = "snd/amb_desert.ews";
     deferLeave_ = false;
     runMapScripts();
     if (mapScripted_) script_.callHook("on_level_start", {name});

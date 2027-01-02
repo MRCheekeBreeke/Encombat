@@ -533,7 +533,11 @@ void Renderer::cpuSky(const Color& clear) {
     const float cp = std::cos(pitch), sp2 = std::sin(pitch);
     const Vec3 fwd(-sy * cp, sp2, -cy * cp);
     const Vec3 right(cy, 0, -sy);
-    const Vec3 up = glm::cross(right, fwd) * -1.0f;   // true up in camera space
+    // right x fwd is already the true screen-up vector (yaw 0 / pitch 0 gives +Y).
+    // The old `* -1.0f` flipped it, which painted every sky panorama upside down: the
+    // ground-haze half of the pano landed above the horizon and all day skies read as a
+    // flat beige band at eye level.
+    const Vec3 up = glm::cross(right, fwd);
     const float nightTint = lightScale_ < 0.5f ? 0.30f : 1.0f;
     const float horizonFade = 0.72f * nightTint;
     // Per-row loop body: identical pixels to the single-threaded version, the row split is

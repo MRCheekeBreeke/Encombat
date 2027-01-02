@@ -863,7 +863,7 @@ int main(int argc, char** argv) {
 
     // 8. All 6 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);
-    check(maps.size() == 6, "6 level files present");
+    check(maps.size() == 7, "7 level files present");
     for (auto& m : maps) {
         bool ok = game.startMap(m);
         check(ok, "load map " + m);
@@ -1098,6 +1098,68 @@ int main(int argc, char** argv) {
             check(pen1 > 0.05f && pen1 < 0.20f && pen2 > 0.01f && pen2 < 0.10f,
                   "capsuleVsMeshes reports the physical world penetration on a scaled mesh (no local-metre blow-up)");
         }
+    }
+
+    // 8e. arab_town — the desert old town (session 13): the seventh map, the biggest level
+    //     in the game. Its geometry is authored in tools/make_assets.py (level_arab_town):
+    //     enterable mosque/bazaar/pharmacy/fort/cafe/garage, a sunken canal with a service
+    //     tunnel, four coop spawns and four placed weapons. These checks pin the shape of
+    //     the map so a tooling edit that drops a building, a spawn or the sky is caught here.
+    {
+        check(game.startMap("arab_town"), "arab_town loads");
+        for (int i = 0; i < 30; ++i) game.tick(1.0f / 60.0f);
+        const enc::Level& lv = game.world().level();
+        check(lv.boxes.size() >= 600, "arab_town is the biggest level (600+ boxes)");
+        check(lv.spawns.size() == 4, "arab_town has four coop spawns");
+        check(lv.decos.size() >= 80, "arab_town carries its desert dressing (palms, lamps, poles)");
+        check(lv.weapons.size() == 4, "arab_town places four ground weapons");
+        check(lv.skyTex.find("sky_desert") != std::string::npos, "arab_town uses the desert sky panorama");
+        check(lv.fogEnd > 400.0f && lv.fogStart > 60.0f, "arab_town has its own long desert fog");
+        check(lv.terrain.present == false, "arab_town is flat (no heightfield)");
+        // playable footprint: 132 x 132 m authored, footprint-derived bounds must stay close
+        // to it (a single oversized apron slab once blew the minimap up to a kilometre).
+        check(lv.boundsMax.x - lv.boundsMin.x < 170.0f && lv.boundsMax.z - lv.boundsMin.z < 170.0f,
+              "arab_town bounds stay inside the town footprint (no kilometre-wide apron)");
+        // key landmark geometry: mosque walls at x=-54..-24 z=-54..-28, canal floor at y=-2.05,
+        // minaret, domes and the perimeter ring all come from named boxes/decos.
+        bool mosque = false, canal = false, minaret = false;
+        int domes = 0, palms = 0;
+        for (const auto& b : lv.boxes) {
+            if (b.size.y > 7.0f && b.size.x > 20.0f && b.pos.z < -40.0f) mosque = true;
+            if (b.pos.y < -1.0f && b.pos.y > -3.0f) canal = true;
+        }
+        for (const auto& d : lv.decos) {
+            if (d.model.find("minaret") != std::string::npos) minaret = true;
+            if (d.model.find("dome_big") != std::string::npos) domes++;
+            if (d.model.find("palm") != std::string::npos) palms++;
+        }
+        check(mosque, "the great mosque stands in the north-west");
+        check(canal, "the sunken canal/tunnel floor is below ground level");
+        check(minaret, "the minaret model is placed on the map");
+        check(domes >= 5, "zellige domes crown the mosque and the bazaar");
+        check(palms >= 12, "palms line the courtyards, the forecourt and the lanes");
+        check(lv.scripts.size() == 1 && lv.scripts[0].name == "ambience", "arab_town carries the shared ambience script");
+        // all four spawns are inside the bounds and above the floor, and the shipped weapons
+        // are all static bodies resting on their counters (same rule as the proving ground).
+        bool spawnOk = true;
+        for (const auto& sp : lv.spawns) {
+            if (sp.pos.x < lv.boundsMin.x + 2.0f || sp.pos.x > lv.boundsMax.x - 2.0f ||
+                sp.pos.z < lv.boundsMin.z + 2.0f || sp.pos.z > lv.boundsMax.z - 2.0f || sp.pos.y < 1.0f) spawnOk = false;
+        }
+        check(spawnOk, "all four arab_town spawns sit inside the playable bounds");
+        check(game.groundWeapons().size() == 4, "arab_town spawns its four placed weapons as ground items");
+        int staticGuns = 0;
+        for (const auto& gw : game.groundWeapons()) {
+            const enc::RigidBody* rb = enc::g_physics ? enc::g_physics->bodyById(gw.bodyId, 1) : nullptr;
+            if (rb && !rb->dynamic) staticGuns++;
+        }
+        check(staticGuns == 4, "the arab_town ground weapons are static bodies (no gun falls off its counter)");
+        // the desert ambience bed is the one bound to the map
+        game.render();
+        r.screenshot(shotDir + "/map_arab_town_spawn.png");
+        // the player starts on spawn 0 at ground level, not sunk into the sand
+        auto& p = game.player();
+        check(p.onGround && p.pos.y > -0.4f && p.pos.y < 0.5f, "the player lands on the arab_town floor at spawn");
     }
 
     // 8a. Loading screen: the level is resident and renders behind the overlay; the screen

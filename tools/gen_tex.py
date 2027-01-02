@@ -777,6 +777,14 @@ def tex_sky(kind='day', W=768, H=384, seed=7):
                        cloud_hi=(252, 250, 246), cloud_lo=(150, 166, 184), sun=(255, 246, 220), sun_az=0.62, haze=(212, 228, 232)),
         'night':  dict(top=(4, 8, 20), mid=(14, 24, 44), hor=(44, 58, 78), low=(22, 28, 36),
                        cloud_hi=(52, 66, 92), cloud_lo=(14, 20, 34), sun=(170, 186, 214), sun_az=0.72, haze=(40, 54, 72)),
+        # Desert: a deep blue crown that stays blue almost down to the horizon (the band a
+        # player actually sees at eye level is the pano rows around v=0.3..0.5), then a thin
+        # warm dust haze right at the horizon line, fading into sand tone below it.
+        # Desert: the band a standing player sees (pano v 0.28..0.50) must still be BLUE, with
+        # only a thin warm dust band right on the horizon; an earlier palette put the pale
+        # horizon tone at v=0.33 and the whole sky read as flat grey.
+        'desert': dict(top=(22, 74, 164), mid=(70, 128, 202), hor=(190, 206, 224), low=(184, 160, 126),
+                       cloud_hi=(250, 244, 232), cloud_lo=(150, 164, 190), sun=(255, 250, 232), sun_az=0.66, haze=(224, 204, 176)),
     }
     p = palettes.get(kind, palettes['day'])
     top, mid, hor, low = p['top'], p['mid'], p['hor'], p['low']
@@ -793,7 +801,10 @@ def tex_sky(kind='day', W=768, H=384, seed=7):
             r0 = top[0] + (mid[0] - top[0]) * k1
             g0 = top[1] + (mid[1] - top[1]) * k1
             b0 = top[2] + (mid[2] - top[2]) * k1
-            k2 = t * t
+            # The desert keeps the crown deep blue down to the horizon (a standing player only
+            # ever sees pano rows 0.29..0.50 under a 75 deg FOV), so its horizon blend ramps
+            # in much later than the soft quadratic used by the other skies.
+            k2 = (t ** 3.2) if kind == 'desert' else (t * t)
             r0 = r0 + (hor[0] - r0) * k2
             g0 = g0 + (hor[1] - g0) * k2
             b0 = b0 + (hor[2] - b0) * k2
@@ -828,10 +839,15 @@ def tex_sky(kind='day', W=768, H=384, seed=7):
                     n1 = pfbm(cu * 0.5, cv * 0.6, 8, seed + 11, 5, 0.55)
                     n2 = pfbm(cu * 1.1 + 0.37, cv * 1.2, 16, seed + 29, 4, 0.5)
                     dens = n1 * 0.72 + n2 * 0.28
-                    # threshold falls off near the horizon (thin veil there)
-                    thr = 0.50 - 0.05 * (1.0 - elev)
+                    # threshold falls off near the horizon (thin veil there). The desert gets
+                    # high thin streaks instead of the dense overcast the temperate skies use:
+                    # a higher threshold and a smaller alpha keep the crown blue.
+                    if kind == 'desert':
+                        thr = 0.585 - 0.035 * (1.0 - elev)
+                    else:
+                        thr = 0.50 - 0.05 * (1.0 - elev)
                     if dens > thr:
-                        a = min(1.0, (dens - thr) / 0.22)
+                        a = min(1.0, (dens - thr) / (0.30 if kind == 'desert' else 0.22))
                         a = a * a * (3 - 2 * a)
                         # shade: thicker core -> darker toward the base
                         shade = min(1.0, (dens - thr) / 0.30)
@@ -847,13 +863,16 @@ def tex_sky(kind='day', W=768, H=384, seed=7):
                         r += (cr - r) * a
                         g += (cg - g) * a
                         b += (cb - b) * a
-                # horizon haze band
-                if v > 0.40:
-                    hb = (v - 0.40) / 0.10
+                # horizon haze band (the desert keeps it a narrow dust line, other kinds keep
+                # the soft 10% band)
+                h0 = 0.455 if kind == 'desert' else 0.40
+                if v > h0:
+                    hb = (v - h0) / (0.5 - h0)
                     hb = hb * hb
-                    r += (haze[0] - r) * hb * 0.55
-                    g += (haze[1] - g) * hb * 0.55
-                    b += (haze[2] - b) * hb * 0.55
+                    k_ = 0.50 if kind == 'desert' else 0.55
+                    r += (haze[0] - r) * hb * k_
+                    g += (haze[1] - g) * hb * k_
+                    b += (haze[2] - b) * hb * k_
             img.put(x, y, r, g, b)
     if kind == 'night':
         # stars (deterministic scatter above the horizon)
@@ -1510,4 +1529,857 @@ def tex_sweater_green(size=256):
 def tex_camo_sleeve(size=256):
     """Urban camo sleeve (same palette as tex_uniform_urban, finer scale)."""
     img = tex_uniform_urban(size)
+    return img
+
+
+# ======================================================================================
+# Arab town kit: sandwashed plaster, zellige dome tile, dune sand, shutters, painted signs
+# ======================================================================================
+def _stucco_wall(size, base, seed, pscale=5, strength=0.30, drip=0.30, patches=4,
+                 patch_col=(176, 150, 116), patch_soft=0.55, cracks=8):
+    """Weathered lime/sand plaster wall: fbm tone drift, flaking patches, cracks, rain drips.
+
+    Shared by the sand, white and rose palettes (only `base` and the patch colour change),
+    so the whole town reads as one building tradition instead of three unrelated materials.
+    """
+    img = Img(size, size, (base[0], base[1], base[2], 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            n1 = pfbm(u, v, pscale, seed, 5)
+            n2 = pfbm(u, v, pscale * 4, seed + 17, 3)
+            n3 = pfbm(u, v, pscale * 14, seed + 31, 2)
+            k = 0.84 + strength * n1 + 0.10 * (n2 - 0.5) + 0.05 * (n3 - 0.5)
+            # warm/cool drift: sun-bleached high spots go pale, damp low spots go grey-brown
+            warm = (n1 - 0.5) * 18.0
+            img.put(x, y, (base[0] + warm) * k, (base[1] + warm * 0.8) * k, (base[2] + warm * 0.4 - 4) * k)
+    rn = random.Random(seed * 3 + 7)
+    # flaked patches where the plaster is gone (soft irregular polygons, exposed render/mud brick)
+    for _ in range(patches):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size)
+        rad = rn.uniform(size * 0.05, size * 0.13)
+        for y in range(int(cy - rad * 1.3), int(cy + rad * 1.3)):
+            for x in range(int(cx - rad * 1.3), int(cx + rad * 1.3)):
+                dx = (x - cx) / rad; dy = (y - cy) / rad
+                d2 = dx * dx + dy * dy
+                if d2 > 1.15: continue
+                edge = pfbm(x / size, y / size, 22, seed + 5, 2)
+                if d2 > 0.55 + edge * 0.55: continue
+                tone = 0.82 + 0.3 * pfbm(x / size, y / size, 30, seed + 9, 2)
+                a = patch_soft * min(1.0, (1.0 - d2 * 0.7) * 2.0)
+                img.blend(x % size, y % size, patch_col[0] * tone, patch_col[1] * tone, patch_col[2] * tone, a)
+        # a shadowed lip on the lower edge of the flake so it reads as depth
+        for x in range(int(cx - rad), int(cx + rad)):
+            yy = int(cy + rad * 0.92 + math.sin(x * 0.09) * 2.0)
+            img.mul(x % size, yy % size, 0.80); img.mul(x % size, (yy + 1) % size, 0.88)
+    # hairline cracks: short, mostly straight runs with a slight wander
+    for _ in range(cracks):
+        x = rn.uniform(0, size); y = rn.uniform(0, size); ang = rn.uniform(0, math.tau)
+        for _s in range(rn.randint(24, 70)):
+            ang += rn.uniform(-0.18, 0.18)
+            x += math.cos(ang) * 1.3; y += math.sin(ang) * 1.3
+            img.mul(int(x) % size, int(y) % size, 0.80)
+            if rn.random() < 0.2: img.mul((int(x) + 1) % size, int(y) % size, 0.90)
+    # rain/soot streaks running down the wall
+    rn2 = random.Random(seed + 41)
+    for _ in range(int(18 + drip * 40)):
+        x = rn2.randrange(size)
+        ln = rn2.randint(int(size * 0.08), int(size * 0.55 * max(0.4, drip)))
+        s0 = rn2.uniform(0.03, 0.10) * (0.6 + drip)
+        y0 = rn2.randrange(size)
+        for y in range(ln):
+            yy = (y0 + y) % size
+            img.mul((x + int(math.sin(y * 0.045) * 2.0)) % size, yy, 1.0 - s0 * (1.0 - y / ln))
+    return img
+
+
+def tex_stucco_sand(size=512):
+    """Sun-bleached sand plaster for the town walls (warm ochre, dusty)."""
+    img = _stucco_wall(size, (214, 186, 138), seed=131, pscale=5, strength=0.26, drip=0.30,
+                       patches=4, patch_col=(170, 140, 104), patch_soft=0.42, cracks=7)
+    # dust film creeping up from the ground and sun-bleach at the top
+    for y in range(size):
+        v = y / size
+        if v > 0.72:
+            k = 1.0 - 0.16 * ((v - 0.72) / 0.28)
+            for x in range(size): img.mul(x, y, k)
+        if v < 0.16:
+            k = 1.02 + 0.06 * (1.0 - v / 0.16)
+            for x in range(size):
+                i = (y * size + x) * 4
+                img.px[i] = min(255, int(img.px[i] * k)); img.px[i + 1] = min(255, int(img.px[i + 1] * k))
+    _grime(img, 71, bottom=0.12, vertical=0.22, period=5)
+    add_grain(img, 8, period=38, seed=19)
+    return img
+
+
+def tex_stucco_white(size=512):
+    """Chalk-white limewash on the upper storeys: cleaner, cooler, faint blue shadow tint."""
+    img = _stucco_wall(size, (226, 220, 206), seed=149, pscale=5, strength=0.20, drip=0.22,
+                       patches=3, patch_col=(186, 172, 148), patch_soft=0.34, cracks=5)
+    for y in range(size):
+        v = y / size
+        if v > 0.78:
+            k = 1.0 - 0.13 * ((v - 0.78) / 0.22)
+            for x in range(size): img.mul(x, y, k)
+    _grime(img, 83, bottom=0.08, vertical=0.16, period=5)
+    add_grain(img, 6, period=42, seed=23)
+    return img
+
+
+def tex_stucco_rose(size=512):
+    """Reddish-rose ochre plaster (the pink fort/palace walls of the reference shots)."""
+    img = _stucco_wall(size, (196, 124, 100), seed=167, pscale=4, strength=0.28, drip=0.34,
+                       patches=4, patch_col=(158, 98, 80), patch_soft=0.40, cracks=8)
+    for y in range(size):
+        v = y / size
+        if v > 0.74:
+            k = 1.0 - 0.17 * ((v - 0.74) / 0.26)
+            for x in range(size): img.mul(x, y, k)
+    _grime(img, 97, bottom=0.12, vertical=0.24, period=5)
+    add_grain(img, 8, period=36, seed=27)
+    return img
+
+
+def tex_sand_ground(size=512, seed=211):
+    """Tamped desert sand / dune floor: ripples, gravel specks, cart ruts (tiles 6 m)."""
+    img = Img(size, size, (206, 184, 148, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            big = pfbm(u, v, 3, seed, 4)
+            mid = pfbm(u, v, 11, seed + 7, 3)
+            fine = pfbm(u, v, 52, seed + 13, 2)
+            g = _hash2(x, y, 9)
+            # wind ripples: warped sine bands running diagonally across the tile
+            warp = pfbm(u, v, 4, seed + 21, 3) * 2.2
+            rip = 0.5 + 0.5 * math.sin((u * 3.0 + v * 1.0) * math.tau * 5.0 + warp * 2.6)
+            k = 0.82 + 0.20 * big + 0.10 * (mid - 0.5) + 0.06 * (fine - 0.5) + 0.07 * (rip - 0.5) + 0.05 * (g - 0.5)
+            r = (208 + 16 * big) * k
+            gg = (186 + 14 * big) * k
+            b = (146 + 10 * big) * k
+            img.put(x, y, r, gg, b)
+    rn = random.Random(seed + 3)
+    # gravel / pebbles scattered over the sand
+    for _ in range(420):
+        x = rn.uniform(0, size); y = rn.uniform(0, size)
+        r = rn.uniform(0.8, 2.6)
+        tone = rn.uniform(0.62, 0.95)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                if dx * dx + dy * dy <= r * r:
+                    img.blend(int(x + dx) % size, int(y + dy) % size,
+                              150 * tone, 134 * tone, 110 * tone, 0.55)
+        img.mul(int(x) % size, int(y + r + 1) % size, 0.90)
+    # dry scrub tufts: a few pale straw clusters
+    for _ in range(26):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size)
+        for _b in range(rn.randint(6, 14)):
+            a = rn.uniform(0, math.tau); ln = rn.uniform(3, 9)
+            for s in range(int(ln)):
+                px = int(cx + math.cos(a) * s) % size; py = int(cy + math.sin(a) * s) % size
+                img.blend(px, py, 168, 152, 108, 0.42)
+    _grime(img, seed + 5, bottom=0.10, vertical=0.10, period=4)
+    add_grain(img, 6, period=44, seed=seed + 11)
+    return img
+
+
+def tex_sand_street(size=512, seed=223):
+    """Packed dirt street with wheel ruts and cobble patches (town lanes, tiles 4 m)."""
+    img = Img(size, size, (188, 166, 134, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            big = pfbm(u, v, 3, seed, 4)
+            mid = pfbm(u, v, 12, seed + 5, 3)
+            fine = pfbm(u, v, 48, seed + 11, 2)
+            g = _hash2(x, y, 4)
+            k = 0.80 + 0.26 * big + 0.12 * (mid - 0.5) + 0.07 * (fine - 0.5) + 0.05 * (g - 0.5)
+            img.put(x, y, (190 + 12 * big) * k, (168 + 10 * big) * k, (134 + 8 * big) * k)
+    # wheel ruts: two darker troughs down the tile with a light ridge between them
+    for cx in (int(size * 0.28), int(size * 0.72)):
+        for y in range(size):
+            wob = int(math.sin(y / size * math.tau * 1.0 + cx) * 5.0 + math.sin(y / size * math.tau * 3.0) * 2.0)
+            for dx in range(-11, 12):
+                k = 1.0 - 0.20 * (1.0 - abs(dx) / 11.0)
+                img.mul((cx + wob + dx) % size, y, k)
+            img.mul((cx + wob + 16) % size, y, 1.06)
+            img.mul((cx + wob - 16) % size, y, 1.06)
+    rn = random.Random(seed + 9)
+    # half-buried cobble patches where the sand has blown away
+    for _ in range(9):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size)
+        for gy in range(-4, 5):
+            for gx in range(-4, 5):
+                if rn.random() < 0.22: continue
+                d2 = (gx * gx + gy * gy) / 26.0
+                if d2 > 1.0: continue
+                px = int(cx + gx * 13 + (gy % 2) * 6) % size
+                py = int(cy + gy * 11) % size
+                tone = 0.78 + 0.34 * _hash2(gx + int(cx), gy + int(cy), 5)
+                for yy in range(9):
+                    for xx in range(11):
+                        if xx == 0 or yy == 0: img.mul((px + xx) % size, (py + yy) % size, 0.70)
+                        else: img.blend((px + xx) % size, (py + yy) % size,
+                                        176 * tone, 168 * tone, 152 * tone, 0.62)
+    add_grain(img, 7, period=40, seed=seed + 3)
+    return img
+
+
+def tex_zellige_dome(size=512):
+    """Glazed turquoise/indigo arabesque tile for the domes and minaret caps (tiles 2 m)."""
+    img = Img(size, size, (26, 88, 124, 255))
+    cells = 8
+    cs = size / cells
+    for y in range(size):
+        for x in range(size):
+            u = x / cs; v = y / cs
+            # eight-pointed star lattice: two interleaved rotated grids
+            cu, cv = u - math.floor(u), v - math.floor(v)
+            du = min(cu, 1.0 - cu); dv = min(cv, 1.0 - cv)
+            # diamond distance from the cell centre measured in rotated coordinates
+            rx = (cu - 0.5) * 2.0; ry = (cv - 0.5) * 2.0
+            d1 = abs(rx) + abs(ry)                      # diamond
+            d2 = max(abs(rx * 0.7071 + ry * 0.7071), abs(rx * 0.7071 - ry * 0.7071)) * 1.35   # square
+            grout = 0.0
+            # borders of the cell = grout lines, and the star outline inside it
+            if cu < 0.055 or cv < 0.055: grout = 1.0
+            star = min(abs(d1 - 0.86), abs(d2 - 0.86))
+            if star < 0.10: grout = max(grout, 0.85)
+            if abs(d1 - 0.34) < 0.09: grout = max(grout, 0.55)
+            # glaze base: deep turquoise with cobalt drift and per-tile variation
+            tone = 0.86 + 0.26 * _hash2(int(u) % cells, int(v) % cells, 7)
+            n = pfbm(x / size, y / size, 20, 61, 2)
+            if grout > 0.75:
+                r, g, b = 208, 200, 176                # pale lime grout
+            else:
+                r = 30 * tone + 12 * n
+                g = (122 + 26 * n) * tone
+                b = (166 + 18 * n) * tone
+                # white/ivory petal at the cell centre, turquoise ring around it
+                if d1 < 0.30 and d2 > 0.30:
+                    r, g, b = 226, 220, 198
+                elif abs(d1 - 0.60) < 0.10 and d2 < 0.60:
+                    r, g, b = 24, 60, 118
+            img.put(x, y, r, g, b)
+    # glossy highlight streaks across the glazed tiles
+    for y in range(size):
+        v = y / size
+        for x in range(size):
+            u = x / size
+            gl = max(0.0, math.sin((u * 0.8 + v * 1.6) * math.tau) - 0.80) * 2.4
+            if gl > 0.0:
+                img.blend(x, y, 236, 246, 250, 0.22 * gl)
+    add_grain(img, 5, period=56, seed=37)
+    return img
+
+
+def tex_wood_shutter(size=256, seed=307):
+    """Painted teal louvred shutter timber: planks, grain, chipped paint (tiles 1.6 m)."""
+    img = Img(size, size, (44, 112, 112, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            plank = (x / (size / 4.0))
+            pidx = int(plank)
+            grain = pfbm(u * 6.0, v * 0.7, 8, seed + pidx * 3, 4)
+            fine = pfbm(u * 14.0, v * 2.0, 24, seed + 5, 2)
+            k = 0.82 + 0.26 * grain + 0.10 * (fine - 0.5)
+            r = 42 * k; g = 112 * k; b = 112 * k
+            # plank seams
+            if x % (size // 4) < 3:
+                r *= 0.45; g *= 0.45; b *= 0.45
+            img.put(x, y, r, g, b)
+    rn = random.Random(seed)
+    # chipped paint showing bare grey wood: irregular noise-thresholded flakes
+    for _ in range(12):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size); rad = rn.uniform(5, 13)
+        for yy in range(int(cy - rad * 2.6), int(cy + rad * 2.6)):
+            for xx in range(int(cx - rad * 1.3), int(cx + rad * 1.3)):
+                dx = (xx - cx) / rad; dy = (yy - cy) / (rad * 2.0)
+                if dx * dx + dy * dy > 1.6: continue
+                e = pfbm(xx / size, yy / size, 26, seed + 3, 2)
+                if dx * dx + dy * dy < 0.25 + e * 0.85:
+                    img.blend(xx % size, yy % size, 150, 132, 108, 0.58)
+    add_grain(img, 6, period=48, seed=seed + 2)
+    return img
+
+
+def tex_ground_tiles(size=512, seed=401):
+    """Sandy courtyard paving: worn octagonal slabs with sand-filled joints (tiles 4 m)."""
+    img = Img(size, size, (198, 178, 142, 255))
+    cells = 6
+    cs = size / cells
+    for y in range(size):
+        for x in range(size):
+            gx = x / cs; gy = y / cs
+            row = int(gy)
+            off = 0.5 if row % 2 else 0.0
+            cx = int(gx + off); cy = row
+            fx = (gx + off) - math.floor(gx + off); fy = gy - row
+            # joint band around every slab
+            e = min(fx, 1.0 - fx, fy, 1.0 - fy)
+            joint = max(0.0, 1.0 - e / 0.075)
+            tone = 0.84 + 0.30 * _hash2(cx, cy, 13)
+            n = pfbm(x / size, y / size, 5, seed, 4)
+            n2 = pfbm(x / size, y / size, 40, seed + 9, 2)
+            k = 0.86 + 0.22 * n + 0.08 * (n2 - 0.5)
+            r = (196 * tone) * k; g = (176 * tone) * k; b = (140 * tone) * k
+            # sand in the joints
+            r = r * (1 - joint) + 176 * joint
+            g = g * (1 - joint) + 152 * joint
+            b = b * (1 - joint) + 114 * joint
+            # dark inner shadow where the slab meets the joint
+            if 0.075 <= e < 0.14:
+                r *= 0.88; g *= 0.88; b *= 0.88
+            img.put(x, y, r, g, b)
+    # sand drifts blowing across the paving
+    for y in range(size):
+        for x in range(size):
+            n = pfbm(x / size, y / size, 4, seed + 31, 3)
+            if n > 0.60:
+                a = (n - 0.60) * 1.7
+                img.blend(x, y, 206, 184, 148, min(0.55, a))
+    add_grain(img, 6, period=44, seed=seed + 5)
+    return img
+
+
+def tex_sign_arabic(size=256, seed=503, palette=0):
+    """Painted shop sign / awning board with two rows of arabic-style connected script.
+
+    `palette` 0 = teal board with cream script (the pharmacy/direction signs in the refs),
+    1 = whitewash board with dark script, 2 = red/cream striped awning cloth with script.
+    The words are drawn from a small procedural glyph kit (teeth, bowls, rings, tall
+    ascenders, connecting baseline and dots) rather than a font: at gameplay distance they
+    read as arabic lettering, and the asset pipeline needs no font file.
+    """
+    if palette == 0:
+        base = (34, 104, 108); ink = (238, 232, 208)
+    elif palette == 1:
+        base = (226, 216, 190); ink = (52, 44, 34)
+    else:
+        base = (150, 40, 34); ink = (236, 226, 204)
+    img = Img(size, size, (base[0], base[1], base[2], 255))
+    for y in range(size):
+        for x in range(size):
+            n = pfbm(x / size, y / size, 6, seed, 3)
+            img.mul(x, y, 0.86 + 0.24 * n)
+    rn = random.Random(seed)
+
+    def dab(x, y, r):
+        for yy in range(int(y - r - 1), int(y + r + 2)):
+            for xx in range(int(x - r - 1), int(x + r + 2)):
+                d2 = (xx - x) ** 2 + (yy - y) ** 2
+                if d2 <= r * r:
+                    img.blend(xx % size, yy % size, ink[0], ink[1], ink[2], 0.94)
+
+    def bar(x0, y0, x1, y1, th):
+        steps = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        for i in range(steps + 1):
+            t = i / max(1, steps)
+            dab(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, th)
+
+    def ring(cx, cy, r, th):
+        for i in range(int(r * 7) + 8):
+            a = i / max(1, int(r * 7) + 7) * math.tau
+            dab(cx + math.cos(a) * r, cy + math.sin(a) * r, th)
+
+    def word(x_right, y_base, word_w, sc):
+        """One connected right-to-left word: baseline + teeth/rings + ascenders + dots."""
+        x = x_right
+        x_end = x_right - word_w
+        # connecting baseline with a slight hand-drawn wobble
+        bar(x_right, y_base, x_end, y_base, 2.6 * sc)
+        glyphs = max(2, int(word_w / (17.0 * sc)))
+        gw = word_w / glyphs
+        for g in range(glyphs):
+            gx = x_right - gw * (g + 0.5)
+            kind = rn.random()
+            if kind < 0.42:
+                # tooth: short upright with a rounded head
+                bar(gx, y_base, gx, y_base - 9 * sc, 2.4 * sc)
+                dab(gx, y_base - 9 * sc, 2.8 * sc)
+            elif kind < 0.62:
+                # bowl: open cup under the baseline
+                for i in range(11):
+                    a = math.pi * (i / 10.0)
+                    dab(gx - math.cos(a) * 6.5 * sc, y_base + math.sin(a) * 7.0 * sc, 2.2 * sc)
+                bar(gx - 6.5 * sc, y_base, gx - 6.5 * sc, y_base + 5.0 * sc, 2.0 * sc)
+            elif kind < 0.80:
+                # loop: closed 'mim/ha' ring sitting on the line
+                ring(gx, y_base - 7.5 * sc, 6.0 * sc, 2.2 * sc)
+            elif kind < 0.92:
+                # tall ascender (alif/lam): straight stave
+                bar(gx + gw * 0.18, y_base, gx + gw * 0.18, y_base - 25 * sc, 2.4 * sc)
+            else:
+                # kaf-style hook: stave with a horizontal foot to the left
+                bar(gx + gw * 0.2, y_base, gx + gw * 0.2, y_base - 20 * sc, 2.3 * sc)
+                bar(gx + gw * 0.2, y_base - 20 * sc, gx - gw * 0.25, y_base - 20 * sc, 2.2 * sc)
+            # diacritic dots: one above, one or two below
+            nd = rn.choice([0, 1, 1, 2])
+            for d in range(nd):
+                if rn.random() < 0.6:
+                    dab(gx + rn.uniform(-3, 3) * sc, y_base - rn.uniform(14, 19) * sc, 2.2 * sc)
+                else:
+                    dab(gx + rn.uniform(-3, 3) * sc, y_base + rn.uniform(11, 15) * sc, 2.2 * sc)
+            if rn.random() < 0.30:
+                dab(gx + rn.uniform(-2, 2) * sc, y_base - rn.uniform(20, 24) * sc, 2.0 * sc)
+
+    if palette == 2:
+        # striped cloth: wide red/cream bands, then the script over the stripes
+        bands = 8
+        for y in range(size):
+            band = int(y / (size / float(bands)))
+            if band % 2:
+                for x in range(size):
+                    img.blend(x, y, 232, 222, 198, 0.90)
+            if y % max(1, size // bands) < 3:
+                for x in range(size): img.mul(x, y, 0.86)
+    # border rule
+    for x in range(size):
+        for t in range(3):
+            img.blend(x, 12 + t, ink[0], ink[1], ink[2], 0.82)
+            img.blend(x, size - 14 + t, ink[0], ink[1], ink[2], 0.82)
+    for y in range(size):
+        for t in range(3):
+            img.blend(14 + t, y, ink[0], ink[1], ink[2], 0.82)
+            img.blend(size - 16 + t, y, ink[0], ink[1], ink[2], 0.82)
+    # two rows of words, right to left
+    rows = [(0.40, 1.0), (0.70, 0.92)] if palette != 2 else [(0.40, 1.0), (0.72, 0.95)]
+    for (vy, sc) in rows:
+        yb = int(size * vy)
+        x = size - 30
+        while x > 34:
+            wwidth = rn.randint(int(size * 0.20), int(size * 0.34))
+            if x - wwidth < 28: wwidth = x - 28
+            if wwidth < 24: break
+            word(x, yb, wwidth, sc)
+            x -= wwidth + rn.randint(10, 20)
+    # weathering: dust over the lower third and a few scuffs
+    for y in range(size):
+        v = y / size
+        if v > 0.70:
+            for x in range(size): img.mul(x, y, 1.0 - 0.22 * (v - 0.70) / 0.30)
+    for _ in range(10):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size); rad = rn.uniform(5, 13)
+        for yy in range(int(cy - rad), int(cy + rad)):
+            for xx in range(int(cx - rad), int(cx + rad)):
+                dx = (xx - cx) / rad; dy = (yy - cy) / rad
+                if dx * dx + dy * dy > 1.2: continue
+                if pfbm(xx / size, yy / size, 22, seed + 7, 2) > 0.45:
+                    img.blend(xx % size, yy % size, 150, 132, 108, 0.26)
+    add_grain(img, 7, period=40, seed=seed + 3)
+    return img
+
+
+def tex_awning_cloth(size=256, seed=601, green=True):
+    """Weathered canvas awning: dyed green or sun-bleached cream with seams and stains."""
+    base = (86, 118, 72) if green else (196, 180, 140)
+    img = Img(size, size, (base[0], base[1], base[2], 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            weave = 0.5 + 0.5 * math.sin(u * math.tau * 46.0) * math.sin(v * math.tau * 46.0)
+            n = pfbm(u, v, 6, seed, 4)
+            n2 = pfbm(u, v, 26, seed + 7, 2)
+            k = 0.84 + 0.26 * n + 0.10 * (n2 - 0.5) + 0.08 * (weave - 0.5)
+            img.put(x, y, base[0] * k, base[1] * k, base[2] * k)
+    # stitched seams every quarter + frayed hem shadow
+    for i in range(4):
+        y0 = int(size * (i + 0.5) / 4.0)
+        for x in range(size):
+            img.mul(x, y0, 0.78); img.mul(x, y0 + 1, 0.90)
+            if (x // 3) % 2 == 0: img.blend(x, y0 + 2, 240, 236, 220, 0.20)
+    for y in range(size):
+        v = y / size
+        if v > 0.86:
+            for x in range(size): img.mul(x, y, 0.82)
+    add_grain(img, 6, period=36, seed=seed + 5)
+    return img
+
+
+def tex_metal_painted(size=256, seed=701, base=(96, 132, 116)):
+    """Painted sheet metal (shutters, jeep panels, AC boxes): chipped paint over tin."""
+    img = Img(size, size, (base[0], base[1], base[2], 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            n = pfbm(u, v, 5, seed, 4)
+            n2 = pfbm(u, v, 30, seed + 9, 2)
+            k = 0.84 + 0.26 * n + 0.08 * (n2 - 0.5)
+            # vertical sheet seams
+            if x % (size // 3) < 2: k *= 0.72
+            img.put(x, y, base[0] * k, base[1] * k, base[2] * k)
+    rn = random.Random(seed)
+    # chipped paint flakes (noise-edged, so they read as flaking enamel not polka dots)
+    for _ in range(18):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size); rad = rn.uniform(5, 15)
+        for yy in range(int(cy - rad * 1.5), int(cy + rad * 1.5)):
+            for xx in range(int(cx - rad * 1.5), int(cx + rad * 1.5)):
+                dx = (xx - cx) / rad; dy = (yy - cy) / rad
+                if dx * dx + dy * dy > 2.2: continue
+                e = pfbm(xx / size, yy / size, 28, seed + 5, 2)
+                if dx * dx + dy * dy < 0.30 + e * 1.0:
+                    img.blend(xx % size, yy % size, 126, 86, 58, 0.62)
+    # rust weeps from the seams
+    for _ in range(14):
+        x = rn.randrange(size); y0 = rn.randrange(size); ln = rn.randint(20, 90)
+        for y in range(ln):
+            img.blend(x, (y0 + y) % size, 132, 76, 44, 0.22 * (1.0 - y / ln))
+    add_grain(img, 6, period=40, seed=seed + 3)
+    return img
+
+
+def tex_foliage_palm(size=256, seed=41):
+    """Alpha card for one date-palm frond: a rachis with paired pointed leaflets."""
+    img = Img(size, size, (0, 0, 0, 0))
+    rn = random.Random(seed)
+    cx = size * 0.5
+    y_bot = size * 0.99
+    y_top = size * 0.03
+    n = 190
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        x = cx + math.sin(t * 3.0) * 2.0
+        y = y_bot + (y_top - y_bot) * t
+        pts.append((x, y, t))
+    for (x, y, t) in pts:
+        for k in (-1, 0, 1):
+            img.blend(int(x) + k, int(y), 150, 136, 86, 0.97)
+    for side in (-1, 1):
+        for i, (x, y, t) in enumerate(pts):
+            if t < 0.10 or t > 0.995: continue
+            if (i + (0 if side < 0 else 2)) % 3 != 0: continue
+            prof = math.sin(min(1.0, t / 0.42) * math.pi * 0.5) * (1.0 - 0.66 * max(0.0, (t - 0.42) / 0.58) ** 1.25)
+            ln = (size * 0.030) + prof * size * 0.40 * rn.uniform(0.82, 1.10)
+            # leaves angle up toward the tip, then fall away
+            theta = math.radians(22.0 + 32.0 * t)
+            dirx = side * math.cos(theta)
+            diry = -math.sin(theta)
+            hw = 1.15 + 0.55 * prof
+            steps = max(2, int(ln / 0.8))
+            for s_ in range(steps):
+                u = s_ / (steps - 1)
+                px = x + dirx * ln * u
+                py = y + diry * ln * u
+                # tapered blade width: widest at 35%, pointed tip
+                wv = hw * (1.0 - u ** 2.4) * (0.55 + 0.75 * min(1.0, u / 0.30))
+                tone = 0.72 + 0.42 * (1.0 - u * 0.5) + rn.uniform(-0.06, 0.06)
+                r = 66 * tone; g = 118 * tone; b = 44 * tone
+                for k in range(int(wv) + 1):
+                    img.blend(int(px), int(py) + k, r, g, b, 0.95 if k == 0 else 0.80)
+    return img
+
+
+def tex_palm_trunk(size=256, seed=47):
+    """Fibrous date-palm trunk: horizontal leaf-scar rings over vertical fibres."""
+    img = Img(size, size, (128, 108, 82, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            # horizontal scar rings, warped a little so they are not ruler-straight
+            ringp = (v * 9.0 + pfbm(u, v, 4, seed, 3) * 0.35)
+            fr = ringp - math.floor(ringp)
+            band = 0.72 + 0.34 * (fr ** 0.7) if fr < 0.80 else 0.58
+            fib = pfbm(u * 8.0, v * 0.6, 14, seed + 9, 3)
+            fine = pfbm(u * 20.0, v * 1.2, 34, seed + 15, 2)
+            k = band * (0.80 + 0.40 * fib + 0.10 * (fine - 0.5))
+            img.put(x, y, 134 * k, 112 * k, 84 * k)
+    _grime(img, seed + 3, bottom=0.10, vertical=0.10, period=4)
+    add_grain(img, 7, period=44, seed=seed + 5)
+    return img
+
+
+def tex_light_metal(size=256, seed=811):
+    """Galvanised / painted light sheet metal for dishes, aerials, AC units."""
+    img = Img(size, size, (176, 178, 176, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            n = pfbm(u, v, 5, seed, 4)
+            n2 = pfbm(u * 2.0, v * 0.5, 30, seed + 7, 2)     # brushed streaks
+            k = 0.82 + 0.28 * n + 0.07 * (n2 - 0.5)
+            img.put(x, y, 178 * k, 180 * k, 176 * k)
+    rn = random.Random(seed)
+    for _ in range(16):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size); rad = rn.uniform(4, 12)
+        for yy in range(int(cy - rad), int(cy + rad)):
+            for xx in range(int(cx - rad), int(cx + rad)):
+                dx = (xx - cx) / rad; dy = (yy - cy) / rad
+                if dx * dx + dy * dy > 1.5: continue
+                if pfbm(xx / size, yy / size, 24, seed + 3, 2) > 0.5:
+                    img.blend(xx % size, yy % size, 128, 90, 60, 0.5)
+    add_grain(img, 5, period=40, seed=seed + 5)
+    return img
+
+
+def tex_canvas(size=256, seed=821):
+    """Dusty canvas / sack cloth: coarse weave with sun-bleached patches."""
+    img = Img(size, size, (188, 172, 134, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            weave = 0.5 + 0.5 * math.sin(u * math.tau * 40.0) * math.sin(v * math.tau * 40.0)
+            n = pfbm(u, v, 6, seed, 4)
+            n2 = pfbm(u, v, 24, seed + 5, 2)
+            k = 0.84 + 0.24 * n + 0.09 * (n2 - 0.5) + 0.10 * (weave - 0.5)
+            img.put(x, y, 190 * k, 174 * k, 136 * k)
+    add_grain(img, 6, period=36, seed=seed + 3)
+    return img
+
+
+def _arab_arch(img, cx, top, w, h, seed, shutters=0.55, lit=False, grille=False,
+               frame=(214, 206, 188), shutter_col=(46, 110, 108)):
+    """Moorish round-headed window painted into a facade: stone frame, dark glass,
+    louvred teal shutters (closed fraction `shutters`) and an optional iron grille."""
+    rn = random.Random(seed)
+    r = w * 0.5
+    # stone frame: arch head + jambs + sill
+    for y in range(int(top - 3), int(top + h + 8)):
+        for x in range(int(cx - r - 4), int(cx + r + 5)):
+            dx = x - cx
+            dy = y - top
+            inside = False
+            if dy < 0:
+                inside = (dx * dx + dy * dy) <= (r * r)
+            else:
+                inside = abs(dx) <= r
+            if inside:
+                # frame band is the outer 4 px of the opening
+                inner = False
+                if dy < 0:
+                    inner = (dx * dx + dy * dy) <= ((r - 4) ** 2)
+                else:
+                    inner = abs(dx) <= r - 4 and dy >= 0 and dy < h
+                if y > top + h:
+                    inner = False
+                if inner:
+                    t = (y - top) / max(1.0, h)
+                    if lit:
+                        rr = 240 - 30 * t; gg = 190 - 40 * t; bb = 110 - 30 * t
+                    else:
+                        base = 30 + 26 * (1 - t)
+                        band = 8 * math.sin(x * 0.5 + t * 6.0 + seed)
+                        rr = base * 0.52 + band; gg = base * 0.72 + band; bb = base * 0.9 + band * 0.6
+                    img.put(x, y, rr, gg, bb)
+                else:
+                    fk = 0.92 + 0.12 * pfbm(x / img.w, y / img.h, 30, seed + 3, 2)
+                    img.blend(x, y, frame[0] * fk, frame[1] * fk, frame[2] * fk, 0.95)
+    # sill + shadow under it
+    img.rect(cx - r - 6, top + h + 1, cx + r + 7, top + h + 5, (224, 216, 198), 0.9)
+    img.rect(cx - r - 5, top + h + 5, cx + r + 6, top + h + 8, (40, 38, 34), 0.42)
+    img.rect(cx - r - 4, top - 6, cx + r + 5, top - 2, (30, 28, 26), 0.30)
+    # louvred shutters: each leaf covers half the opening; railed slats
+    leaf_w = (w - 8) * 0.5
+    for side in (-1, 1):
+        if rn.random() > shutters: continue
+        # one leaf fully closed, hinged at the outer edge
+        x0 = cx + (0 if side < 0 else 0)
+        if side < 0:
+            x0 = cx - (w - 8) * 0.5
+        else:
+            x0 = cx
+        for y in range(int(top + 2), int(top + h)):
+            for x in range(int(x0), int(x0 + leaf_w)):
+                dx = x - cx
+                dy = y - top
+                if dy < 0 and dx * dx + dy * dy > (r - 5) ** 2: continue
+                slat = 0.74 + 0.34 * (1 if (y % 4) < 2 else 0.0)
+                k = slat * (0.86 + 0.24 * _hash2(x // 3, y // 3, seed))
+                img.blend(x, y, shutter_col[0] * k, shutter_col[1] * k, shutter_col[2] * k, 0.92)
+        # hinge shadow line at the meeting edge
+        img.rect(cx - 1, top + 2, cx + 1, top + h, (20, 22, 22), 0.5)
+    # iron grille bars on ground-floor openings
+    if grille:
+        for x in range(int(cx - r + 5), int(cx + r - 4), 7):
+            for y in range(int(top + 2), int(top + h)):
+                dx = x - cx; dy = y - top
+                if dy < 0 and dx * dx + dy * dy > (r - 5) ** 2: continue
+                img.blend(x, y, 32, 32, 34, 0.85)
+        for y in range(int(top + h * 0.5), int(top + h * 0.5) + 3):
+            img.rect(cx - r + 4, y, cx + r - 3, y + 1, (34, 34, 36), 0.8)
+
+
+def _viga_row(img, y, seed, dark=(74, 54, 38)):
+    """Row of protruding timber beam ends (the classic Iraqi/Syrian house cornice)."""
+    rn = random.Random(seed)
+    x = 10
+    while x < img.w - 12:
+        w = rn.randint(7, 11)
+        for yy in range(y, y + 7):
+            for xx in range(x, x + w):
+                k = 0.80 + 0.4 * _hash2(xx, yy, seed)
+                img.blend(xx, yy, dark[0] * k, dark[1] * k, dark[2] * k, 0.92)
+        # shadow just under the beam
+        img.rect(x, y + 7, x + w, y + 10, (36, 30, 24), 0.38)
+        x += rn.randint(22, 30)
+
+
+def tex_facade_arab(size=512, palette='sand'):
+    """Two-storey sun-baked house facade: stucco wall, arched shuttered windows, timber
+    beam cornice, drainpipe and grime.  One texture repeat = 2 storeys (6.8 m)."""
+    if palette == 'white':
+        img = _stucco_wall(size, (226, 220, 206), seed=149, pscale=5, strength=0.20, drip=0.22,
+                           patches=3, patch_col=(186, 172, 148), patch_soft=0.30, cracks=4)
+        shutter_col = (42, 104, 110)
+    elif palette == 'rose':
+        img = _stucco_wall(size, (196, 124, 100), seed=167, pscale=4, strength=0.28, drip=0.34,
+                           patches=4, patch_col=(158, 98, 80), patch_soft=0.34, cracks=6)
+        shutter_col = (58, 104, 108)
+    else:
+        img = _stucco_wall(size, (214, 186, 138), seed=131, pscale=5, strength=0.26, drip=0.30,
+                           patches=4, patch_col=(170, 140, 104), patch_soft=0.34, cracks=5)
+        shutter_col = (46, 110, 108)
+    rn = random.Random(size + len(palette) * 7)
+    storey = size // 2
+    half = size // 2
+    # upper storey: two arched windows with shutters, timber cornice under the roof line
+    for k in range(2):
+        cx = int(size * (0.25 + 0.5 * k)) + rn.randint(-6, 6)
+        _arab_arch(img, cx, int(storey * 0.30), 52, 78, seed=size + k * 13, shutters=0.55,
+                   lit=False, frame=(228, 220, 202), shutter_col=shutter_col)
+    _viga_row(img, int(storey * 0.96), seed=5)
+    # ground storey: a barred window on one side, a shuttered shop window + plank bench
+    _arab_arch(img, int(size * 0.24), int(storey + storey * 0.38), 46, 64, seed=size + 31,
+               shutters=0.0, grille=True, frame=(220, 210, 190), shutter_col=shutter_col)
+    _arab_arch(img, int(size * 0.74), int(storey + storey * 0.34), 58, 70, seed=size + 47,
+               shutters=0.9, frame=(224, 214, 194), shutter_col=shutter_col)
+    _viga_row(img, int(storey * 0.94), seed=9, dark=(84, 62, 42))
+    # drainpipe + bracket rings on the right edge
+    px = int(size * 0.94)
+    img.rect(px, 0, px + 6, size, (86, 88, 86), 0.80)
+    img.rect(px + 6, 0, px + 8, size, (30, 30, 30), 0.42)
+    for cy in range(20, size, 74):
+        img.rect(px - 3, cy, px + 10, cy + 4, (64, 66, 66), 0.85)
+    # a wall-mounted AC unit silhouette on the upper storey (reads as a box + grille)
+    ax, ay = int(size * 0.84), int(storey * 0.42)
+    img.rect(ax, ay, ax + 44, ay + 30, (196, 194, 186), 0.92)
+    img.rect(ax, ay + 30, ax + 44, ay + 33, (40, 40, 40), 0.5)
+    for yy in range(ay + 5, ay + 26, 4):
+        img.rect(ax + 5, yy, ax + 39, yy + 1, (120, 120, 116), 0.7)
+    # stain under the AC (condensate)
+    for yy in range(ay + 33, ay + 80):
+        img.mul(ax + 20, yy, 0.94)
+    # storey band: slightly darker plaster seam where the two floors meet
+    img.rect(0, storey - 2, size, storey + 3, (120, 104, 82), 0.30)
+    _grime(img, 61 + len(palette), bottom=0.16, vertical=0.34, period=5)
+    add_grain(img, 7, period=40, seed=29)
+    return img
+
+
+def tex_kilim(size=256, seed=907):
+    """Woven market rug: kilim bands with diamonds, stripes and fringed ends."""
+    img = Img(size, size, (146, 54, 44, 255))
+    cols = [(146, 52, 42), (196, 168, 120), (40, 78, 96), (206, 148, 62), (96, 44, 40), (214, 198, 166)]
+    rn = random.Random(seed)
+    y = 0
+    bands = []
+    while y < size:
+        bh = rn.randint(10, 26)
+        bands.append((y, min(size, y + bh), rn.choice(cols), rn.choice(cols)))
+        y += bh
+    for (y0, y1, ca, cb) in bands:
+        for yy in range(y0, y1):
+            for xx in range(size):
+                # diamond motifs along the band
+                u = xx / size * 6.0
+                fy = (yy - y0) / max(1, y1 - y0)
+                d = abs((u % 1.0) - 0.5) + abs(fy - 0.5)
+                col = cb if d < 0.34 else ca
+                if abs(d - 0.34) < 0.05: col = (232, 220, 190)
+                weave = 0.86 + 0.26 * ((xx // 2 + yy // 2) % 2)
+                n = pfbm(xx / size, yy / size, 8, seed, 3)
+                k = weave * (0.84 + 0.26 * n)
+                img.put(xx, yy, col[0] * k, col[1] * k, col[2] * k)
+    # fringe rows at top and bottom
+    for yy in list(range(0, 7)) + list(range(size - 7, size)):
+        for xx in range(size):
+            if (xx // 3) % 2 == 0:
+                img.blend(xx, yy, 220, 206, 174, 0.7)
+            else:
+                img.blend(xx, yy, 60, 44, 34, 0.55)
+    add_grain(img, 6, period=30, seed=seed + 3)
+    return img
+
+
+def tex_roof_flat(size=384, seed=911):
+    """Flat desert roof: lime render with tar patches, water stains and parapet dust."""
+    img = Img(size, size, (196, 178, 148, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            n = pfbm(u, v, 4, seed, 4)
+            n2 = pfbm(u, v, 18, seed + 7, 3)
+            n3 = pfbm(u, v, 44, seed + 13, 2)
+            k = 0.84 + 0.26 * n + 0.10 * (n2 - 0.5) + 0.05 * (n3 - 0.5)
+            img.put(x, y, 196 * k, 178 * k, 146 * k)
+    rn = random.Random(seed)
+    # old tar/bitumen repair strips
+    for _ in range(5):
+        x0 = rn.uniform(0, size); y0 = rn.uniform(0, size)
+        wn = rn.uniform(size * 0.10, size * 0.30); hn = rn.uniform(8, 20)
+        for yy in range(int(hn)):
+            for xx in range(int(wn)):
+                edge = pfbm((x0 + xx) / size, (y0 + yy) / size, 30, seed + 5, 2)
+                if edge < 0.42: continue
+                img.blend(int(x0 + xx) % size, int(y0 + yy) % size, 52, 48, 44, 0.62)
+    # puddle/mineral rings
+    for _ in range(4):
+        cx = rn.uniform(0, size); cy = rn.uniform(0, size); rad = rn.uniform(size * 0.05, size * 0.14)
+        for yy in range(int(cy - rad), int(cy + rad)):
+            for xx in range(int(cx - rad), int(cx + rad)):
+                d = math.hypot(xx - cx, yy - cy) / rad
+                if d < 0.25: img.mul(xx % size, yy % size, 0.92)
+                elif 0.88 < d < 1.0: img.blend(xx % size, yy % size, 226, 216, 196, 0.5)
+    add_grain(img, 6, period=40, seed=seed + 9)
+    return img
+
+
+def tex_paint_sand(size=128):
+    """Dusty sand-coloured vehicle paint for the desert pickup."""
+    img = Img(size, size, (196, 178, 132, 255))
+    for y in range(size):
+        for x in range(size):
+            n = pfbm(x / size, y / size, 5, 41, 3)
+            k = 0.84 + 0.28 * n
+            img.put(x, y, 198 * k, 180 * k, 132 * k)
+    # dust film on the lower half and scratches
+    rn = random.Random(5)
+    for _ in range(14):
+        y0 = rn.randrange(size // 2, size)
+        for x in range(rn.randrange(size // 3), min(size, rn.randrange(size))):
+            img.blend(x, y0, 176, 162, 130, 0.20)
+    add_grain(img, 4, period=48, seed=6)
+    return img
+
+
+def tex_water_dark(size=128, seed=7):
+    """Still basin water: dark teal with soft ripple rings."""
+    img = Img(size, size, (30, 62, 70, 255))
+    for y in range(size):
+        for x in range(size):
+            u = x / size; v = y / size
+            n = pfbm(u, v, 4, seed, 3)
+            rip = 0.5 + 0.5 * math.sin((u + v * 0.6) * math.tau * 6.0 + n * 5.0)
+            k = 0.72 + 0.30 * n + 0.18 * (rip - 0.5)
+            img.put(x, y, 27 * k, 66 * k, 74 * k)
+            if rip > 0.86:
+                img.blend(x, y, 150, 190, 190, 0.25 * (rip - 0.86) / 0.14)
+    add_grain(img, 4, period=40, seed=seed + 2)
+    return img
+
+
+def tex_foliage_palm_core(size=256, seed=53):
+    """Opaque palm crown mass: dense overlapping green blades (shadows + crown silhouette)."""
+    img = Img(size, size, (30, 62, 28, 255))
+    rn = random.Random(seed)
+    for _ in range(520):
+        x = rn.uniform(0, size); y = rn.uniform(0, size)
+        a = rn.uniform(0, math.tau); ln = rn.uniform(10, 34)
+        tone = rn.uniform(0.7, 1.15)
+        for s in range(int(ln)):
+            px = (x + math.cos(a) * s); py = (y + math.sin(a) * s)
+            img.blend(int(px) % size, int(py) % size, 52 * tone, 104 * tone, 40 * tone, 0.75)
+    add_grain(img, 6, period=36, seed=seed + 3)
     return img

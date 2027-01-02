@@ -542,6 +542,114 @@ def lathe(profile, axis='z', center=(0, 0, 0), segs=14, color=(1, 1, 1), uvscale
     return tris
 
 
+def panel(center, width, height, thick=0.06, color=(1, 1, 1), yaw=0.0, vflip=False):
+    """Sign board / door leaf: a thin slab whose front and back faces map the whole 0..1 UV.
+
+    `yaw` turns the panel about Y; the panel faces local +Z.  The UVs are laid out so the
+    image reads left-to-right for a viewer standing in front of it (u follows the viewer's
+    right vector, v runs from 0 at the top edge to 1 at the bottom), not mirrored.
+    """
+    cx, cy, cz = center
+    hw, hh, ht = width * 0.5, height * 0.5, thick * 0.5
+    cyw, syw = math.cos(yaw), math.sin(yaw)
+    nx, nz = syw, cyw          # panel normal (local +Z rotated by yaw)
+    # viewer right vector for a face with normal (nx, 0, nz)
+    rx, rz = nz, -nx
+    def P(r, u, d):            # r = along viewer right, u = up, d = along normal
+        return (cx + rx * r + nx * d, cy + u, cz + rz * r + nz * d)
+    tris = []
+    n0 = (nx, 0.0, nz)
+    n1 = (-nx, 0.0, -nz)
+    fv0, fv1 = (1.0, 0.0) if vflip else (0.0, 1.0)   # top / bottom v
+    # front (+normal)
+    tris += _quad(P(-hw, -hh, ht), P(hw, -hh, ht), P(hw, hh, ht), P(-hw, hh, ht), n0,
+                  (0, fv0), (1, fv0), (1, fv1), (0, fv1), color)
+    # back (-normal): mirrored so it also reads left-to-right from behind
+    tris += _quad(P(hw, -hh, -ht), P(-hw, -hh, -ht), P(-hw, hh, -ht), P(hw, hh, -ht), n1,
+                  (0, fv0), (1, fv0), (1, fv1), (0, fv1), color)
+    # thin edges (flat UV, just to close the silhouette)
+    def edge(a, b, c, d, n):
+        tris.extend(_quad(a, b, c, d, n, (0, 0), (1, 0), (1, 1), (0, 1), color))
+    top = (0.0, 1.0, 0.0); bot = (0.0, -1.0, 0.0)
+    edge(P(-hw, hh, ht), P(hw, hh, ht), P(hw, hh, -ht), P(-hw, hh, -ht), top)
+    edge(P(-hw, -hh, -ht), P(hw, -hh, -ht), P(hw, -hh, ht), P(-hw, -hh, ht), bot)
+    edge(P(hw, -hh, ht), P(hw, -hh, -ht), P(hw, hh, -ht), P(hw, hh, ht), (rx, 0.0, rz))
+    edge(P(-hw, -hh, -ht), P(-hw, -hh, ht), P(-hw, hh, ht), P(-hw, hh, -ht), (-rx, 0.0, -rz))
+    return tris
+
+
+def dome(center, radius, height, segs=18, rings=8, color=(1, 1, 1), uvscale=1.0, pinch=0.0,
+         base_y=None, mat=None):
+    """Revolved dome (spherical cap with an optional onion pinch) standing on `center`.
+
+    `radius` is the base radius, `height` the distance from the base to the apex.
+    `pinch` > 0 bulges the flanks outward below the apex (0 = plain hemisphere-ish cap,
+    0.35 = onion dome).  `mat` optionally overrides the colour of the lowest `base_y`
+    fraction of the profile (a painted drum band) with a tuple (colour, frac).
+    UVs are in metres around the circumference and up the profile so tiled glazes repeat
+    cleanly and the seam closes at the back of the dome.
+    """
+    cx, cy, cz = center
+    circ = 2.0 * math.pi * radius
+    # profile: (r, y) from base to apex
+    prof = []
+    for k in range(rings + 1):
+        a = (k / float(rings)) * (math.pi * 0.5)
+        r = radius * (math.cos(a) ** 0.82)
+        y = height * (math.sin(a) ** 1.0)
+        if pinch > 0.0:
+            bulge = pinch * radius * math.sin(min(1.0, k / float(rings) * 1.6) * math.pi) * (1.0 - k / float(rings))
+            r += bulge
+            y = height * (k / float(rings)) ** 0.92
+        prof.append((max(0.0, r), y))
+    # arc length along the profile for the v coordinate
+    acc = [0.0]
+    for k in range(1, len(prof)):
+        dr = prof[k][0] - prof[k - 1][0]
+        dy = prof[k][1] - prof[k - 1][1]
+        acc.append(acc[-1] + math.hypot(dr, dy))
+    tris = []
+    # outward normals from the profile tangent: n = (dy, -dr) rotated into (r, y) space
+    nrm_list = []
+    for k in range(len(prof)):
+        k0 = max(0, k - 1); k1 = min(len(prof) - 1, k + 1)
+        dr = prof[k1][0] - prof[k0][0]
+        dy = prof[k1][1] - prof[k0][1]
+        ln = math.hypot(dr, dy) or 1.0
+        nr = dy / ln; ny = -dr / ln
+        if ny < 0.0 and k == len(prof) - 1: ny = 0.0
+        nrm_list.append((nr, ny if k > 0 else 0.0))
+    nrm_list[0] = (1.0, 0.0)
+    def P(k, s):
+        r, y = prof[k]
+        a = 2.0 * math.pi * s / segs
+        return (cx + math.cos(a) * r, cy + y, cz + math.sin(a) * r)
+    def N(k, s):
+        nr, ny = nrm_list[k]
+        a = 2.0 * math.pi * s / segs
+        return _norm((math.cos(a) * nr, ny, math.sin(a) * nr))
+    def col(k):
+        if mat is not None and k <= int(mat[1] * rings):
+            return mat[0]
+        return color
+    for k in range(rings):
+        for s in range(segs):
+            s2 = (s + 1) % segs
+            p00 = P(k, s); p01 = P(k, s2); p10 = P(k + 1, s); p11 = P(k + 1, s2)
+            u0 = (s / float(segs)) * circ * uvscale
+            u1 = ((s + 1) / float(segs)) * circ * uvscale
+            v0 = acc[k] * uvscale; v1 = acc[k + 1] * uvscale
+            n00 = N(k, s); n01 = N(k, s2); n10 = N(k + 1, s); n11 = N(k + 1, s2)
+            c = col(k)
+            if prof[k + 1][0] < 1e-5:
+                # apex triangle fan
+                tris += _tri(p00, p10, p01, n00, n10, n01, (u0, v0), (u0, v1), (u1, v0), c)
+            else:
+                tris += _tri(p00, p10, p11, n00, n10, n11, (u0, v0), (u0, v1), (u1, v1), c)
+                tris += _tri(p00, p11, p01, n00, n11, n01, (u0, v0), (u1, v1), (u1, v0), c)
+    return tris
+
+
 def tube(p0, p1, radius, segs=12, color=(1, 1, 1), uvscale=1.0, cap=True):
     """Hollow ring / cylinder sleeve between two points (used for sight windows, rails)."""
     dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]

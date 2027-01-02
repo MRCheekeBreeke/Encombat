@@ -9,7 +9,7 @@
 ```bash
 make -j2              # build/encombat, build/encombat_server, build/encombat_tests
 python3 tools/make_assets.py --out data   # пересобрать ассеты, уровни и assets.epk
-./build/encombat_tests --data data        # 468 проверок
+./build/encombat_tests --data data        # 488 проверок
 ```
 
 ## Кросс-сборка под Windows x64 (zig)
@@ -543,3 +543,19 @@ Warfork CC0, 100 CC0 SFX (атмосфера, отскок гранаты, ни�
 получают цветные бейджи `[CLI]`/`[SRV]`. Ошибки и предупреждения дублируются бейджем
 `ЖУРНАЛ: N` в HUD; в консоли — `log_stats`, `log_level`, `log_dump`, `log_console`,
 `log_filter`.
+
+## Скриншоты
+
+Кадры сделаны встроенным скриншотером (`renderer.screenshot`) на программном рендерере.
+
+### Арабский город (`arab_town`, сессия 13)
+
+| | |
+|---|---|
+| ![Площадь](docs/shots/arab_town_south.jpg) | ![Спавн на площади](docs/shots/arab_town_spawn0.jpg) |
+| ![Улица](docs/shots/arab_town_lane.jpg) | ![Мечеть](docs/shots/arab_town_mosque2.jpg) |
+| ![Интерьер мечети](docs/shots/arab_town_mosque_in.jpg) | ![Базар](docs/shots/arab_town_bazaar.jpg) |
+| ![Кафе с тентом](docs/shots/arab_town_cafe.jpg) | ![Канал](docs/shots/arab_town_canal.jpg) |
+| ![Двор B](docs/shots/arab_town_spawn2.jpg) | ![Розовый форт](docs/shots/arab_town_fort.jpg) |
+
+Полные PNG-кадры всех карт после прогона тестов лежат в `data/shots/` (`map_<карта>.png`).

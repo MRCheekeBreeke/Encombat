@@ -47,11 +47,23 @@ tools/
    для тёмных источников — гамма-подъём таблицей `tex_gain`: `metal 1.55`, `rust 1.35`,
    `rock 1.30`, `cliff_rock 1.25`, `forest_ground 1.35`, `mossy_rock 1.30`,
    `asphalt_cracked 1.15`, `damaged_concrete 1.15`, `mud 1.25`, `dirt 1.12`, `snow_rock 1.1`).
-   Затем ~40 процедурных (512/256/128 px) из `gen_tex`: фасады, крыши, бетон, асфальт,
+   Затем ~65 процедурных (512/384/256/128 px) из `gen_tex`: фасады, крыши, бетон, асфальт,
    металл оружия, полимер, дерево, камуфляж, руки/перчатки/форма, листва.
+   **Арабский набор** (сессия 13, всё процедурное): `stucco_sand/white/rose` (штукатурка,
+   384), `facade_arab_sand/white/rose` (двухэтажные фасады 512: окна, ставни-жалюзи,
+   вига-карниз, торговый низ), `sand_ground`, `sand_street`, `ground_tiles` (512),
+   `zellige_dome` (384, бирюзовая мозаика купола), `roof_flat` (384), `shutter`,
+   `metal_painted`, `light_metal`, `canvas`, `kilim` (килим-орнамент), `water_dark`,
+   `sign_teal/cream/weave` (глиф-кит арабских вывесок, 256), `awning_green/cloth/red`
+   (`tex_awning_cloth(..., green=)` — цвет задан явно, не чётностью seed),
+   `car_paint_sand` (краска джипа), `foliage_palm` (+ непрозрачная сердцевина
+   `foliage_palm_core`), `palm_trunk`.
    Отсутствующий PNG → `missing texture source: …` и заглушка (серый 4×4 либо `concrete.png`).
-5. **Небо**: 5 панорам 768×384 equirect (`sky_day`, `sky_dusk`, `sky_night`, `sky_winter`,
-   `sky_forest`) — fbm-облака + свечение солнца (`gen_tex.tex_sky(kind, w, h, seed)`).
+5. **Небо**: 6 панорам 768×384 equirect (`sky_day`, `sky_dusk`, `sky_night`, `sky_winter`,
+   `sky_forest`, `sky_desert`) — fbm-облака + свечение солнца (`gen_tex.tex_sky(kind, w, h,
+   seed)`). У `desert` свой профиль: синий купол до самого горизонта (степень 3.2 вместо
+   квадрата), разреженные перистые облака (порог 0.585) и узкая пыльная полоса у линии
+   горизонта.
 6. **Звук**: `_catalog()` — 80 имён: 58 прямо перечисленных (выстрелы, взрывы, механизмы,
    эмбиент, падения) + 22 шага `step_*` в циклах. Для каждого имени сначала пробуется
    `sound_src.build_catalog()[k]()` (реальные CC0-записи — есть ровно для 58 имён),
@@ -68,10 +80,14 @@ tools/
    38 `models/attach_<slug>.emd` + заглушка `models/attach.emd`, 22 пропса
    (`tree_conifer`, `tree_conifer_b`, `tree_broadleaf`, `tree_broadleaf_b`, `bush`, `boulder`,
    `boulder_b`, `car_sedan`, `car_van`, `car_truck`, `street_lamp`, `watchtower`, `log`,
-   `mountain_a/b/snow/small`).
-10. **Уровни `.elvl` v6**: 6 карт (`proving_ground`, `night_proving_ground`,
-    `city_block`, `forest_mountain`, `winter_base`, `snd_test`); `level_meta` задаёт небо,
-    `fog_start/fog_end`:
+   `mountain_a/b/snow/small`), плюс арабский набор: `tree_palm_a/b` (лист-карточки
+   `tex/foliage_palm.etx` + непрозрачная сердцевина `tex/foliage_palm_core.etx`, ствол
+   `tex/palm_trunk.etx`), `dome_big` (купол-зеллидж `tex/zellige_dome.etx`, барабан
+   `tex/stucco_white.etx`, шпиль `tex/metal.etx`), `minaret`, `arch_gate`, `sat_dish`,
+   `antenna`, `utility_pole`, `ac_unit`, `jeep`, `pallet`, `crate_stack`.
+10. **Уровни `.elvl` v6**: 7 карт (`proving_ground`, `night_proving_ground`,
+    `city_block`, `forest_mountain`, `winter_base`, `arab_town`, `snd_test`); `level_meta`
+    задаёт небо, `fog_start/fog_end`:
 
     | файл | имя в игре | sky | туман | зависит от | скрипты |
     |---|---|---|---|---|---|
@@ -80,6 +96,7 @@ tools/
     | `city_block.elvl` | Участок города | `sky_dusk` | 110…900 | — | `ambient_day.lua` |
     | `forest_mountain.elvl` | Лесной-горный ландшафт | `sky_forest` | 55…430 | — | `ambient_day.lua` |
     | `winter_base.elvl` | Военная база | `sky_winter` | 60…460 | — | `ambient_day.lua` |
+    | `arab_town.elvl` | Арабский город | `sky_desert` | 105…620 | — | `ambient_day.lua` |
     | `snd_test.elvl` | Тест 3D-звука | `sky_day` | 90…760 | — | `snd_test.lua` |
 
     `night_proving_ground` — **оверлей** (флаг 3 = ночь + ПНВ, `depends=['proving_ground']`):
@@ -87,6 +104,11 @@ tools/
     [11](11-devs-formats.md), `applyOverlay`). Полигон получает все 76 оружий на столах-витринах
     на шести столах-витринах (`[-28+col*10, 1.9, 20+(row%4)*1.4]`, по 13 на стол; полка стола 3.6×6.6 м на y=1.42). `bounds` карты считаются
     из её боксов (`level_bounds`). Декор леса/базы — в `DECOS` (деревья, камни, машины).
+    `arab_town` — 685 боксов / 23 пропа / ~100 декораций: мечеть, базар, аптека, форт, кафе,
+    гараж, четыре дома, канал с тоннелем, 4 спавна; строится хелперами `slab`/`deco_box`/
+    `add_house` внутри `level_arab_town()` (периметр, двери-проёмы с перемычками, зубчатые
+    парапеты, перегородки). `level_bounds` пропускает узкие высокие боксы (столбы, фонари):
+    иначе провод-перетяжка растягивал игровые границы на длину пролёта.
 11. **Упаковка `data/assets.epk`** (`ENCPAK1\0`, см. [11](11-devs-formats.md), §1):
     каждая запись сортируется по имени, `zlib.compress(blob, 9)`; если сжатие не меньше
     исходника — `flags = 0` (хранится как есть); имя `char[96]`; `crc32` распакованного;
@@ -103,7 +125,7 @@ tools/
 sounds built from recordings: 58 / 80        # 58 записей + 22 синтезированных шага step_*
 sound-test phrases: 20 (… s total)            # 19 фраз + sndtest_orbit.ews
 HRTF: 1982 directions, 48 taps, norm 1.552 (396458 bytes)   # в архиве: 322321 Б
-packed 329 resources -> …/data/assets.epk 21028397 bytes
+packed 371 resources -> …/data/assets.epk 25783023 bytes
 levels: {'proving_ground': (110, 7, 'flat', 526), …}
 ```
 
@@ -225,9 +247,9 @@ KU100, University of York, Apache-2.0). Инструмент: читает ле�
 
 ## 10. Что проверить после правки инструментов
 
-1. `python3 tools/make_assets.py --out data` — должен закончиться `packed 329 resources`,
+1. `python3 tools/make_assets.py --out data` — должен закончиться `packed 371 resources`,
    `weapons defined: 76` (ассерт), без `missing texture source`.
 2. `git status data/` — перегенерированный `assets.epk` ~20.9 МБ и `maps/*.elvl`; если
    менялись только тексты — не перегенерируйте архив зря (см. `git checkout -- data`).
-3. `make test` → `468/468 checks passed` (в частности `load map snd_test`, HRTF, оружие,
+3. `make test` → `488/488 checks passed` (в частности `load map snd_test`, HRTF, оружие,
    модели, уровни — все опираются на содержимое архива).

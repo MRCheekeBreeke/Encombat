@@ -507,6 +507,7 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
     // historical 2 m tile.
     auto tileMetres = [](const std::string& t) -> float {
         auto has = [&](const char* k) { return t.find(k) != std::string::npos; };
+        if (has("facade_arab")) return 6.8f;          // two storeys (upper windows + viga cornice + shopfront)
         if (has("facade_brick")) return 15.0f;
         if (has("facade_panel")) return 12.0f;
         if (has("roof_tiles")) return 3.2f;
@@ -522,6 +523,20 @@ void World::render(Renderer& r, TextureManager& tex, ModelManager& models) const
         if (has("rock") || has("mossy")) return 6.0f;
         if (has("ice")) return 6.0f;
         if (has("stone_wall")) return 3.0f;
+        if (has("stucco")) return 3.2f;
+        if (has("zellige")) return 2.0f;
+        if (has("sand_ground")) return 6.0f;
+        if (has("sand_street")) return 4.0f;
+        if (has("ground_tiles")) return 4.0f;
+        if (has("roof_flat")) return 4.0f;
+        if (has("kilim")) return 2.2f;
+        if (has("shutter")) return 1.6f;
+        if (has("sign_")) return 1.0f;
+        if (has("awning_")) return 1.6f;
+        if (has("metal_painted") || has("light_metal")) return 1.6f;
+        if (has("canvas")) return 1.4f;
+        if (has("water_dark")) return 2.5f;
+        if (has("car_paint_sand")) return 1.4f;
         if (has("brick") || has("plaster")) return 3.0f;
         if (has("wood_planks")) return 2.0f;
         if (has("wood")) return 1.8f;
