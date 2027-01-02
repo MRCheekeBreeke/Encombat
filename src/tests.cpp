@@ -865,7 +865,7 @@ int main(int argc, char** argv) {
 
     // 8. All 6 maps load and render
     auto maps = game.world().availableMaps(args.dataDir);
-    check(maps.size() == 9, "9 level files present");
+    check(maps.size() == 8, "8 level files present");
     for (auto& m : maps) {
         bool ok = game.startMap(m);
         check(ok, "load map " + m);

@@ -82,15 +82,13 @@ public:
         const char* desc;        // one-line panel description
         const char* difficulty;  // «Легко» / «Средне» / «Тяжело»
     };
-    static int survivalCount();                          // 16 rows like the reference
+    static int survivalCount();                          // two listed survival maps
     static const SurvivalEntry& survivalEntry(int i);    // clamped
     bool survivalListOpen() const { return screen_ == MenuScreen::Survival; }
     int survivalSelected() const { return survivalSel_; }
     bool survivalRowEnabled(int i) const;                // row i starts a real map
     Rect survivalRowRect(int i) const { return (i >= 0 && i < int(survivalRects_.size())) ? survivalRects_[size_t(i)] : Rect{}; }
     int survivalPickedIndex() const { return survivalPicked_; }   // last row Enter/click launched
-    bool survivalRowHoverMouse(int i) const { return i >= 0 && i == survivalHoverMouse_; }
-    static int survivalProfileLevel() { return 39; }     // «Ваш уровень: 39»
     // Best wave per map (0 = no run recorded yet); Game reports finished runs.
     int survivalBestWave(const std::string& map) const;
     void noteSurvivalWave(const std::string& map, int wave);
